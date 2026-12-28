@@ -175,6 +175,81 @@ class ScanLatchApi {
             extra = emptyMap(),
         )
 
+    /** Cursor-paginated audit log read: category filter + optional before_id cursor. */
+    suspend fun adminAuditList(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        category: String,
+        limit: Int,
+        beforeId: Long?,
+    ): AuditPage {
+        val extra = linkedMapOf<String, Any?>(
+            "category" to category,
+            "limit" to limit,
+        )
+        if (beforeId != null) extra["before_id"] = beforeId
+        val json = postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/audit",
+            action = "admin_audit_list",
+            actorId = kid,
+            signer = signer,
+            extra = extra,
+            targetDeviceId = beforeId?.toString() ?: "",
+            decision = category,
+            grantExpMs = limit.toLong(),
+        )
+        return parseAuditPage(json)
+    }
+
+    /** Delete explicit audit ids (1..100) of the current origin. */
+    suspend fun adminAuditDeleteByIds(origin: String, signer: PayloadSigner, kid: String, ids: List<Long>): JSONObject {
+        val sorted = ids.distinct().sorted()
+        val arr = JSONArray()
+        for (id in sorted) arr.put(id)
+        return postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/audit/delete",
+            action = "admin_audit_delete",
+            actorId = kid,
+            signer = signer,
+            extra = linkedMapOf("ids" to arr),
+            targetDeviceId = sorted.joinToString(","),
+            decision = "ids",
+        )
+    }
+
+    /** Delete all audit rows matching a category (never "all"). */
+    suspend fun adminAuditDeleteByCategory(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        category: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/audit/delete",
+        action = "admin_audit_delete",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("category" to category),
+        targetDeviceId = category,
+        decision = "category",
+    )
+
+    /** Clear every audit row of the current origin. */
+    suspend fun adminAuditClearAll(origin: String, signer: PayloadSigner, kid: String): JSONObject =
+        postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/audit/delete",
+            action = "admin_audit_delete",
+            actorId = kid,
+            signer = signer,
+            extra = linkedMapOf("clear_all" to true),
+            targetDeviceId = "",
+            decision = "clear_all",
+        )
+
     suspend fun adminRenew(
         origin: String,
         signer: PayloadSigner,
@@ -349,11 +424,23 @@ class ScanLatchApi {
                 ),
             )
         }
-        val audits = ArrayList<AuditEvent>()
-        val auditArray = json.optJSONArray("audit") ?: JSONArray()
-        for (i in 0 until auditArray.length()) {
-            val obj = auditArray.optJSONObject(i) ?: continue
-            audits.add(
+        val audits = parseAuditEvents(json.optJSONArray("audit"))
+        return AdminListData(
+            pending = pending,
+            grants = grants,
+            audit = audits,
+            pendingCount = json.optInt("pending_count", pending.size),
+            serverNow = json.optLong("serverNow", 0L),
+            siteName = json.optString("site_name", ""),
+        )
+    }
+
+    private fun parseAuditEvents(array: JSONArray?): List<AuditEvent> {
+        val out = ArrayList<AuditEvent>()
+        val arr = array ?: return out
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            out.add(
                 AuditEvent(
                     id = obj.optLong("id", 0L),
                     eventType = obj.optString("event_type", ""),
@@ -365,13 +452,19 @@ class ScanLatchApi {
                 ),
             )
         }
-        return AdminListData(
-            pending = pending,
-            grants = grants,
-            audit = audits,
-            pendingCount = json.optInt("pending_count", pending.size),
-            serverNow = json.optLong("serverNow", 0L),
-            siteName = json.optString("site_name", ""),
+        return out
+    }
+
+    private fun parseAuditPage(json: JSONObject): AuditPage {
+        val next = if (!json.has("next_before_id") || json.isNull("next_before_id")) {
+            null
+        } else {
+            json.optLong("next_before_id")
+        }
+        return AuditPage(
+            items = parseAuditEvents(json.optJSONArray("items")),
+            hasMore = json.optBoolean("has_more", false),
+            nextBeforeId = next,
         )
     }
 }

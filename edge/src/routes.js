@@ -12,6 +12,9 @@
  *   - admin_revoke: target_device_id, decision (revoke|renew; omitted = revoke),
  *                   grant_exp_ms (renew only)
  *   - admin_purge: no extra fields (site-wide revoke: grants, requests, sessions)
+ *   - admin_audit_list: category (all|login|access|admin|security), optional
+ *                       before_id + limit (default 30, max 100)
+ *   - admin_audit_delete: ids[] (1..100) | clear_all=true | category (not all)
  */
 
 import {
@@ -36,6 +39,16 @@ import {
 } from "./crypto.js";
 import { sanitizeNext } from "./origin.js";
 import { changesOf, scheduleCleanup, UniqueConstraintError } from "./db.js";
+import {
+  AUDIT_DELETE_ACTION,
+  AUDIT_DELETE_MAX_IDS,
+  AUDIT_DELETE_PATH,
+  AUDIT_LIST_ACTION,
+  AUDIT_LIST_PATH,
+  AUDIT_PAGE_DEFAULT_LIMIT,
+  AUDIT_PAGE_MAX_LIMIT,
+  isAuditCategory,
+} from "./protocol.js";
 import { renderScannerPage } from "./ui.js";
 import { buildApplyNotification, sendWebhook } from "./webhook.js";
 
@@ -258,7 +271,9 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
     action === "admin_list" ||
     action === "admin_decide" ||
     action === "admin_revoke" ||
-    action === "admin_purge"
+    action === "admin_purge" ||
+    action === AUDIT_LIST_ACTION ||
+    action === AUDIT_DELETE_ACTION
   ) {
     const admin = config.adminKeysMap.get(actorId);
     if (!admin) throw new ApiError(401, "invalid_signature");
@@ -383,7 +398,7 @@ async function handleChallenge(request, config, ctx, repo) {
   if (changesOf(results[0]) === 0) {
     throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
   }
-  scheduleCleanup(ctx, repo, now, config.origin);
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
 
   const safeNext = sanitizeNext(typeof body.next === "string" ? body.next : null, config.origin);
   const headers = new Headers();
@@ -759,7 +774,7 @@ async function handleAdminList(request, config, ctx, repo) {
     now,
   });
   await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
-  scheduleCleanup(ctx, repo, now, config.origin);
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
 
   const [pendingRows, grantRows, auditRows] = await Promise.all([
     repo.listPendingRequests(),
@@ -982,6 +997,145 @@ async function handleAdminPurge(request, config, repo) {
   });
 }
 
+function parseAuditLimit(raw) {
+  if (raw === undefined || raw === null || raw === "") return AUDIT_PAGE_DEFAULT_LIMIT;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > AUDIT_PAGE_MAX_LIMIT) {
+    throw new ApiError(400, "invalid_limit");
+  }
+  return raw;
+}
+
+function parseAuditBeforeId(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+    throw new ApiError(400, "invalid_request");
+  }
+  return raw;
+}
+
+/**
+ * Cursor-paginated, category-filtered audit log read (admin signed).
+ * Returns items / has_more / next_before_id for gapless infinite scroll.
+ */
+async function handleAdminAuditList(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const category = body.category === undefined || body.category === null || body.category === ""
+    ? "all"
+    : body.category;
+  if (!isAuditCategory(category)) throw new ApiError(400, "invalid_category");
+  const limit = parseAuditLimit(body.limit);
+  const beforeId = parseAuditBeforeId(body.before_id);
+
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: AUDIT_LIST_ACTION,
+    apiPath: AUDIT_LIST_PATH,
+    fields: {
+      targetDeviceId: beforeId === null ? "" : String(beforeId),
+      decision: category,
+      grantExpMs: String(limit),
+    },
+    now,
+  });
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+
+  const page = await repo.listAuditPage({ limit, beforeId, category });
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    serverNow: now,
+    category,
+    limit,
+    items: page.rows.map(publicAuditRow),
+    has_more: page.hasMore,
+    next_before_id: page.nextBeforeId,
+  });
+}
+
+/** Validate the delete request into a signing plan shared by client and server. */
+function parseAuditDeleteRequest(body) {
+  let ids = null;
+  if (body.ids !== undefined && body.ids !== null) {
+    if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > AUDIT_DELETE_MAX_IDS) {
+      throw new ApiError(400, "invalid_request");
+    }
+    const unique = new Set();
+    for (const value of body.ids) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+        throw new ApiError(400, "invalid_request");
+      }
+      unique.add(value);
+    }
+    ids = [...unique].sort((a, b) => a - b);
+  }
+  const clearAll = body.clear_all === true;
+  const rawCategory = body.category === undefined || body.category === null || body.category === ""
+    ? null
+    : body.category;
+  if (rawCategory !== null && !isAuditCategory(rawCategory)) {
+    throw new ApiError(400, "invalid_category");
+  }
+  if (ids !== null) {
+    return { mode: "ids", ids, category: null, signTarget: ids.join(","), signDecision: "ids" };
+  }
+  if (clearAll) {
+    return { mode: "clear_all", ids: null, category: null, signTarget: "", signDecision: "clear_all" };
+  }
+  if (rawCategory !== null && rawCategory !== "all") {
+    return { mode: "category", ids: null, category: rawCategory, signTarget: rawCategory, signDecision: "category" };
+  }
+  throw new ApiError(400, "invalid_request");
+}
+
+/**
+ * Delete audit rows of the current origin: explicit ids, a category filter or
+ * clear_all. Signed with the dedicated admin_audit_delete action; the nonce
+ * is consumed in the same batch as the DELETE.
+ */
+async function handleAdminAuditDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const plan = parseAuditDeleteRequest(body);
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: AUDIT_DELETE_ACTION,
+    apiPath: AUDIT_DELETE_PATH,
+    fields: {
+      targetDeviceId: plan.signTarget,
+      decision: plan.signDecision,
+      grantExpMs: "",
+    },
+    now,
+  });
+
+  const results = await runBatch(repo.adminAuditDelete({
+    mode: plan.mode,
+    ids: plan.ids,
+    category: plan.category,
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  return jsonResponse({
+    ok: true,
+    mode: plan.mode,
+    deleted_count: changesOf(results[0]),
+    serverNow: now,
+  });
+}
+
 async function handleLogout(request, config, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
@@ -1032,6 +1186,10 @@ export async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminRevoke(request, config, repo);
       case "/__scanlatch/admin/purge":
         return await handleAdminPurge(request, config, repo);
+      case "/__scanlatch/admin/audit":
+        return await handleAdminAuditList(request, config, ctx, repo);
+      case "/__scanlatch/admin/audit/delete":
+        return await handleAdminAuditDelete(request, config, repo);
       case "/__scanlatch/logout":
         return await handleLogout(request, config, repo);
       default:

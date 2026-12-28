@@ -12,6 +12,7 @@ import com.scanlatch.app.crypto.PayloadSigner
 import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.ApiException
+import com.scanlatch.app.data.AuditEvent
 import com.scanlatch.app.data.OriginNormalizer
 import com.scanlatch.app.data.ProbeInfo
 import com.scanlatch.app.data.QrPayload
@@ -73,6 +74,22 @@ sealed interface PurgeResult {
     data class Failed(val message: String) : PurgeResult
 }
 
+/** Audit tab state: one filtered, cursor-paginated stream per admin site. */
+data class AuditUiState(
+    val items: List<AuditEvent> = emptyList(),
+    val category: String = "all",
+    val hasMore: Boolean = false,
+    val nextBeforeId: Long? = null,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+)
+
+sealed interface AuditDeleteResult {
+    data class Done(val deleted: Int) : AuditDeleteResult
+    data class Failed(val message: String) : AuditDeleteResult
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SiteStore(application)
     private val keyManager = DeviceKeyManager()
@@ -90,6 +107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val scanState = MutableStateFlow<ScanUiState>(ScanUiState.Idle)
     val recovery = MutableStateFlow<RecoveryState?>(null)
     val notice = MutableStateFlow<String?>(null)
+    val auditState = MutableStateFlow(AuditUiState())
 
     @Volatile
     private var activityRef: FragmentActivity? = null
@@ -376,6 +394,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         if (updated != latest) saveSites(updated)
+    }
+
+    /* ------------------------------ audit log ------------------------------ */
+
+    /** Start a fresh audit view (category = all) whenever an admin screen opens. */
+    fun resetAudit() {
+        auditState.value = AuditUiState()
+    }
+
+    /** Switch the audit filter; the AuditTab LaunchedEffect then loads page one. */
+    fun setAuditCategory(origin: String, category: String) {
+        auditState.value = AuditUiState(category = category, loading = true)
+    }
+
+    /** Load/reload the first page for the current category. */
+    fun loadAudit(origin: String) {
+        val category = auditState.value.category
+        auditState.value = auditState.value.copy(loading = true, loadingMore = false, error = null)
+        viewModelScope.launch(Dispatchers.IO) { fetchAuditPage(origin, category, null, append = false) }
+    }
+
+    /** Append the next cursor page when the list is near its end. */
+    fun loadMoreAudit(origin: String) {
+        val snapshot = auditState.value
+        if (snapshot.loading || snapshot.loadingMore || !snapshot.hasMore) return
+        val beforeId = snapshot.nextBeforeId ?: return
+        auditState.value = snapshot.copy(loadingMore = true)
+        viewModelScope.launch(Dispatchers.IO) { fetchAuditPage(origin, snapshot.category, beforeId, append = true) }
+    }
+
+    private suspend fun fetchAuditPage(origin: String, category: String, beforeId: Long?, append: Boolean) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        if (site.role != SiteRole.ADMIN) return
+        try {
+            val signer = signerFor(
+                alias = keyManager.aliasFor(origin),
+                title = "读取审计日志",
+                subtitle = biometricSubtitle("读取审计日志", resolveSiteName(origin, site)),
+            )
+            val page = api.adminAuditList(origin, signer, kid, category, AUDIT_PAGE_LIMIT, beforeId)
+            val current = auditState.value
+            if (current.category != category) return
+            val merged = if (append) {
+                val known = current.items.map { it.id }.toHashSet()
+                current.items + page.items.filter { it.id !in known }
+            } else {
+                page.items
+            }
+            auditState.value = current.copy(
+                items = merged,
+                hasMore = page.hasMore,
+                nextBeforeId = page.nextBeforeId,
+                loading = false,
+                loadingMore = false,
+                error = null,
+            )
+        } catch (e: DeviceKeyException) {
+            reportKeyProblem(origin, SiteRole.ADMIN, e)
+            auditState.value = auditState.value.copy(loading = false, loadingMore = false, error = e.message ?: "读取失败")
+        } catch (e: ApiException) {
+            auditState.value = auditState.value.copy(loading = false, loadingMore = false, error = mapApiError(e))
+        } catch (_: Exception) {
+            auditState.value = auditState.value.copy(loading = false, loadingMore = false, error = "读取失败")
+        }
+    }
+
+    /**
+     * Delete audit rows for the current origin: explicit ids, a category filter
+     * or clear_all. Callers gate this behind BiometricPrompt.
+     */
+    suspend fun deleteAudit(
+        origin: String,
+        ids: List<Long>? = null,
+        clearAll: Boolean = false,
+        category: String? = null,
+    ): AuditDeleteResult = withContext(Dispatchers.IO) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return@withContext AuditDeleteResult.Failed("站点不存在")
+        val kid = site.kid ?: return@withContext AuditDeleteResult.Failed("本机缺少管理员标识")
+        try {
+            val signer = signerFor(
+                alias = keyManager.aliasFor(origin),
+                title = "删除审计日志",
+                subtitle = biometricSubtitle("删除审计日志", resolveSiteName(origin, site)),
+            )
+            val json = when {
+                ids != null -> api.adminAuditDeleteByIds(origin, signer, kid, ids)
+                clearAll -> api.adminAuditClearAll(origin, signer, kid)
+                category != null -> api.adminAuditDeleteByCategory(origin, signer, kid, category)
+                else -> return@withContext AuditDeleteResult.Failed("参数无效")
+            }
+            AuditDeleteResult.Done(json.optInt("deleted_count", 0))
+        } catch (e: DeviceKeyException) {
+            reportKeyProblem(origin, SiteRole.ADMIN, e)
+            AuditDeleteResult.Failed(e.message ?: "签名失败")
+        } catch (e: ApiException) {
+            AuditDeleteResult.Failed(mapApiError(e))
+        } catch (_: Exception) {
+            AuditDeleteResult.Failed("删除失败")
+        }
     }
 
     fun refreshAdminBadges() {
@@ -811,6 +929,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private companion object {
+        const val AUDIT_PAGE_LIMIT = 30
         val SID_RE = Regex("^[A-Za-z0-9_-]{22,86}$")
         val CODE_RE = Regex("^[0-9]{2}-[0-9]{2}$")
     }

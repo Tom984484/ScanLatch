@@ -7,6 +7,7 @@
  */
 
 import { DbUnavailableError } from "./config.js";
+import { auditCategoryPredicate } from "./protocol.js";
 
 /**
  * Idempotent schema bootstrap for zero-CLI deployments (Cloudflare dashboard
@@ -489,6 +490,40 @@ export function createRepository(rawDb, origin) {
       );
     },
 
+    /**
+     * Cursor-paginated audit query: newest first by monotonically increasing id.
+     * Fetches limit+1 rows to report has_more / next_before_id without COUNT(*).
+     */
+    listAuditPage({ limit = 30, beforeId = null, category = "all" } = {}) {
+      const size = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 30), 100);
+      const where = ["origin = ?"];
+      const params = [origin];
+      if (beforeId !== null && beforeId !== undefined) {
+        where.push("id < ?");
+        params.push(beforeId);
+      }
+      if (category && category !== "all") {
+        const predicate = auditCategoryPredicate(category);
+        where.push(`(${predicate.sql})`);
+        params.push(...predicate.params);
+      }
+      return all(
+        `SELECT id, event_type, actor_id, target_id, detail_json, client_ip, created_at
+         FROM __scanlatch_audit
+         WHERE ${where.join(" AND ")}
+         ORDER BY id DESC LIMIT ?`,
+        ...params, size + 1,
+      ).then((rows) => {
+        const hasMore = rows.length > size;
+        const page = hasMore ? rows.slice(0, size) : rows;
+        return {
+          rows: page,
+          hasMore,
+          nextBeforeId: hasMore && page.length > 0 ? Number(page[page.length - 1].id) : null,
+        };
+      });
+    },
+
     /* --------------------------- admin write side --------------------------- */
 
     adminDecide(params) {
@@ -686,13 +721,43 @@ export function createRepository(rawDb, origin) {
       return batch([sGrants, sRequests, sSessions, sAudit, sNonce]);
     },
 
+    /**
+     * Delete audit rows for this origin only (ids list, a category filter, or
+     * clear_all). The nonce is consumed in the same batch, so a replayed
+     * delete request is rejected even when it matched zero rows.
+     */
+    adminAuditDelete(params) {
+      let sql;
+      let args;
+      if (params.mode === "ids") {
+        sql = `DELETE FROM __scanlatch_audit WHERE origin = ? AND id IN (${params.ids.map(() => "?").join(", ")})`;
+        args = [origin, ...params.ids];
+      } else if (params.mode === "clear_all") {
+        sql = `DELETE FROM __scanlatch_audit WHERE origin = ?`;
+        args = [origin];
+      } else {
+        const predicate = auditCategoryPredicate(params.category);
+        sql = `DELETE FROM __scanlatch_audit WHERE origin = ? AND (${predicate.sql})`;
+        args = [origin, ...predicate.params];
+      }
+      return batch([
+        stmt(db, sql, ...args),
+        stmt(db, `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`, origin, params.nonce, params.nonceExpiresAt),
+      ]);
+    },
+
     /* ---------------------------- async cleanup ----------------------------- */
 
-    cleanupExpired(now) {
+    cleanupExpired(now, auditRetentionMs = 7 * 24 * 60 * 60 * 1000) {
+      const retention = Number.isFinite(auditRetentionMs) && auditRetentionMs > 0
+        ? auditRetentionMs
+        : 7 * 24 * 60 * 60 * 1000;
+      const auditCutoff = now - retention;
       return batch([
         stmt(db, `DELETE FROM __scanlatch_challenges WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_nonces WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_sessions WHERE origin = ? AND expires_at <= ?`, origin, now),
+        stmt(db, `DELETE FROM __scanlatch_audit WHERE origin = ? AND created_at < ?`, origin, auditCutoff),
       ]);
     },
   };
@@ -702,11 +767,11 @@ export function createRepository(rawDb, origin) {
 const lastCleanupAt = new Map();
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
-export function scheduleCleanup(ctx, repository, now, origin) {
+export function scheduleCleanup(ctx, repository, now, origin, auditRetentionMs) {
   const previous = lastCleanupAt.get(origin) ?? 0;
   if (now - previous < CLEANUP_INTERVAL_MS) return;
   lastCleanupAt.set(origin, now);
-  const task = repository.cleanupExpired(now).catch(() => {});
+  const task = repository.cleanupExpired(now, auditRetentionMs).catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
   else void task;
 }

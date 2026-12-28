@@ -596,6 +596,8 @@ const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
 const DEFAULT_SESSION_TTL = 86400;
 const MAX_SESSION_TTL = 604800;
 const MAX_SITE_NAME_CHARS = 40;
+const DEFAULT_AUDIT_RETENTION_DAYS = 7;
+const MAX_AUDIT_RETENTION_DAYS = 365;
 
 class ConfigError extends Error {
   constructor(code) {
@@ -643,6 +645,23 @@ function parseSiteName(raw) {
   return Array.from(cleaned).slice(0, MAX_SITE_NAME_CHARS).join("");
 }
 
+/**
+ * SCANLATCH_AUDIT_RETENTION_DAYS is optional (default 7). Like SESSION_TTL it
+ * is strict Fail-Closed: unset/empty -> default, anything that is not a plain
+ * integer in 1..365 surfaces as 503 invalid_audit_retention_days.
+ */
+function parseAuditRetentionDays(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_AUDIT_RETENTION_DAYS;
+  const text = String(raw).trim();
+  if (text === "") return DEFAULT_AUDIT_RETENTION_DAYS;
+  if (!SESSION_TTL_RE.test(text)) throw new ConfigError("invalid_audit_retention_days");
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_AUDIT_RETENTION_DAYS) {
+    throw new ConfigError("invalid_audit_retention_days");
+  }
+  return parsed;
+}
+
 async function loadConfig(env) {
   const source = env && typeof env === "object" ? env : {};
 
@@ -676,6 +695,7 @@ async function loadConfig(env) {
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
   const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
+  const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
   return Object.freeze({
     origin,
@@ -691,6 +711,8 @@ async function loadConfig(env) {
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,
     siteName,
+    auditRetentionDays,
+    auditRetentionMs: auditRetentionDays * 24 * 60 * 60 * 1000,
   });
 }
 
@@ -710,9 +732,70 @@ async function configHashForTests(rawAdminKeys) {
 return { CONFIG_ERROR_HEADER, ConfigError, DbUnavailableError, loadConfig, assertDatabase, configHashForTests };
 })();
 
-/* ======================= edge/src/db.js ======================= */
+/* ======================= edge/src/protocol.js ======================= */
 const __m3 = (() => {
+/**
+ * Shared audit-log protocol constants: signed action names, filter categories
+ * and paging limits. Dependency-free so db.js, routes.js and tests agree on
+ * one definition (bundled into the paste-ready artifacts automatically).
+ */
+
+const AUDIT_LIST_ACTION = "admin_audit_list";
+const AUDIT_DELETE_ACTION = "admin_audit_delete";
+
+const AUDIT_LIST_PATH = "/__scanlatch/admin/audit";
+const AUDIT_DELETE_PATH = "/__scanlatch/admin/audit/delete";
+
+const AUDIT_CATEGORIES = Object.freeze(["all", "login", "access", "admin", "security"]);
+
+const AUDIT_PAGE_DEFAULT_LIMIT = 30;
+const AUDIT_PAGE_MAX_LIMIT = 100;
+const AUDIT_DELETE_MAX_IDS = 100;
+
+/**
+ * Event types owned by an explicit category. `security` is the complement:
+ * every event type not listed here (revocations, denials, unknown events).
+ */
+const CATEGORY_EVENT_TYPES = Object.freeze({
+  login: Object.freeze(["challenge_issued", "approval_submitted", "session_issued"]),
+  access: Object.freeze(["access_applied", "grant_decided"]),
+  admin: Object.freeze(["site_purged"]),
+});
+
+function isAuditCategory(value) {
+  return typeof value === "string" && AUDIT_CATEGORIES.includes(value);
+}
+
+/**
+ * SQL predicate fragment (without "AND") for a category, with bound params.
+ * Category strings are validated against the fixed catalogue before use.
+ */
+function auditCategoryPredicate(category) {
+  if (category === undefined || category === null || category === "all") {
+    return { sql: "1 = 1", params: [] };
+  }
+  if (category === "security") {
+    const known = [
+      ...CATEGORY_EVENT_TYPES.login,
+      ...CATEGORY_EVENT_TYPES.access,
+      ...CATEGORY_EVENT_TYPES.admin,
+    ];
+    return {
+      sql: `event_type NOT IN (${known.map(() => "?").join(", ")})`,
+      params: known,
+    };
+  }
+  const list = CATEGORY_EVENT_TYPES[category];
+  if (!list) return { sql: "1 = 0", params: [] };
+  return { sql: `event_type IN (${list.map(() => "?").join(", ")})`, params: [...list] };
+}
+return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
+})();
+
+/* ======================= edge/src/db.js ======================= */
+const __m4 = (() => {
   const { DbUnavailableError } = __m2;
+  const { auditCategoryPredicate } = __m3;
 /**
  * D1 data-access layer.
  *
@@ -720,6 +803,7 @@ const __m3 = (() => {
  * carries `origin = ?` in its WHERE clause. Routes never touch raw D1.
  * Cross-table state transitions are expressed as a single D1 batch().
  */
+
 
 
 
@@ -1204,6 +1288,40 @@ function createRepository(rawDb, origin) {
       );
     },
 
+    /**
+     * Cursor-paginated audit query: newest first by monotonically increasing id.
+     * Fetches limit+1 rows to report has_more / next_before_id without COUNT(*).
+     */
+    listAuditPage({ limit = 30, beforeId = null, category = "all" } = {}) {
+      const size = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 30), 100);
+      const where = ["origin = ?"];
+      const params = [origin];
+      if (beforeId !== null && beforeId !== undefined) {
+        where.push("id < ?");
+        params.push(beforeId);
+      }
+      if (category && category !== "all") {
+        const predicate = auditCategoryPredicate(category);
+        where.push(`(${predicate.sql})`);
+        params.push(...predicate.params);
+      }
+      return all(
+        `SELECT id, event_type, actor_id, target_id, detail_json, client_ip, created_at
+         FROM __scanlatch_audit
+         WHERE ${where.join(" AND ")}
+         ORDER BY id DESC LIMIT ?`,
+        ...params, size + 1,
+      ).then((rows) => {
+        const hasMore = rows.length > size;
+        const page = hasMore ? rows.slice(0, size) : rows;
+        return {
+          rows: page,
+          hasMore,
+          nextBeforeId: hasMore && page.length > 0 ? Number(page[page.length - 1].id) : null,
+        };
+      });
+    },
+
     /* --------------------------- admin write side --------------------------- */
 
     adminDecide(params) {
@@ -1401,13 +1519,43 @@ function createRepository(rawDb, origin) {
       return batch([sGrants, sRequests, sSessions, sAudit, sNonce]);
     },
 
+    /**
+     * Delete audit rows for this origin only (ids list, a category filter, or
+     * clear_all). The nonce is consumed in the same batch, so a replayed
+     * delete request is rejected even when it matched zero rows.
+     */
+    adminAuditDelete(params) {
+      let sql;
+      let args;
+      if (params.mode === "ids") {
+        sql = `DELETE FROM __scanlatch_audit WHERE origin = ? AND id IN (${params.ids.map(() => "?").join(", ")})`;
+        args = [origin, ...params.ids];
+      } else if (params.mode === "clear_all") {
+        sql = `DELETE FROM __scanlatch_audit WHERE origin = ?`;
+        args = [origin];
+      } else {
+        const predicate = auditCategoryPredicate(params.category);
+        sql = `DELETE FROM __scanlatch_audit WHERE origin = ? AND (${predicate.sql})`;
+        args = [origin, ...predicate.params];
+      }
+      return batch([
+        stmt(db, sql, ...args),
+        stmt(db, `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`, origin, params.nonce, params.nonceExpiresAt),
+      ]);
+    },
+
     /* ---------------------------- async cleanup ----------------------------- */
 
-    cleanupExpired(now) {
+    cleanupExpired(now, auditRetentionMs = 7 * 24 * 60 * 60 * 1000) {
+      const retention = Number.isFinite(auditRetentionMs) && auditRetentionMs > 0
+        ? auditRetentionMs
+        : 7 * 24 * 60 * 60 * 1000;
+      const auditCutoff = now - retention;
       return batch([
         stmt(db, `DELETE FROM __scanlatch_challenges WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_nonces WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_sessions WHERE origin = ? AND expires_at <= ?`, origin, now),
+        stmt(db, `DELETE FROM __scanlatch_audit WHERE origin = ? AND created_at < ?`, origin, auditCutoff),
       ]);
     },
   };
@@ -1417,11 +1565,11 @@ function createRepository(rawDb, origin) {
 const lastCleanupAt = new Map();
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
-function scheduleCleanup(ctx, repository, now, origin) {
+function scheduleCleanup(ctx, repository, now, origin, auditRetentionMs) {
   const previous = lastCleanupAt.get(origin) ?? 0;
   if (now - previous < CLEANUP_INTERVAL_MS) return;
   lastCleanupAt.set(origin, now);
-  const task = repository.cleanupExpired(now).catch(() => {});
+  const task = repository.cleanupExpired(now, auditRetentionMs).catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
   else void task;
 }
@@ -1433,7 +1581,7 @@ return { SCHEMA_STATEMENTS, ensureSchema, UniqueConstraintError, changesOf, crea
 })();
 
 /* ======================= edge/src/brand.js ======================= */
-const __m4 = (() => {
+const __m5 = (() => {
 /**
  * ScanLatch brand assets — GENERATED FILE, do not edit by hand.
  *
@@ -1521,8 +1669,8 @@ return { BRAND_COLORS, MARK_VIEWBOX, MARK_PATHS, MARK_SVG };
 })();
 
 /* ======================= edge/src/ui.js ======================= */
-const __m5 = (() => {
-  const { MARK_PATHS, MARK_SVG, MARK_VIEWBOX } = __m4;
+const __m6 = (() => {
+  const { MARK_PATHS, MARK_SVG, MARK_VIEWBOX } = __m5;
 /**
  * Built-in single-file scanner page. Zero external requests: CSS, JS and the
  * QR encoder are all embedded. The page only talks to same-origin /__scanlatch/*.
@@ -2749,7 +2897,7 @@ return { renderScannerPage };
 })();
 
 /* ======================= edge/src/webhook.js ======================= */
-const __m6 = (() => {
+const __m7 = (() => {
 /**
  * Optional notification webhook with SSRF guardrails.
  * Only public HTTPS endpoints are accepted; redirects are never followed and
@@ -2907,12 +3055,13 @@ return { isSafeWebhookUrl, sendWebhook, buildApplyNotification };
 })();
 
 /* ======================= edge/src/routes.js ======================= */
-const __m7 = (() => {
+const __m8 = (() => {
   const { buildPayload, constantTimeEqual, cleanText, createBindCookie, deriveDeviceIdentity, deriveSessionId, hashBindCookie, randomToken, randomVerifyCode, sanitizeRemark, sha256B64url, signSessionCookie, validDeviceId, validNonce, validSid, verifyBindCookie, verifySessionCookie, verifySignature } = __m1;
   const { sanitizeNext } = __m0;
-  const { changesOf, scheduleCleanup, UniqueConstraintError } = __m3;
-  const { renderScannerPage } = __m5;
-  const { buildApplyNotification, sendWebhook } = __m6;
+  const { changesOf, scheduleCleanup, UniqueConstraintError } = __m4;
+  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, isAuditCategory } = __m3;
+  const { renderScannerPage } = __m6;
+  const { buildApplyNotification, sendWebhook } = __m7;
 /**
  * /__scanlatch/* API implementation.
  *
@@ -2927,7 +3076,11 @@ const __m7 = (() => {
  *   - admin_revoke: target_device_id, decision (revoke|renew; omitted = revoke),
  *                   grant_exp_ms (renew only)
  *   - admin_purge: no extra fields (site-wide revoke: grants, requests, sessions)
+ *   - admin_audit_list: category (all|login|access|admin|security), optional
+ *                       before_id + limit (default 30, max 100)
+ *   - admin_audit_delete: ids[] (1..100) | clear_all=true | category (not all)
  */
+
 
 
 
@@ -3154,7 +3307,9 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
     action === "admin_list" ||
     action === "admin_decide" ||
     action === "admin_revoke" ||
-    action === "admin_purge"
+    action === "admin_purge" ||
+    action === AUDIT_LIST_ACTION ||
+    action === AUDIT_DELETE_ACTION
   ) {
     const admin = config.adminKeysMap.get(actorId);
     if (!admin) throw new ApiError(401, "invalid_signature");
@@ -3279,7 +3434,7 @@ async function handleChallenge(request, config, ctx, repo) {
   if (changesOf(results[0]) === 0) {
     throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
   }
-  scheduleCleanup(ctx, repo, now, config.origin);
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
 
   const safeNext = sanitizeNext(typeof body.next === "string" ? body.next : null, config.origin);
   const headers = new Headers();
@@ -3655,7 +3810,7 @@ async function handleAdminList(request, config, ctx, repo) {
     now,
   });
   await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
-  scheduleCleanup(ctx, repo, now, config.origin);
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
 
   const [pendingRows, grantRows, auditRows] = await Promise.all([
     repo.listPendingRequests(),
@@ -3878,6 +4033,145 @@ async function handleAdminPurge(request, config, repo) {
   });
 }
 
+function parseAuditLimit(raw) {
+  if (raw === undefined || raw === null || raw === "") return AUDIT_PAGE_DEFAULT_LIMIT;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > AUDIT_PAGE_MAX_LIMIT) {
+    throw new ApiError(400, "invalid_limit");
+  }
+  return raw;
+}
+
+function parseAuditBeforeId(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+    throw new ApiError(400, "invalid_request");
+  }
+  return raw;
+}
+
+/**
+ * Cursor-paginated, category-filtered audit log read (admin signed).
+ * Returns items / has_more / next_before_id for gapless infinite scroll.
+ */
+async function handleAdminAuditList(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const category = body.category === undefined || body.category === null || body.category === ""
+    ? "all"
+    : body.category;
+  if (!isAuditCategory(category)) throw new ApiError(400, "invalid_category");
+  const limit = parseAuditLimit(body.limit);
+  const beforeId = parseAuditBeforeId(body.before_id);
+
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: AUDIT_LIST_ACTION,
+    apiPath: AUDIT_LIST_PATH,
+    fields: {
+      targetDeviceId: beforeId === null ? "" : String(beforeId),
+      decision: category,
+      grantExpMs: String(limit),
+    },
+    now,
+  });
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+
+  const page = await repo.listAuditPage({ limit, beforeId, category });
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    serverNow: now,
+    category,
+    limit,
+    items: page.rows.map(publicAuditRow),
+    has_more: page.hasMore,
+    next_before_id: page.nextBeforeId,
+  });
+}
+
+/** Validate the delete request into a signing plan shared by client and server. */
+function parseAuditDeleteRequest(body) {
+  let ids = null;
+  if (body.ids !== undefined && body.ids !== null) {
+    if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > AUDIT_DELETE_MAX_IDS) {
+      throw new ApiError(400, "invalid_request");
+    }
+    const unique = new Set();
+    for (const value of body.ids) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+        throw new ApiError(400, "invalid_request");
+      }
+      unique.add(value);
+    }
+    ids = [...unique].sort((a, b) => a - b);
+  }
+  const clearAll = body.clear_all === true;
+  const rawCategory = body.category === undefined || body.category === null || body.category === ""
+    ? null
+    : body.category;
+  if (rawCategory !== null && !isAuditCategory(rawCategory)) {
+    throw new ApiError(400, "invalid_category");
+  }
+  if (ids !== null) {
+    return { mode: "ids", ids, category: null, signTarget: ids.join(","), signDecision: "ids" };
+  }
+  if (clearAll) {
+    return { mode: "clear_all", ids: null, category: null, signTarget: "", signDecision: "clear_all" };
+  }
+  if (rawCategory !== null && rawCategory !== "all") {
+    return { mode: "category", ids: null, category: rawCategory, signTarget: rawCategory, signDecision: "category" };
+  }
+  throw new ApiError(400, "invalid_request");
+}
+
+/**
+ * Delete audit rows of the current origin: explicit ids, a category filter or
+ * clear_all. Signed with the dedicated admin_audit_delete action; the nonce
+ * is consumed in the same batch as the DELETE.
+ */
+async function handleAdminAuditDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const plan = parseAuditDeleteRequest(body);
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: AUDIT_DELETE_ACTION,
+    apiPath: AUDIT_DELETE_PATH,
+    fields: {
+      targetDeviceId: plan.signTarget,
+      decision: plan.signDecision,
+      grantExpMs: "",
+    },
+    now,
+  });
+
+  const results = await runBatch(repo.adminAuditDelete({
+    mode: plan.mode,
+    ids: plan.ids,
+    category: plan.category,
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  return jsonResponse({
+    ok: true,
+    mode: plan.mode,
+    deleted_count: changesOf(results[0]),
+    serverNow: now,
+  });
+}
+
 async function handleLogout(request, config, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
@@ -3928,6 +4222,10 @@ async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminRevoke(request, config, repo);
       case "/__scanlatch/admin/purge":
         return await handleAdminPurge(request, config, repo);
+      case "/__scanlatch/admin/audit":
+        return await handleAdminAuditList(request, config, ctx, repo);
+      case "/__scanlatch/admin/audit/delete":
+        return await handleAdminAuditDelete(request, config, repo);
       case "/__scanlatch/logout":
         return await handleLogout(request, config, repo);
       default:
@@ -3944,13 +4242,13 @@ return { SESSION_COOKIE, BIND_COOKIE, jsonResponse, apiErrorResponse, htmlRespon
 })();
 
 /* ======================= edge/src/index.js ======================= */
-const __m8 = (() => {
+const __m9 = (() => {
   const { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } = __m2;
-  const { createRepository } = __m3;
+  const { createRepository } = __m4;
   const { acceptsHtml, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } = __m0;
-  const { SESSION_COOKIE, authRequiredResponse, handleInternal, htmlResponse, readCookie } = __m7;
+  const { SESSION_COOKIE, authRequiredResponse, handleInternal, htmlResponse, readCookie } = __m8;
   const { verifySessionCookie } = __m1;
-  const { renderScannerPage } = __m5;
+  const { renderScannerPage } = __m6;
 /**
  * ScanLatch edge gate entry points:
  *   Workers: `export default { fetch: withScanLatch(yourHandler) }`
@@ -4156,9 +4454,9 @@ return { withScanLatch, onRequest, __scanLatchDispatchForTests: dispatch };
 })();
 
 /* ======================= edge/examples/demo/worker.js ======================= */
-const __m9 = (() => {
-  const { withScanLatch } = __m8;
-  const { ensureSchema } = __m3;
+const __m10 = (() => {
+  const { withScanLatch } = __m9;
+  const { ensureSchema } = __m4;
 /**
  * ScanLatch 单文件示例站（Cloudflare Workers 网页控制台粘贴测试用）。
  *
@@ -4460,4 +4758,4 @@ const __default = {
 return { default: __default };
 })();
 
-export default __m9.default;
+export default __m10.default;

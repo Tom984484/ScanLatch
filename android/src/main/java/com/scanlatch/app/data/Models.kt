@@ -83,6 +83,13 @@ data class AuditEvent(
     val createdAt: Long,
 )
 
+/** One cursor page of audit logs from POST /__scanlatch/admin/audit. */
+data class AuditPage(
+    val items: List<AuditEvent>,
+    val hasMore: Boolean,
+    val nextBeforeId: Long?,
+)
+
 data class AdminListData(
     val pending: List<PendingRequest>,
     val grants: List<GrantInfo>,

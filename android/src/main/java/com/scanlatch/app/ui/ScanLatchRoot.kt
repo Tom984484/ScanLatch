@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -15,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,6 +71,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -194,6 +198,25 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
         if (message != null) {
             Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             viewModel.clearNotice()
+        }
+    }
+
+    // System back / predictive back mirrors the in-app back stack level by level.
+    // Only the plain home screen (no overlay) lets the system exit the app.
+    val backConsumed = locked || setup != null || recovery != null ||
+        scanState !is ScanUiState.Idle || screen !is Screen.Home || scannerOpen
+    BackHandler(enabled = backConsumed) {
+        when {
+            locked -> Unit
+            scannerOpen -> scannerOpen = false
+            scanState !is ScanUiState.Idle -> viewModel.clearScan()
+            setup != null -> {
+                viewModel.clearSetup()
+                screen = Screen.Home
+            }
+            recovery != null -> viewModel.dismissRecovery()
+            screen is Screen.AddSite || screen is Screen.AdminDetail -> screen = Screen.Home
+            else -> Unit
         }
     }
 
@@ -704,6 +727,8 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
 private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
     val colors = LocalScanLatchColors.current
     var confirmExit by remember { mutableStateOf(false) }
+    // System back asks for the same one-time-secret confirmation as the top-bar back arrow.
+    BackHandler { confirmExit = true }
     // One-time SCANLATCH_SESSION_SECRET is on screen: block screenshots and screen recording.
     SecureScreenFlag(true)
     Scaffold(
@@ -976,7 +1001,23 @@ private fun AdminSiteScreen(
     var purging by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(origin) { viewModel.loadAdminData(origin) }
+    LaunchedEffect(origin) {
+        viewModel.loadAdminData(origin)
+        viewModel.resetAudit()
+    }
+
+    // While a secondary panel/dialog is open, back closes it first (the root
+    // BackHandler then handles the next press by returning to Screen.Home).
+    val dialogOpen = approveTarget != null || renewTarget != null || revokeTarget != null ||
+        renameOpen || confirmPurge || unreachableReason != null
+    BackHandler(enabled = dialogOpen) {
+        approveTarget = null
+        renewTarget = null
+        revokeTarget = null
+        renameOpen = false
+        confirmPurge = false
+        unreachableReason = null
+    }
 
     fun runPurge() {
         if (purging) return
@@ -1134,7 +1175,7 @@ private fun AdminSiteScreen(
                         onRevoke = { revokeTarget = it },
                     )
 
-                    else -> AuditTab(data)
+                    else -> AuditTab(origin = origin, viewModel = viewModel, activity = activity)
                 }
             }
 
@@ -1524,70 +1565,277 @@ private fun StatusPill(status: String, expired: Boolean) {
     }
 }
 
+private val AUDIT_FILTERS: List<Pair<String, String>> = listOf(
+    "all" to "全部",
+    "login" to "登录",
+    "access" to "申请与审批",
+    "admin" to "管理操作",
+    "security" to "异常拦截",
+)
+
 @Composable
-private fun AuditTab(data: AdminListData) {
+private fun AuditRow(event: AuditEvent, onClick: () -> Unit) {
     val colors = LocalScanLatchColors.current
-    if (data.audit.isEmpty()) {
-        EmptyTab("暂无审计事件")
-        return
-    }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.card),
+        border = BorderStroke(1.dp, colors.border),
     ) {
-        items(data.audit, key = { it.id }) { event ->
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = colors.card),
-                border = BorderStroke(1.dp, colors.border),
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.accentSoft)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = auditLabel(event.eventType),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = formatDateTime(event.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "操作者：${event.actorId.ifBlank { "—" }}　对象：${event.targetId.ifBlank { "—" }}",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textPrimary,
+            )
+            if (event.clientIp.isNotBlank()) {
+                Text(
+                    text = "IP：${event.clientIp}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                )
+            }
+            if (event.detail.isNotBlank() && event.detail != "{}") {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = event.detail,
+                    style = MonoNumeric.copy(fontSize = 11.sp, lineHeight = 16.sp),
+                    color = colors.textSecondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuditTab(origin: String, viewModel: MainViewModel, activity: FragmentActivity) {
+    val colors = LocalScanLatchColors.current
+    val state by viewModel.auditState.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var deleteTarget by remember { mutableStateOf<AuditEvent?>(null) }
+    var clearDialogOpen by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+
+    // First page whenever the tab appears or the filter changes.
+    LaunchedEffect(origin, state.category) { viewModel.loadAudit(origin) }
+
+    // Invisible infinite scroll: within 5 items of the end with hasMore -> next page.
+    val nearEnd by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) {
+                false
+            } else {
+                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                lastVisible >= total - 5
+            }
+        }
+    }
+    LaunchedEffect(nearEnd, state.hasMore, state.loading, state.loadingMore) {
+        if (nearEnd && state.hasMore && !state.loading && !state.loadingMore) {
+            viewModel.loadMoreAudit(origin)
+        }
+    }
+
+    fun runDelete(ids: List<Long>? = null, clearAll: Boolean = false, category: String? = null) {
+        if (deleting) return
+        deleting = true
+        scope.launch {
+            when (val result = viewModel.deleteAudit(origin, ids, clearAll, category)) {
+                is AuditDeleteResult.Done -> {
+                    deleting = false
+                    viewModel.setNotice(if (result.deleted > 0) "已删除 ${result.deleted} 条日志" else "没有可删除的日志")
+                    viewModel.loadAudit(origin)
+                }
+                is AuditDeleteResult.Failed -> {
+                    deleting = false
+                    viewModel.setNotice(result.message)
+                }
+            }
+        }
+    }
+
+    fun confirmDelete(title: String, ids: List<Long>? = null, clearAll: Boolean = false, category: String? = null) {
+        if (viewModel.isHardwareBiometricBound(origin)) {
+            // Legacy auth-bound key: BiometricPrompt.CryptoObject unlocks it while signing.
+            runDelete(ids, clearAll, category)
+        } else {
+            withBiometric(activity, title, biometricSubtitle(title, viewModel.siteNameOf(origin)), viewModel) {
+                runDelete(ids, clearAll, category)
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AUDIT_FILTERS.forEach { (key, label) ->
+                val selected = state.category == key
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(if (selected) colors.accent else colors.secondarySurface)
+                        .border(1.dp, if (selected) colors.accent else colors.border, RoundedCornerShape(50))
+                        .clickable(enabled = !deleting) {
+                            if (state.category == key) viewModel.loadAudit(origin)
+                            else viewModel.setAuditCategory(origin, key)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) colors.onAccent else colors.textSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "共 ${state.items.size} 条",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textSecondary,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { clearDialogOpen = true }, enabled = !deleting) {
+                Text("清理日志", color = colors.danger, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        if (state.error != null) {
+            Text(
+                text = state.error ?: "",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.danger,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+        }
+        when {
+            state.loading && state.items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = colors.accent)
+            }
+
+            state.items.isEmpty() -> EmptyTab("暂无审计事件")
+
+            else -> LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                items(state.items, key = { it.id }) { event ->
+                    AuditRow(event = event, onClick = { deleteTarget = event })
+                }
+                if (state.loadingMore) {
+                    item {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.accentSoft)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = auditLabel(event.eventType),
-                                style = MaterialTheme.typography.labelSmall,
+                            CircularProgressIndicator(
                                 color = colors.accent,
-                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp,
                             )
                         }
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            text = formatDateTime(event.createdAt),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary,
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "操作者：${event.actorId.ifBlank { "—" }}　对象：${event.targetId.ifBlank { "—" }}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textPrimary,
-                    )
-                    if (event.clientIp.isNotBlank()) {
-                        Text(
-                            text = "IP：${event.clientIp}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary,
-                        )
-                    }
-                    if (event.detail.isNotBlank() && event.detail != "{}") {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = event.detail,
-                            style = MonoNumeric.copy(fontSize = 11.sp, lineHeight = 16.sp),
-                            color = colors.textSecondary,
-                        )
                     }
                 }
             }
         }
+    }
+
+    deleteTarget?.let { event ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除日志") },
+            text = { Text("${auditLabel(event.eventType)} · ${formatDateTime(event.createdAt)}") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteTarget = null
+                        confirmDelete("删除审计日志", ids = listOf(event.id))
+                    },
+                ) { Text("删除", color = colors.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
+        )
+    }
+
+    if (clearDialogOpen) {
+        val filterLabel = AUDIT_FILTERS.firstOrNull { it.first == state.category }?.second ?: "全部"
+        AlertDialog(
+            onDismissRequest = { clearDialogOpen = false },
+            title = { Text("清理日志") },
+            text = {
+                Column {
+                    Text(
+                        if (state.category == "all") {
+                            "将清空本站点全部审计日志，不可恢复。"
+                        } else {
+                            "清理「$filterLabel」筛选下的日志，或清空全部日志。"
+                        },
+                    )
+                    if (state.category != "all") {
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = {
+                                clearDialogOpen = false
+                                confirmDelete("清理审计日志", category = state.category)
+                            },
+                        ) { Text("仅清理「$filterLabel」", color = colors.danger, fontWeight = FontWeight.SemiBold) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        clearDialogOpen = false
+                        confirmDelete("清理审计日志", clearAll = true)
+                    },
+                ) { Text("清空全部", color = colors.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { clearDialogOpen = false }) { Text("取消") }
+            },
+        )
     }
 }
 

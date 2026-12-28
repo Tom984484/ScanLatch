@@ -35,10 +35,12 @@ const BRAND = {
 
 /** class → flat colours for (page CSS variable / QR-plate canvas / Android vector). */
 const MARK_CLASSES = {
-  "bracket-top-left": { cls: "sl-c1", canvas: "#0198FC", android: "#00BEFE" },
+  // Android launcher icon sits on the light #F4F8FF background: use the deeper
+  // brand cyan (#0179FC, ≥ 3.8:1 on #F4F8FF) so brackets stay crisp.
+  "bracket-top-left": { cls: "sl-c1", canvas: "#0198FC", android: "#0179FC" },
   "bracket-top-right": { cls: "sl-c2", canvas: "#0157F7", android: "#0157F7" },
   "bracket-bottom-left": { cls: "sl-c2", canvas: "#0157F7", android: "#0157F7" },
-  "bracket-bottom-right": { cls: "sl-c1", canvas: "#0198FC", android: "#0198FC" },
+  "bracket-bottom-right": { cls: "sl-c1", canvas: "#0198FC", android: "#0179FC" },
   "shield-upper-left": { cls: "sl-s1", canvas: "#0B3FC4", android: "#3F8CFF" },
   "shield-upper-right": { cls: "sl-s2", canvas: "#0157F7", android: "#2F7BFF" },
   "shield-lower-left": { cls: "sl-s1", canvas: "#0B3FC4", android: "#3F8CFF" },

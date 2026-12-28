@@ -6,8 +6,8 @@
     <color name="brand_cyan">#00BEFE</color>
     <color name="brand_navy">#021737</color>
 
-    <!-- Splash / launch window background: brand navy (dark surface, cyan mark reads well). -->
-    <color name="launch_background">#021737</color>
-    <!-- Adaptive launcher icon background. -->
-    <color name="ic_launcher_background">#021737</color>
+    <!-- Splash / launch window background: light brand surface (no black flash). -->
+    <color name="launch_background">#F4F8FF</color>
+    <!-- Adaptive launcher icon background: light brand surface. -->
+    <color name="ic_launcher_background">#F4F8FF</color>
 </resources>

@@ -10,6 +10,8 @@ export const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
 const DEFAULT_SESSION_TTL = 86400;
 const MAX_SESSION_TTL = 604800;
 const MAX_SITE_NAME_CHARS = 40;
+const DEFAULT_AUDIT_RETENTION_DAYS = 7;
+const MAX_AUDIT_RETENTION_DAYS = 365;
 
 export class ConfigError extends Error {
   constructor(code) {
@@ -57,6 +59,23 @@ function parseSiteName(raw) {
   return Array.from(cleaned).slice(0, MAX_SITE_NAME_CHARS).join("");
 }
 
+/**
+ * SCANLATCH_AUDIT_RETENTION_DAYS is optional (default 7). Like SESSION_TTL it
+ * is strict Fail-Closed: unset/empty -> default, anything that is not a plain
+ * integer in 1..365 surfaces as 503 invalid_audit_retention_days.
+ */
+function parseAuditRetentionDays(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_AUDIT_RETENTION_DAYS;
+  const text = String(raw).trim();
+  if (text === "") return DEFAULT_AUDIT_RETENTION_DAYS;
+  if (!SESSION_TTL_RE.test(text)) throw new ConfigError("invalid_audit_retention_days");
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_AUDIT_RETENTION_DAYS) {
+    throw new ConfigError("invalid_audit_retention_days");
+  }
+  return parsed;
+}
+
 export async function loadConfig(env) {
   const source = env && typeof env === "object" ? env : {};
 
@@ -90,6 +109,7 @@ export async function loadConfig(env) {
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
   const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
+  const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
   return Object.freeze({
     origin,
@@ -105,6 +125,8 @@ export async function loadConfig(env) {
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,
     siteName,
+    auditRetentionDays,
+    auditRetentionMs: auditRetentionDays * 24 * 60 * 60 * 1000,
   });
 }
 
