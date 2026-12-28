@@ -228,7 +228,9 @@ private fun HomeScreen(
     onRefresh: () -> Unit,
 ) {
     val colors = LocalScanLatchColors.current
-    LaunchedEffect(Unit) { onRefresh() }
+    // No auto-refresh on composition: admin keys are per-use biometric-bound, so
+    // refreshing here would pop one fingerprint prompt per admin site on cold start.
+    // Refresh happens only on an explicit user gesture (pull-to-refresh).
     Scaffold(
         containerColor = colors.background,
         topBar = {
@@ -253,6 +255,11 @@ private fun HomeScreen(
                                 color = colors.textSecondary,
                             )
                         }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRefresh, enabled = !refreshing) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "刷新待审红点", tint = colors.textPrimary)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -347,7 +354,7 @@ private fun HomeScreen(
                         }
                         item {
                             Text(
-                                text = "下拉刷新会重新拉取各管理站点的待审红点；站点元数据仅保存在本机 AES-GCM 加密存储中。",
+                                text = "下拉或点右上角刷新，才会逐个验证身份并重新拉取各管理站点的待审红点（冷启动不自动刷新，避免连环弹出生物识别）；站点元数据仅保存在本机 AES-GCM 加密存储中。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textSecondary,
                                 modifier = Modifier.padding(top = 6.dp),

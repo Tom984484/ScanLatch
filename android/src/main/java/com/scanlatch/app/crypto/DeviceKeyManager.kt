@@ -74,10 +74,13 @@ class DeviceKeyManager {
     fun isUserAuthRequired(alias: String): Boolean {
         return try {
             val ks = keyStore
-            val certificate = ks.getCertificate(alias) ?: return false
-            val publicKey = certificate.publicKey
-            val factory = KeyFactory.getInstance(publicKey.algorithm, "AndroidKeyStore")
-            val info = factory.getKeySpec(publicKey, KeyInfo::class.java) as KeyInfo
+            // KeyInfo is only exposed for the *private* key entry. Passing the
+            // certificate's public key throws InvalidKeySpecException on Android,
+            // which used to be swallowed below -> auth-bound keys were reported
+            // as "not auth required" and signed directly (Key user not authenticated).
+            val privateKey = ks.getKey(alias, null) as? PrivateKey ?: return false
+            val factory = KeyFactory.getInstance(privateKey.algorithm, "AndroidKeyStore")
+            val info = factory.getKeySpec(privateKey, KeyInfo::class.java) as? KeyInfo ?: return false
             info.isUserAuthenticationRequired
         } catch (_: Exception) {
             false
@@ -223,11 +226,11 @@ class DeviceKeyManager {
         } catch (e: InvalidKeyException) {
             throw DeviceKeyException.PermanentlyInvalidated("硬件密钥已永久失效，请恢复密钥")
         } catch (e: SignatureException) {
-            throw DeviceKeyException.Unavailable("签名操作失败")
+            throw DeviceKeyException.Unavailable(signatureFailureMessage(e))
         } catch (e: DeviceKeyException) {
             throw e
         } catch (e: Exception) {
-            throw DeviceKeyException.Unavailable("签名操作失败")
+            throw DeviceKeyException.Unavailable(signatureFailureMessage(e))
         }
     }
 
@@ -242,7 +245,9 @@ class DeviceKeyManager {
             signer.update(payload)
             signer.sign()
         } catch (e: UserNotAuthenticatedException) {
-            throw DeviceKeyException.Unavailable("该密钥已绑定生物识别，必须通过 CryptoObject 解锁后签名")
+            throw DeviceKeyException.Unavailable(
+                "该密钥已绑定生物识别且尚未通过验证（${conciseReason(e).ifEmpty { "Key user not authenticated" }}），请重新验证后重试",
+            )
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw DeviceKeyException.PermanentlyInvalidated("硬件密钥已永久失效（生物识别信息可能已变更）")
         } catch (e: InvalidKeyException) {
@@ -252,12 +257,55 @@ class DeviceKeyManager {
         } catch (e: KeyStoreException) {
             throw DeviceKeyException.Unavailable("Android Keystore 不可用")
         } catch (e: SignatureException) {
-            throw DeviceKeyException.Unavailable("签名操作失败")
+            throw DeviceKeyException.Unavailable(signatureFailureMessage(e))
         } catch (e: DeviceKeyException) {
             throw e
         } catch (e: Exception) {
-            throw DeviceKeyException.Unavailable("签名操作失败")
+            throw DeviceKeyException.Unavailable(signatureFailureMessage(e))
         }
+    }
+
+    /**
+     * Some vendors wrap the Keystore auth error in SignatureException.cause
+     * (e.g. "Key user not authenticated"), so inspect the whole cause chain.
+     */
+    private fun isNotAuthenticated(e: Throwable): Boolean {
+        var cursor: Throwable? = e
+        val seen = HashSet<Throwable>()
+        while (cursor != null && seen.add(cursor)) {
+            if (cursor is UserNotAuthenticatedException) return true
+            val message = cursor.message.orEmpty()
+            if (message.contains("not authenticated", ignoreCase = true) ||
+                message.contains("UserNotAuthenticated", ignoreCase = true) ||
+                message.contains("未认证", ignoreCase = true)
+            ) {
+                return true
+            }
+            cursor = cursor.cause
+        }
+        return false
+    }
+
+    /** Last non-blank message in the cause chain, flattened and capped for the UI notice. */
+    private fun conciseReason(e: Throwable): String {
+        var cursor: Throwable? = e
+        val seen = HashSet<Throwable>()
+        var message = ""
+        while (cursor != null && seen.add(cursor)) {
+            val candidate = cursor.message.orEmpty().replace(Regex("\\s+"), " ").trim()
+            if (candidate.isNotEmpty()) message = candidate
+            cursor = cursor.cause
+        }
+        return if (message.length > 120) message.take(120) + "…" else message
+    }
+
+    private fun signatureFailureMessage(e: Throwable): String {
+        if (isNotAuthenticated(e)) {
+            val reason = conciseReason(e).ifEmpty { "Key user not authenticated" }
+            return "生物识别解锁未生效（$reason），请重新验证后重试"
+        }
+        val reason = conciseReason(e)
+        return if (reason.isEmpty()) "签名操作失败（硬件密钥未返回原因）" else "签名操作失败（$reason）"
     }
 
     fun deleteKey(alias: String) {
