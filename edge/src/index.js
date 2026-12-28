@@ -6,7 +6,7 @@
 
 import { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } from "./config.js";
 import { createRepository } from "./db.js";
-import { acceptsHtml, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } from "./origin.js";
+import { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } from "./origin.js";
 import {
   SESSION_COOKIE,
   authRequiredResponse,
@@ -136,6 +136,18 @@ async function dispatch(request, env, ctx, handler, next) {
     // Reserved gate namespace is never forwarded to the protected app.
     if (path === "/__scanlatch" || path.startsWith("/__scanlatch/")) {
       return await handleInternal(request, ctx, config, repo, path);
+    }
+
+    // SCANLATCH_PROTECT_PATHS: when configured, only matching path prefixes go
+    // through the gate. Every other path is forwarded straight to the business
+    // handler — no QR page, no session check and no Cache-Control rewrite (so
+    // public static assets keep their own caching headers). Forged
+    // X-ScanLatch-* identity headers are still stripped before forwarding.
+    if (config.protectPaths && !matchesProtectPath(path, config.protectPaths)) {
+      const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, null));
+      if (typeof handler === "function") return await handler(forwarded, env, ctx);
+      if (typeof next === "function") return await next(forwarded);
+      return new Response("Not Found", { status: 404 });
     }
 
     // Public whitelist is exact method + exact canonical path. Identity headers

@@ -183,6 +183,66 @@ export function matchesPublicPath(method, rawPath, publicPaths) {
   return publicPaths.has(`${String(method).toUpperCase()}:${rawPath}`);
 }
 
+export class ProtectPathsError extends Error {
+  constructor() {
+    super("invalid_protect_paths");
+    this.name = "ProtectPathsError";
+    this.code = "invalid_protect_paths";
+  }
+}
+
+const PROTECT_PATH_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Parse SCANLATCH_PROTECT_PATHS: comma-separated path prefixes such as
+ * "/admin,/api/admin". Returns null when unset/blank, which keeps the default
+ * "protect the whole site" behaviour (100% backwards compatible).
+ *
+ * Strict Fail-Closed: once the variable is configured, EVERY entry must be a
+ * safe absolute path. Any entry that does not start with "/", contains
+ * "?" / "#" / "\\" / ".." / control characters, or fails validatePath() throws
+ * ProtectPathsError (config.js maps it to 503 invalid_protect_paths).
+ * Trailing slashes are stripped unless the entry is the root "/".
+ */
+export function parseProtectPaths(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw new ProtectPathsError();
+  const text = raw.trim();
+  if (text === "") return null;
+  const result = [];
+  for (const piece of text.split(",")) {
+    const entry = piece.trim();
+    if (entry === "") throw new ProtectPathsError();
+    if (!entry.startsWith("/")) throw new ProtectPathsError();
+    if (entry.includes("?") || entry.includes("#") || entry.includes("\\")) throw new ProtectPathsError();
+    if (entry.includes("..")) throw new ProtectPathsError();
+    if (PROTECT_PATH_CONTROL.test(entry)) throw new ProtectPathsError();
+    if (validatePath(entry) !== entry) throw new ProtectPathsError();
+    const prefix = entry.length > 1 ? entry.replace(/\/+$/, "") || "/" : "/";
+    if (prefix !== "/" && validatePath(prefix) !== prefix) throw new ProtectPathsError();
+    if (!result.includes(prefix)) result.push(prefix);
+  }
+  return Object.freeze(result);
+}
+
+/**
+ * Segment-exact prefix match against the canonical request path.
+ *   null/undefined -> true  (variable unset: protect the whole site)
+ *   "/"            -> true  (every path)
+ *   "/admin"       -> matches "/admin" and "/admin/..." but NEVER "/administrator"
+ */
+export function matchesProtectPath(canonicalPath, protectPaths) {
+  if (typeof canonicalPath !== "string" || !canonicalPath.startsWith("/")) return false;
+  if (protectPaths === null || protectPaths === undefined) return true;
+  if (!Array.isArray(protectPaths)) return false;
+  for (const prefix of protectPaths) {
+    if (prefix === "/") return true;
+    if (canonicalPath === prefix) return true;
+    if (canonicalPath.startsWith(prefix) && canonicalPath.charAt(prefix.length) === "/") return true;
+  }
+  return false;
+}
+
 /**
  * Prevent open redirects. Only same-origin absolute URLs under the configured
  * origin are accepted; the returned value is always a relative path.

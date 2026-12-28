@@ -1011,7 +1011,7 @@ var qrcodegen;
       return ["请求过于频繁", "请稍候再试。"];
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
-       code === "db_unavailable" || code === "invalid_mode_config"){
+       code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths"){
       return ["站点门禁未就绪", "错误码：" + code];
     }
     if(code === "origin_mismatch"){

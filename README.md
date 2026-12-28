@@ -118,6 +118,7 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 | `SCANLATCH_DB` | 是 | D1 Binding；强一致、禁读副本 |
 | `SCANLATCH_MODE` | 否 | `single`（默认，仅管理员）或 `multi`（成员申请审批） |
 | `SCANLATCH_PUBLIC_PATHS` | 否 | `METHOD:/exact/path` 逗号分隔白名单；放行后主站仍须自行验签 |
+| `SCANLATCH_PROTECT_PATHS` | 否 | 仅保护指定路径前缀，逗号分隔（如 `/admin,/api/admin`，`/` 表示全部）；未设置 = 全站拦截（默认）；非法条目 Fail-Closed `503 invalid_protect_paths` |
 | `SCANLATCH_SESSION_TTL` | 否 | 浏览器会话秒数，默认 `86400`，上限 `604800` |
 | `SCANLATCH_SITE_NAME` | 否 | 可选站点显示名（去控制字符、≤ 40 字符）；用于门禁页与 App 站点名，留空回退为主机名 |
 | `SCANLATCH_AUDIT_RETENTION_DAYS` | 否 | 审计日志保留天数，默认 `7`，合法范围 `1`–`365`（非正整数/超范围 Fail-Closed）；随 `waitUntil` 节流清理自动删除超期记录 |

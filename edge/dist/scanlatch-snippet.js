@@ -214,6 +214,66 @@ function matchesPublicPath(method, rawPath, publicPaths) {
   return publicPaths.has(`${String(method).toUpperCase()}:${rawPath}`);
 }
 
+class ProtectPathsError extends Error {
+  constructor() {
+    super("invalid_protect_paths");
+    this.name = "ProtectPathsError";
+    this.code = "invalid_protect_paths";
+  }
+}
+
+const PROTECT_PATH_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Parse SCANLATCH_PROTECT_PATHS: comma-separated path prefixes such as
+ * "/admin,/api/admin". Returns null when unset/blank, which keeps the default
+ * "protect the whole site" behaviour (100% backwards compatible).
+ *
+ * Strict Fail-Closed: once the variable is configured, EVERY entry must be a
+ * safe absolute path. Any entry that does not start with "/", contains
+ * "?" / "#" / "\\" / ".." / control characters, or fails validatePath() throws
+ * ProtectPathsError (config.js maps it to 503 invalid_protect_paths).
+ * Trailing slashes are stripped unless the entry is the root "/".
+ */
+function parseProtectPaths(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw new ProtectPathsError();
+  const text = raw.trim();
+  if (text === "") return null;
+  const result = [];
+  for (const piece of text.split(",")) {
+    const entry = piece.trim();
+    if (entry === "") throw new ProtectPathsError();
+    if (!entry.startsWith("/")) throw new ProtectPathsError();
+    if (entry.includes("?") || entry.includes("#") || entry.includes("\\")) throw new ProtectPathsError();
+    if (entry.includes("..")) throw new ProtectPathsError();
+    if (PROTECT_PATH_CONTROL.test(entry)) throw new ProtectPathsError();
+    if (validatePath(entry) !== entry) throw new ProtectPathsError();
+    const prefix = entry.length > 1 ? entry.replace(/\/+$/, "") || "/" : "/";
+    if (prefix !== "/" && validatePath(prefix) !== prefix) throw new ProtectPathsError();
+    if (!result.includes(prefix)) result.push(prefix);
+  }
+  return Object.freeze(result);
+}
+
+/**
+ * Segment-exact prefix match against the canonical request path.
+ *   null/undefined -> true  (variable unset: protect the whole site)
+ *   "/"            -> true  (every path)
+ *   "/admin"       -> matches "/admin" and "/admin/..." but NEVER "/administrator"
+ */
+function matchesProtectPath(canonicalPath, protectPaths) {
+  if (typeof canonicalPath !== "string" || !canonicalPath.startsWith("/")) return false;
+  if (protectPaths === null || protectPaths === undefined) return true;
+  if (!Array.isArray(protectPaths)) return false;
+  for (const prefix of protectPaths) {
+    if (prefix === "/") return true;
+    if (canonicalPath === prefix) return true;
+    if (canonicalPath.startsWith(prefix) && canonicalPath.charAt(prefix.length) === "/") return true;
+  }
+  return false;
+}
+
 /**
  * Prevent open redirects. Only same-origin absolute URLs under the configured
  * origin are accepted; the returned value is always a relative path.
@@ -244,7 +304,7 @@ function acceptsHtml(acceptHeader) {
 function isUpgradeRequest(request) {
   return Boolean(request.headers.get("Upgrade"));
 }
-return { canonicalizeOrigin, rawPathOf, validatePath, parsePublicPaths, matchesPublicPath, sanitizeNext, acceptsHtml, isUpgradeRequest };
+return { canonicalizeOrigin, rawPathOf, validatePath, parsePublicPaths, matchesPublicPath, ProtectPathsError, parseProtectPaths, matchesProtectPath, sanitizeNext, acceptsHtml, isUpgradeRequest };
 })();
 
 /* ======================= edge/src/crypto.js ======================= */
@@ -581,7 +641,7 @@ return { utf8, fromUtf8, b64urlEncode, b64urlDecode, bytesToHex, randomBytes, ra
 
 /* ======================= edge/src/config.js ======================= */
 const __m2 = (() => {
-  const { canonicalizeOrigin, parsePublicPaths } = __m0;
+  const { canonicalizeOrigin, parseProtectPaths, parsePublicPaths } = __m0;
   const { parseAdminKeys, utf8, sha256B64url } = __m1;
 /**
  * Fail-Closed configuration loading for ScanLatch.
@@ -696,6 +756,16 @@ async function loadConfig(env) {
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
   const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
+  // SCANLATCH_PROTECT_PATHS: optional comma-separated path prefixes. Unset or
+  // blank -> null = whole-site gate (unchanged default). Any malformed entry
+  // is strict Fail-Closed: 503 invalid_protect_paths.
+  let protectPaths;
+  try {
+    protectPaths = parseProtectPaths(source.SCANLATCH_PROTECT_PATHS);
+  } catch {
+    throw new ConfigError("invalid_protect_paths");
+  }
+
   return Object.freeze({
     origin,
     adminEntries: admin.entries,
@@ -706,6 +776,7 @@ async function loadConfig(env) {
     db,
     mode: modeRaw,
     publicPaths: parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS),
+    protectPaths,
     sessionTtlSeconds: ttlSeconds,
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,
@@ -2715,7 +2786,7 @@ var qrcodegen;
       return ["请求过于频繁", "请稍候再试。"];
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
-       code === "db_unavailable" || code === "invalid_mode_config"){
+       code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths"){
       return ["站点门禁未就绪", "错误码：" + code];
     }
     if(code === "origin_mismatch"){
@@ -4276,7 +4347,7 @@ return { SESSION_COOKIE, BIND_COOKIE, jsonResponse, apiErrorResponse, htmlRespon
 const __m9 = (() => {
   const { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } = __m2;
   const { createRepository } = __m4;
-  const { acceptsHtml, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } = __m0;
+  const { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } = __m0;
   const { SESSION_COOKIE, authRequiredResponse, handleInternal, htmlResponse, readCookie } = __m8;
   const { verifySessionCookie } = __m1;
   const { renderScannerPage } = __m6;
@@ -4412,6 +4483,18 @@ async function dispatch(request, env, ctx, handler, next) {
     // Reserved gate namespace is never forwarded to the protected app.
     if (path === "/__scanlatch" || path.startsWith("/__scanlatch/")) {
       return await handleInternal(request, ctx, config, repo, path);
+    }
+
+    // SCANLATCH_PROTECT_PATHS: when configured, only matching path prefixes go
+    // through the gate. Every other path is forwarded straight to the business
+    // handler — no QR page, no session check and no Cache-Control rewrite (so
+    // public static assets keep their own caching headers). Forged
+    // X-ScanLatch-* identity headers are still stripped before forwarding.
+    if (config.protectPaths && !matchesProtectPath(path, config.protectPaths)) {
+      const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, null));
+      if (typeof handler === "function") return await handler(forwarded, env, ctx);
+      if (typeof next === "function") return await next(forwarded);
+      return new Response("Not Found", { status: 404 });
     }
 
     // Public whitelist is exact method + exact canonical path. Identity headers

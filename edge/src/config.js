@@ -3,7 +3,7 @@
  * Error codes are deliberately fixed strings; no secret material is ever echoed.
  */
 
-import { canonicalizeOrigin, parsePublicPaths } from "./origin.js";
+import { canonicalizeOrigin, parseProtectPaths, parsePublicPaths } from "./origin.js";
 import { parseAdminKeys, utf8, sha256B64url } from "./crypto.js";
 
 export const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
@@ -111,6 +111,16 @@ export async function loadConfig(env) {
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
   const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
+  // SCANLATCH_PROTECT_PATHS: optional comma-separated path prefixes. Unset or
+  // blank -> null = whole-site gate (unchanged default). Any malformed entry
+  // is strict Fail-Closed: 503 invalid_protect_paths.
+  let protectPaths;
+  try {
+    protectPaths = parseProtectPaths(source.SCANLATCH_PROTECT_PATHS);
+  } catch {
+    throw new ConfigError("invalid_protect_paths");
+  }
+
   return Object.freeze({
     origin,
     adminEntries: admin.entries,
@@ -121,6 +131,7 @@ export async function loadConfig(env) {
     db,
     mode: modeRaw,
     publicPaths: parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS),
+    protectPaths,
     sessionTtlSeconds: ttlSeconds,
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,

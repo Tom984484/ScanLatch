@@ -47,6 +47,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -83,6 +84,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -352,29 +355,89 @@ private fun HomeScreen(
     val colors = LocalScanLatchColors.current
     var memberRemoveTarget by remember { mutableStateOf<SiteRecord?>(null) }
     val pullState = rememberPullToRefreshState()
+    // Home-only site search: newest first, filtered live by name / origin / fingerprint.
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val searchFocus = remember { FocusRequester() }
+    val orderedSites = remember(sites) { sortSitesByAddedAtDesc(sites) }
+    val visibleSites = remember(orderedSites, searchQuery) { filterSites(orderedSites, searchQuery) }
+    LaunchedEffect(searchOpen) {
+        if (searchOpen) searchFocus.requestFocus()
+    }
+    // System back collapses + clears the search first; only an empty home exits.
+    BackHandler(enabled = searchOpen) {
+        searchOpen = false
+        searchQuery = ""
+    }
     // No auto-refresh on composition: refresh happens only on explicit user gestures.
     Scaffold(
         containerColor = colors.background,
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_brand_mark),
-                            contentDescription = "扫闩 ScanLatch",
-                            modifier = Modifier.size(30.dp),
+                    if (searchOpen) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(searchFocus),
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium,
+                            placeholder = {
+                                Text(
+                                    text = "搜索站点名称 / 地址 / 指纹",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.textSecondary,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.Search, contentDescription = null, tint = colors.textSecondary)
+                            },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "清空搜索", tint = colors.textSecondary)
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
                         )
-                        Spacer(Modifier.width(9.dp))
-                        Text(
-                            text = "扫闩 ScanLatch",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = colors.textPrimary,
-                        )
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_brand_mark),
+                                contentDescription = "扫闩 ScanLatch",
+                                modifier = Modifier.size(30.dp),
+                            )
+                            Spacer(Modifier.width(9.dp))
+                            Text(
+                                text = "扫闩 ScanLatch",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = colors.textPrimary,
+                            )
+                        }
                     }
                 },
                 actions = {
+                    if (!searchOpen) {
+                        IconButton(onClick = {
+                            searchQuery = ""
+                            searchOpen = true
+                        }) {
+                            Icon(Icons.Outlined.Search, contentDescription = "搜索站点", tint = colors.textPrimary)
+                        }
+                    }
                     IconButton(onClick = onRefresh, enabled = !refreshing) {
                         Icon(Icons.Outlined.Refresh, contentDescription = "刷新待审红点", tint = colors.textPrimary)
+                    }
+                    if (searchOpen) {
+                        IconButton(onClick = {
+                            searchOpen = false
+                            searchQuery = ""
+                        }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "关闭搜索", tint = colors.textPrimary)
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -463,13 +526,15 @@ private fun HomeScreen(
             ) {
                 if (sites.isEmpty()) {
                     EmptyHome()
+                } else if (visibleSites.isEmpty()) {
+                    SearchEmpty()
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 28.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        items(sites, key = { it.origin }) { site ->
+                        items(visibleSites, key = { it.origin }) { site ->
                             SiteCard(
                                 site = site,
                                 onOpenAdmin = onOpenAdmin,
@@ -504,6 +569,23 @@ private fun HomeScreen(
             dismissButton = {
                 TextButton(onClick = { memberRemoveTarget = null }) { Text("取消") }
             },
+        )
+    }
+}
+
+@Composable
+private fun SearchEmpty() {
+    val colors = LocalScanLatchColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "未找到匹配站点",
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textSecondary,
         )
     }
 }

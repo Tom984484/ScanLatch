@@ -31,6 +31,7 @@
 | `SCANLATCH_DB` | D1 Binding | 是 | 强一致 D1 数据库（**门禁库禁止开启 D1 读副本**）。可独立绑定避免干扰主库 `env.DB`，也可指向主库并用 `__scanlatch_*` 前缀隔离；多站点共享同一 D1 时通过 `origin` 字段隔离 |
 | `SCANLATCH_MODE` | Env | 否 | `single`（默认，单管理员唯一用户，无权限直接拒绝）或 `multi`（多用户申请审批模式） |
 | `SCANLATCH_PUBLIC_PATHS` | Env | 否 | 逗号分隔的公开白名单，格式 `METHOD:/exact/path`（如 `GET:/health,POST:/webhook/stripe`），默认空。放行后主站仍须自行验签 |
+| `SCANLATCH_PROTECT_PATHS` | Env | 否 | 逗号分隔的路径前缀（如 `/admin,/api/admin`；`/` 表示全部），默认空 = 全站门禁。按路径段精确前缀匹配（`/admin` 不匹配 `/administrator`）；未命中前缀的请求剥离伪造 `X-ScanLatch-*` 头后直通上游（不弹二维码、不改写 `Cache-Control`）；任意非法条目 Fail-Closed `503 invalid_protect_paths` |
 | `SCANLATCH_SESSION_TTL` | Env | 否 | 默认浏览器会话有效期（秒），默认 `86400`（24 小时），上限 `604800`（7 天） |
 | `SCANLATCH_NOTIFY_WEBHOOK` | Secret | 否 | 可选通知 Webhook（仅允许 `https://`，禁内网/环回/重定向），新申请提交时异步推送纯文本提醒，不含敏感数据或一键审批链接 |
 | `SCANLATCH_SITE_NAME` | Env | 否 | 可选站点显示名（去控制字符、≤ 40 字符），由 `/probe`、`/admin/list` 返回并展示在门禁页与 App；留空回退为主机名 |
@@ -263,6 +264,7 @@ CREATE INDEX IF NOT EXISTS idx_sl_apply_rate ON __scanlatch_apply_rate (origin, 
   - 扫码登录页固定返回：`Cache-Control: no-store`、`X-Frame-Options: DENY`、`Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'`。
 - **白名单与回跳校验**：
   - `SCANLATCH_PUBLIC_PATHS` 先做 URL 规范化（拒绝 `%2e`、`..`、双斜杠歧义路径），按 `HTTP 方法 + 精确路径段` 匹配。
+  - `SCANLATCH_PROTECT_PATHS`（可选，默认空 = 全站门禁）：逗号分隔路径前缀，按路径段精确前缀匹配（`/` 匹配全部，`/admin` 仅匹配 `/admin` 与 `/admin/...`，不匹配 `/administrator`）；`/__scanlatch` 与 `/__scanlatch/*` 始终由门禁接管；未命中前缀的请求剥离全部 `X-ScanLatch-*` 伪造头后直通上游（不返回扫码页、不改写 `Cache-Control`）；任意非法条目（非 `/` 开头、含 `?`/`#`/`\`/`..`/控制字符或未通过 `validatePath`）Fail-Closed `503 invalid_protect_paths`。
   - 登录后回跳 `next` 参数必须经 `new URL(next, SCANLATCH_ORIGIN)` 解析且满足 `parsed.origin === SCANLATCH_ORIGIN`，否则丢弃并回跳 `/`。
 
 ### 5.2 Cookie 与会话校验

@@ -96,7 +96,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val api = ScanLatchApi()
     private val initialSites = store.loadSites()
 
-    val sites = MutableStateFlow(initialSites.sites)
+    // Newest added site first; every later mutation keeps addedAt, so the order is stable.
+    val sites = MutableStateFlow(sortSitesByAddedAtDesc(initialSites.sites))
     val storeError = MutableStateFlow(initialSites.error)
     val refreshing = MutableStateFlow(false)
     val adminData = MutableStateFlow<Map<String, AdminListData>>(emptyMap())
@@ -208,8 +209,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     private fun saveSites(updated: List<SiteRecord>) {
-        store.saveSites(updated)
-        sites.value = updated
+        val ordered = sortSitesByAddedAtDesc(updated)
+        store.saveSites(ordered)
+        sites.value = ordered
+    }
+
+    /**
+     * Strictly increasing addedAt so two sites added in the same millisecond
+     * still sort newest-first instead of colliding.
+     */
+    private fun newAddedAt(): Long {
+        val latest = sites.value.maxOfOrNull { it.addedAt } ?: 0L
+        return maxOf(System.currentTimeMillis(), latest + 1)
     }
 
     private fun updatePendingCount(origin: String, count: Int) {
@@ -259,7 +270,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     deviceId = identity.deviceId,
                     fingerprint = identity.fingerprint,
                     spkiB64 = identity.spkiB64Url,
-                    addedAt = System.currentTimeMillis(),
+                    addedAt = newAddedAt(),
                     displayName = customName,
                     isCustomName = customName.isNotEmpty(),
                 )
@@ -301,7 +312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     fingerprint = identity.fingerprint,
                     spkiB64 = identity.spkiB64Url,
                     pendingCount = existing?.pendingCount ?: 0,
-                    addedAt = existing?.addedAt ?: System.currentTimeMillis(),
+                    addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
                 )
@@ -865,7 +876,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     spkiB64 = current.identity.spkiB64,
                     pending = status == "pending",
                     pendingCount = existing?.pendingCount ?: 0,
-                    addedAt = existing?.addedAt ?: System.currentTimeMillis(),
+                    addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
                 )
