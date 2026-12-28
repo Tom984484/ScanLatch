@@ -68,6 +68,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -349,6 +351,7 @@ private fun HomeScreen(
 ) {
     val colors = LocalScanLatchColors.current
     var memberRemoveTarget by remember { mutableStateOf<SiteRecord?>(null) }
+    val pullState = rememberPullToRefreshState()
     // No auto-refresh on composition: refresh happens only on explicit user gestures.
     Scaffold(
         containerColor = colors.background,
@@ -444,6 +447,19 @@ private fun HomeScreen(
                 isRefreshing = refreshing,
                 onRefresh = onRefresh,
                 modifier = Modifier.fillMaxSize(),
+                state = pullState,
+                indicator = {
+                    // Override the Material 3 default lavender/pink container with
+                    // the ScanLatch palette: white card + brand blue spinner (dark:
+                    // deep navy card + bright blue spinner).
+                    PullToRefreshDefaults.Indicator(
+                        state = pullState,
+                        isRefreshing = refreshing,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        containerColor = colors.card,
+                        color = colors.accent,
+                    )
+                },
             ) {
                 if (sites.isEmpty()) {
                     EmptyHome()

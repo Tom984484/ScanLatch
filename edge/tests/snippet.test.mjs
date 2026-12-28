@@ -98,7 +98,7 @@ test("snippet wraps a Worker module object: only fetch is gated, every other pro
   const tables = env.SCANLATCH_DB.sqlite
     .prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name LIKE '__scanlatch_%'")
     .get().c;
-  assert.equal(Number(tables), 7);
+  assert.equal(Number(tables), 8);
 
   // Public whitelist reaches the host handler with identity headers stripped.
   const healthRes = await wrapped.fetch(

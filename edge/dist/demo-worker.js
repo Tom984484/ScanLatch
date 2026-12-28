@@ -900,6 +900,16 @@ const SCHEMA_STATEMENTS = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created_at)`,
+  // Dedicated /__scanlatch/apply per-IP rate-limit ledger. Kept separate from
+  // __scanlatch_audit so that audit deletion (admin_audit_delete, incl.
+  // clear_all) can never reset the 10-minute apply throttle.
+  `CREATE TABLE IF NOT EXISTS __scanlatch_apply_rate (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_apply_rate ON __scanlatch_apply_rate (origin, client_ip, created_at)`,
   `INSERT OR IGNORE INTO __scanlatch_meta (key, value) VALUES ('schema_version', '1')`,
 ];
 
@@ -1158,8 +1168,8 @@ function createRepository(rawDb, origin) {
 
     countRecentAppliesByIp(clientIp, since) {
       return first(
-        `SELECT COUNT(*) AS c FROM __scanlatch_audit
-         WHERE origin = ? AND event_type = 'access_applied' AND client_ip = ? AND created_at > ?`,
+        `SELECT COUNT(*) AS c FROM __scanlatch_apply_rate
+         WHERE origin = ? AND client_ip = ? AND created_at > ?`,
         origin, clientIp, since,
       ).then((row) => Number(row?.c ?? 0));
     },
@@ -1172,9 +1182,8 @@ function createRepository(rawDb, origin) {
            decided_by_kid, created_at, updated_at)
          SELECT ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, ?
          WHERE (
-           (SELECT COUNT(*) FROM __scanlatch_audit a
-            WHERE a.origin = ? AND a.event_type = 'access_applied'
-              AND a.client_ip = ? AND a.created_at > ?) < ?
+           (SELECT COUNT(*) FROM __scanlatch_apply_rate a
+            WHERE a.origin = ? AND a.client_ip = ? AND a.created_at > ?) < ?
            AND (
              EXISTS (SELECT 1 FROM __scanlatch_requests r
                      WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending')
@@ -1234,6 +1243,20 @@ function createRepository(rawDb, origin) {
         origin, params.deviceId,
         origin, params.maxPending,
       );
+      // Rate-limit ledger: only recorded when the conditional INSERT above
+      // actually admitted this application (same guard as the audit row), so a
+      // throttled request can never extend the window. Purely in this table —
+      // __scanlatch_audit stays a human-facing log, not a rate-limit source.
+      const sRate = stmt(
+        db,
+        `INSERT INTO __scanlatch_apply_rate (origin, client_ip, created_at)
+         SELECT ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM __scanlatch_requests
+           WHERE origin = ? AND device_id = ? AND status = 'pending' AND updated_at = ?
+         )`,
+        origin, params.clientIp, params.now, origin, params.deviceId, params.now,
+      );
       const s2 = stmt(
         db,
         `INSERT INTO __scanlatch_audit
@@ -1252,7 +1275,7 @@ function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([s1, s2, s3]);
+      return batch([s1, sRate, s2, s3]);
     },
 
     /* --------------------------- admin read side ---------------------------- */
@@ -1523,6 +1546,8 @@ function createRepository(rawDb, origin) {
      * Delete audit rows for this origin only (ids list, a category filter, or
      * clear_all). The nonce is consumed in the same batch, so a replayed
      * delete request is rejected even when it matched zero rows.
+     * Only __scanlatch_audit is touched: the per-IP apply throttle ledger
+     * (__scanlatch_apply_rate) is intentionally never part of an audit delete.
      */
     adminAuditDelete(params) {
       let sql;
@@ -1551,15 +1576,22 @@ function createRepository(rawDb, origin) {
         ? auditRetentionMs
         : 7 * 24 * 60 * 60 * 1000;
       const auditCutoff = now - retention;
+      // Apply throttle rows only need to outlive the 10-minute window; keep a
+      // one-hour tail so a sliding window boundary is never under-counted.
+      const applyRateCutoff = now - APPLY_RATE_RETENTION_MS;
       return batch([
         stmt(db, `DELETE FROM __scanlatch_challenges WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_nonces WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_sessions WHERE origin = ? AND expires_at <= ?`, origin, now),
         stmt(db, `DELETE FROM __scanlatch_audit WHERE origin = ? AND created_at < ?`, origin, auditCutoff),
+        stmt(db, `DELETE FROM __scanlatch_apply_rate WHERE origin = ? AND created_at < ?`, origin, applyRateCutoff),
       ]);
     },
   };
 }
+
+/** Apply throttle ledger rows older than one hour are pruned by cleanupExpired. */
+const APPLY_RATE_RETENTION_MS = 60 * 60 * 1000;
 
 /** Throttled ctx.waitUntil cleanup (one pass every five minutes per origin/isolate). */
 const lastCleanupAt = new Map();
@@ -1747,7 +1779,7 @@ body{margin:0;padding:28px 16px 40px;font-family:"Segoe UI",system-ui,-apple-sys
 @keyframes spin{to{transform:rotate(360deg)}}
 .timer{font-family:"Cascadia Mono",Consolas,monospace;color:var(--accent-strong);font-weight:700}
 .timer.low{color:var(--danger)}
-.actions{display:flex;gap:10px;margin-top:18px}
+.actions{display:flex;justify-content:center;gap:10px;margin-top:18px}
 button{font:inherit;border:0;cursor:pointer;border-radius:14px;padding:13px 17px;font-weight:700;transition:transform .12s ease,filter .12s ease}
 button:active{transform:scale(.985)}
 button:disabled{opacity:.55;cursor:default}

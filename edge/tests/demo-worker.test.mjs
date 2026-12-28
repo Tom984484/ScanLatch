@@ -42,6 +42,7 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
     .all()
     .map((row) => row.name);
   assert.deepEqual(tables, [
+    "__scanlatch_apply_rate",
     "__scanlatch_audit",
     "__scanlatch_challenges",
     "__scanlatch_grants",

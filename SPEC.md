@@ -231,11 +231,21 @@ CREATE TABLE IF NOT EXISTS __scanlatch_audit (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created_at);
+
+-- 8. /__scanlatch/apply 每 IP 10 分钟限流账本（与审计日志解耦：清空审计不会重置限流）
+CREATE TABLE IF NOT EXISTS __scanlatch_apply_rate (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  origin TEXT NOT NULL,
+  client_ip TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sl_apply_rate ON __scanlatch_apply_rate (origin, client_ip, created_at);
 ```
 
 ### 4.1 事务与清理约定
 
-- **免 Cron 异步清理**：在 `POST /__scanlatch/challenge` 与 `POST /__scanlatch/admin/list` 中，通过 `ctx.waitUntil()` 按节流间隔（如每 5 分钟）异步删除已过期的 `challenges`、`nonces` 与过期 `sessions`。
+- **免 Cron 异步清理**：在 `POST /__scanlatch/challenge` 与 `POST /__scanlatch/admin/list` 中，通过 `ctx.waitUntil()` 按节流间隔（如每 5 分钟）异步删除已过期的 `challenges`、`nonces` 与过期 `sessions`，并按 `SCANLATCH_AUDIT_RETENTION_DAYS` 清理超期 `__scanlatch_audit`、按 1 小时清掉 `__scanlatch_apply_rate` 过期记录。
+- **限流账本与审计解耦**：`/__scanlatch/apply` 的每 IP 10 分钟限流只读 `__scanlatch_apply_rate`（原子条件 `INSERT` 同批写入），`__scanlatch_audit` 仍记 `access_applied` 但不再参与限流；`admin_audit_delete`（含 `clear_all`）只删审计行，永不触碰 `__scanlatch_apply_rate`。
 - **并发审批安全**：管理员审批/拒绝必须使用 `UPDATE __scanlatch_requests SET status = ?, decided_by_kid = ?, updated_at = ? WHERE origin = ? AND device_id = ? AND status = 'pending'`；若 `changes === 0` 则返回 `409 already_decided`，不覆盖先到管理员的决策。
 - **吊销即时生效**：管理员吊销某成员时，在单个 `batch()` 内同时执行：更新 `__scanlatch_grants`（`status = 'revoked'`, `grant_version = grant_version + 1`）、更新 `__scanlatch_sessions`（`revoked_at = now`）并写入 `__scanlatch_audit`。
 
@@ -282,7 +292,7 @@ CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created
 | `/__scanlatch/logout` | `POST` | 浏览器 | 校验同源 Origin → 在 D1 标记当前 `session_id` 为 `revoked_at = now` 并清除 Cookie（禁止 GET 登出） |
 | `/__scanlatch/probe` | `POST` | Android App | 扫码后查询该 `sid` 的展示上下文（`verify_code`、IP 归属地、UA、`mode`、`serverNow`）与当前设备在该站的权限状态（`admin` / `member` / `none` / `pending` / `blocked`） |
 | `/__scanlatch/approve` | `POST` | Android App | 验证 `action=login_approve` 签名（含 `sid` + `verify_code`）与权限 → 原子更新 `challenge` 为 `approved` 并写审计 |
-| `/__scanlatch/apply` | `POST` | Android App | 仅 `SCANLATCH_MODE=multi` 开放；验证 `action=access_apply` 签名与 `nonce` → 单 IP 限流 + 待审队列上限（如单站 50 条）→ `ON CONFLICT` 幂等写入待审记录 → 异步触发可选 Webhook |
+| `/__scanlatch/apply` | `POST` | Android App | 仅 `SCANLATCH_MODE=multi` 开放；验证 `action=access_apply` 签名与 `nonce` → 单 IP 限流（独立账本 `__scanlatch_apply_rate`，10 分钟窗口）+ 待审队列上限（如单站 50 条）→ `ON CONFLICT` 幂等写入待审记录 → 异步触发可选 Webhook |
 | `/__scanlatch/admin/list` | `POST` | Android App | 验证管理员 `kid` + `action=admin_list` + `nonce` → 返回待审列表、已授权列表与近期审计摘要 |
 | `/__scanlatch/admin/decide` | `POST` | Android App | 验证管理员 `kid` + `action=admin_decide`（绑定 `target_device_id`、`decision`、`grant_exp`）+ `nonce` → 单 `batch()` 条件更新待审状态、写/更新 `grants` 并记审计 |
 | `/__scanlatch/admin/revoke` | `POST` | Android App | 验证管理员 `kid` + `action=admin_revoke`（绑定 `target_device_id`）+ `nonce` → 单 `batch()` 吊销 `grant`、递增 `grant_version`、立刻吊销关联 `sessions` 并记审计 |

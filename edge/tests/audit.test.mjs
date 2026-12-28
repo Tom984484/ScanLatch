@@ -128,8 +128,16 @@ test("cleanupExpired prunes audit rows older than retention for the current orig
 
   insertAudit(db, { eventType: "challenge_issued", createdAt: now - 8 * day }); // older than 7d -> deleted
   insertAudit(db, { eventType: "access_applied", createdAt: now - 7 * day + 1_000 }); // inside window -> kept
-  insertAudit(db, { eventType: "access_applied", createdAt: now - 10_000 }); // recent rate-limit row -> kept
+  insertAudit(db, { eventType: "access_applied", createdAt: now - 10_000 }); // recent audit row -> kept
   insertAudit(db, { origin: OTHER_ORIGIN, eventType: "challenge_issued", createdAt: now - 30 * day }); // other origin -> kept
+
+  const insertApplyRate = (rowOrigin, clientIp, createdAt) =>
+    db.sqlite
+      .prepare("INSERT INTO __scanlatch_apply_rate (origin, client_ip, created_at) VALUES (?, ?, ?)")
+      .run(rowOrigin, clientIp, createdAt);
+  insertApplyRate(ORIGIN, "203.0.113.7", now - 61 * 60 * 1000); // older than 1h -> deleted
+  insertApplyRate(ORIGIN, "203.0.113.7", now - 10_000); // inside the 1h tail -> kept
+  insertApplyRate(OTHER_ORIGIN, "203.0.113.7", now - 2 * 60 * 60 * 1000); // other origin -> kept
 
   await repo.cleanupExpired(now, 7 * day);
 
@@ -143,6 +151,16 @@ test("cleanupExpired prunes audit rows older than retention for the current orig
   assert.equal(rows[1].created_at, now - 10_000, "recent rate-limit accounting row survives");
   const other = db.sqlite.prepare("SELECT COUNT(*) AS c FROM __scanlatch_audit WHERE origin = ?").get(OTHER_ORIGIN);
   assert.equal(other.c, 1, "other origins are never touched");
+
+  const rateRows = db.sqlite
+    .prepare("SELECT created_at FROM __scanlatch_apply_rate WHERE origin = ? ORDER BY created_at ASC")
+    .all(ORIGIN);
+  assert.equal(rateRows.length, 1, "apply-rate rows older than one hour are pruned");
+  assert.equal(rateRows[0].created_at, now - 10_000, "recent apply-rate rows survive the 10-minute window");
+  const otherRate = db.sqlite
+    .prepare("SELECT COUNT(*) AS c FROM __scanlatch_apply_rate WHERE origin = ?")
+    .get(OTHER_ORIGIN);
+  assert.equal(otherRate.c, 1, "apply-rate cleanup is origin-scoped too");
 
   // Default retention argument is 7 days too.
   insertAudit(db, { origin: OTHER_ORIGIN, eventType: "site_purged", createdAt: now - 8 * day });
@@ -381,6 +399,64 @@ test("admin audit delete: ids / category / clear_all are origin-scoped, signed a
   );
   assert.equal(emptyDelete.res.status, 200);
   assert.equal((await emptyDelete.res.json()).deleted_count, 0);
+});
+
+test("clearing audit logs (clear_all) never resets the /__scanlatch/apply per-IP rate limit", async () => {
+  const app = setup();
+  const ip = "203.0.113.88";
+  const identities = [];
+  for (let i = 0; i < 6; i += 1) identities.push(await createKeyIdentity(null));
+
+  const applyFrom = async (identity, remark, clientIp = ip) => {
+    const built = await buildSignedRequest({
+      apiPath: "/__scanlatch/apply",
+      action: "access_apply",
+      actorId: identity.deviceId,
+      privateKey: identity.privateKey,
+      extraBody: { device_pubkey: identity.spkiB64, remark },
+      headers: { "CF-Connecting-IP": clientIp },
+    });
+    const res = await app.fetch(built.request, app.env, app.ctx);
+    const data = await res.clone().json().catch(() => null);
+    return { res, data };
+  };
+  const countOrigin = (table) =>
+    Number(app.db.sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE origin = ?`).get(ORIGIN).c);
+  const rateRows = (clientIp) =>
+    Number(
+      app.db.sqlite
+        .prepare("SELECT COUNT(*) AS c FROM __scanlatch_apply_rate WHERE origin = ? AND client_ip = ?")
+        .get(ORIGIN, clientIp).c,
+    );
+
+  // Five distinct applicants from one IP fill the 10-minute window.
+  for (let i = 0; i < 5; i += 1) {
+    const { res } = await applyFrom(identities[i], `device ${i}`);
+    assert.equal(res.status, 200, `apply ${i} should pass`);
+  }
+  assert.equal(rateRows(ip), 5, "admitted applications land in the dedicated ledger");
+  assert.equal(countOrigin("__scanlatch_audit"), 5, "access_applied audit rows are still written");
+
+  // Admin wipes every audit row of this origin (clear_all). The audit log is
+  // only a human-facing event stream — the throttle ledger must stay intact.
+  const cleared = await signedAuditDelete(app, { clear_all: true }, { decision: "clear_all", grantExpMs: "" });
+  assert.equal(cleared.res.status, 200);
+  assert.equal((await cleared.res.json()).deleted_count, 5);
+  assert.equal(countOrigin("__scanlatch_audit"), 0);
+  assert.equal(rateRows(ip), 5, "admin_audit_delete must never touch __scanlatch_apply_rate");
+
+  // Same IP, same window: the sixth applicant is still throttled.
+  const sixth = await applyFrom(identities[5], "device 5");
+  assert.equal(sixth.res.status, 429);
+  assert.equal(sixth.data.error, "rate_limited");
+  assert.equal(rateRows(ip), 5, "a rejected application does not append to the ledger");
+  assert.equal(countOrigin("__scanlatch_audit"), 0, "a throttled apply writes no audit row");
+
+  // The throttle is per IP: another address is unaffected.
+  const outsider = await createKeyIdentity(null);
+  const other = await applyFrom(outsider, "other ip", "203.0.113.89");
+  assert.equal(other.res.status, 200, JSON.stringify(other.data));
+  assert.equal(rateRows("203.0.113.89"), 1);
 });
 
 test("scheduleCleanup forwards the configured audit retention to cleanupExpired", async () => {

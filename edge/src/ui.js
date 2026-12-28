@@ -74,7 +74,7 @@ body{margin:0;padding:28px 16px 40px;font-family:"Segoe UI",system-ui,-apple-sys
 @keyframes spin{to{transform:rotate(360deg)}}
 .timer{font-family:"Cascadia Mono",Consolas,monospace;color:var(--accent-strong);font-weight:700}
 .timer.low{color:var(--danger)}
-.actions{display:flex;gap:10px;margin-top:18px}
+.actions{display:flex;justify-content:center;gap:10px;margin-top:18px}
 button{font:inherit;border:0;cursor:pointer;border-radius:14px;padding:13px 17px;font-weight:700;transition:transform .12s ease,filter .12s ease}
 button:active{transform:scale(.985)}
 button:disabled{opacity:.55;cursor:default}
