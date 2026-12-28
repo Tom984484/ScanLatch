@@ -100,7 +100,11 @@ class CryptoVectorsTest {
 
             val raw = CryptoCodec.derEcdsaToP1363(hexToBytes(sig.getString("signature_der_hex")))
             assertEquals("$name P1363 length", 64, raw.size)
-            assertEquals("$name P1363 hex", sig.getString("signature_p1363_hex"), CryptoCodec.hex(raw))
+            assertEquals(
+                "$name P1363 hex",
+                sig.getString("signature_p1363_hex").uppercase(),
+                CryptoCodec.hex(raw),
+            )
             val encoded = CryptoCodec.encodeBase64Url(raw)
             assertEquals("$name P1363 base64url", sig.getString("signature_p1363_b64url"), encoded)
             assertEquals("$name wire length", 86, encoded.length)
