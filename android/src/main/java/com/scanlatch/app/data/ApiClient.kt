@@ -15,7 +15,7 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
- * Minimal OkHttp/JSON client for /__scanlatch/*.
+ * Minimal OkHttp/JSON client for the /__scanlatch/ endpoints.
  *
  * Every signed request hashes the exact JSON bytes sent, signs the 15-line
  * canonical payload with the per-site Keystore key, converts DER to r||s and
