@@ -1,0 +1,217 @@
+name: ScanLatch CI & Android Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Default to read-only; only the tag release job widens its own token.
+permissions:
+  contents: read
+
+concurrency:
+  group: scanlatch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  edge-tests:
+    name: Edge protocol tests (Node)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22 (built-in node:sqlite test driver)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Run edge tests (vectors, Fail-Closed, binding, concurrency, SSRF)
+        run: node --test edge/tests/*.test.mjs
+
+  android-build:
+    name: Android unit tests, lint and APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      HAS_SIGNING: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '' && secrets.KEY_ALIAS != '' && secrets.KEY_PASSWORD != '' }}
+
+    steps:
+      - name: Require signing secrets for tag releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${HAS_SIGNING}" != "true" ]]; then
+            echo "::error::Tag releases require all four signing secrets (ANDROID_KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). Refusing to build an unsigned or debug release."
+            exit 1
+          fi
+
+      # Every third-party action is pinned to a full commit SHA; comments record the release tag.
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle with dependency and build cache
+        uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Assert Gradle wrapper version
+        shell: bash
+        run: |
+          set -euo pipefail
+          WRAPPER_VERSION_OUTPUT="$(./gradlew --version --no-daemon --console=plain)"
+          printf '%s\n' "${WRAPPER_VERSION_OUTPUT}"
+          EXPECTED_GRADLE_VERSION="8.14.9"
+          ACTUAL_GRADLE_VERSION="$(printf '%s\n' "${WRAPPER_VERSION_OUTPUT}" | awk '/^Gradle [0-9]/ { print $2; exit }')"
+          if [[ "${ACTUAL_GRADLE_VERSION}" != "${EXPECTED_GRADLE_VERSION}" ]]; then
+            echo "::error::Expected Gradle wrapper ${EXPECTED_GRADLE_VERSION}, got '${ACTUAL_GRADLE_VERSION:-<not found>}'."
+            exit 1
+          fi
+
+      - name: Run Android JVM unit tests (shared vectors)
+        run: ./gradlew :android:testDebugUnitTest --no-daemon --console=plain
+
+      - name: Run Android Lint
+        run: ./gradlew :android:lintDebug --no-daemon --console=plain
+
+      - name: Build Debug APK
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: ./gradlew :android:assembleDebug --no-daemon --console=plain
+
+      - name: Decode release keystore (only when all signing secrets exist)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          rm -f "$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          test -s "$RUNNER_TEMP/release.keystore"
+
+      - name: Build signed Release APK
+        if: env.HAS_SIGNING == 'true'
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :android:assembleRelease --no-daemon --console=plain
+
+      - name: Verify signed Release APK
+        if: env.HAS_SIGNING == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$APKSIGNER"
+          RELEASE_APK="$(find android/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          test -n "$RELEASE_APK"
+          "$APKSIGNER" verify --verbose "$RELEASE_APK"
+
+      - name: Collect Debug APK
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/debug
+          SAFE_REF="${GITHUB_REF_NAME//\//-}"
+          DEBUG_APK="$(find android/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          test -n "$DEBUG_APK"
+          cp "$DEBUG_APK" "dist/debug/ScanLatch-${SAFE_REF}-debug.apk"
+          ls -lh dist/debug
+
+      - name: Collect signed Release APK
+        if: env.HAS_SIGNING == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          SAFE_REF="${GITHUB_REF_NAME//\//-}"
+          RELEASE_APK="$(find android/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          test -n "$RELEASE_APK"
+          cp "$RELEASE_APK" "dist/release/ScanLatch-${SAFE_REF}-release.apk"
+          ls -lh dist/release
+
+      - name: Upload Debug APK artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ScanLatch-debug-APK
+          path: dist/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload signed Release APK artifact
+        if: env.HAS_SIGNING == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ScanLatch-release-APK
+          path: dist/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
+  release:
+    name: Publish signed Release APK
+    needs: android-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed Release APK artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ScanLatch-release-APK
+          path: dist
+
+      - name: Verify release artifact contains only the signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.apk)
+          test "${#files[@]}" -eq 1
+          case "${files[0]}" in
+            */ScanLatch-*-release.apk) ;;
+            *)
+              echo "::error::Unexpected release artifact: ${files[0]}"
+              exit 1
+              ;;
+          esac
+          ls -lh "${files[0]}"
+
+      - name: Create GitHub Release for v* tags
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          generate_release_notes: true
+          files: dist/ScanLatch-*-release.apk
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

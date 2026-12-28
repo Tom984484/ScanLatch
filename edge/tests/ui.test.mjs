@@ -1,0 +1,150 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { renderScannerPage } from "../src/ui.js";
+import { onRequest } from "../src/index.js";
+import { MockD1 } from "./helpers/mock-d1.mjs";
+import {
+  ORIGIN,
+  createKeyIdentity,
+  loadSchema,
+  makeCtx,
+  makeEnv,
+  requestHeaders,
+} from "./helpers/test-helpers.mjs";
+
+const admin = await createKeyIdentity("admin-ui");
+
+test("scanner page is self-contained and the embedded QR encoder produces a real symbol", () => {
+  const html = renderScannerPage({ origin: ORIGIN, next: "/dashboard?tab=2" });
+  assert.ok(!/<link\b/i.test(html));
+  assert.ok(!/(?:src|href)\s*=\s*["']https?:\/\//i.test(html));
+  assert.ok(!/@import\b/i.test(html));
+  assert.ok(!/url\(\s*["']?https?:/i.test(html));
+  assert.ok(html.includes('var ORIGIN = "https://panel.example.com";'));
+  assert.ok(html.includes('var NEXT = "/dashboard?tab=2";'));
+  assert.ok(!html.includes("__ORIGIN_JSON__") && !html.includes("__NEXT_JSON__"));
+
+  const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
+  assert.equal(scripts.length, 2);
+  // First script is the vendored QR encoder; evaluate it only to obtain a QR.
+  const qr = new Function(
+    `${scripts[0]}\nreturn qrcodegen.QrCode.encodeText(arguments[0], qrcodegen.QrCode.Ecc.MEDIUM);`,
+  )(JSON.stringify({ v: 1, origin: ORIGIN, sid: "A".repeat(22), code: "48-92", exp: 1766930400000 }));
+  assert.ok(qr.size >= 21);
+  let dark = 0;
+  for (let y = 0; y < qr.size; y++) {
+    for (let x = 0; x < qr.size; x++) if (qr.getModule(x, y)) dark += 1;
+  }
+  assert.ok(dark > qr.size, "QR must contain dark modules");
+
+  // The page script itself parses and references only same-origin endpoints.
+  new Function(scripts[1]);
+  assert.ok(scripts[1].includes('"/__scanlatch/challenge"'));
+  assert.ok(scripts[1].includes('"/__scanlatch/poll"'));
+  const withoutConfiguredOrigin = scripts[1].replace('var ORIGIN = "https://panel.example.com";', "");
+  assert.ok(!/https?:\/\//.test(withoutConfiguredOrigin), "page JS contains no external URLs");
+});
+
+test("Pages onRequest(context): forwards authenticated context.next(request), serves scanner page when unauthenticated", async () => {
+  const db = new MockD1();
+  db.exec(loadSchema());
+  const env = makeEnv(db, { SCANLATCH_ADMIN_KEYS: admin.spki, SCANLATCH_MODE: "single" });
+  const { ctx } = makeCtx();
+  let forwardedRequest = null;
+  const pagesContext = {
+    request: new Request(`${ORIGIN}/dashboard`, {
+      headers: requestHeaders({ Accept: "text/html" }),
+    }),
+    env,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    next: async (request) => {
+      forwardedRequest = request;
+      return new Response("PAGES_PROTECTED", { status: 200, headers: { "cache-control": "public" } });
+    },
+  };
+  const unauth = await onRequest(pagesContext);
+  assert.equal(unauth.status, 200);
+  assert.match(unauth.headers.get("content-type"), /^text\/html/);
+  assert.equal(unauth.headers.get("x-frame-options"), "DENY");
+
+  // Make the forwarded request authenticated by using a valid admin session cookie from the API flow.
+  const challengeRes = await onRequest({
+    request: new Request(`${ORIGIN}/__scanlatch/challenge`, {
+      method: "POST",
+      headers: requestHeaders({
+        Origin: ORIGIN,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify({ next: "/dashboard" }),
+    }),
+    env,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    next: async () => new Response("SHOULD_NOT_REACH", { status: 500 }),
+  });
+  assert.equal(challengeRes.status, 200);
+  const challenge = await challengeRes.json();
+  const cookies = challengeRes.headers.getSetCookie();
+  const bind = cookies.find((c) => c.startsWith("__Host-scanlatch_bind=")).split(";")[0];
+
+  const { buildSignedRequest } = await import("./helpers/test-helpers.mjs");
+  const approve = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { sid: challenge.sid, verify_code: challenge.verify_code },
+    payloadFields: { sid: challenge.sid, verifyCode: challenge.verify_code },
+  });
+  const approveRes = await onRequest({
+    request: approve.request,
+    env,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    next: async () => new Response("SHOULD_NOT_REACH", { status: 500 }),
+  });
+  assert.equal(approveRes.status, 200);
+
+  const pollRes = await onRequest({
+    request: new Request(`${ORIGIN}/__scanlatch/poll`, {
+      method: "POST",
+      headers: requestHeaders({
+        Origin: ORIGIN,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Cookie: bind,
+      }),
+      body: JSON.stringify({ sid: challenge.sid, next: "/dashboard" }),
+    }),
+    env,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    next: async () => new Response("SHOULD_NOT_REACH", { status: 500 }),
+  });
+  assert.equal(pollRes.status, 200);
+  const sessionCookie = pollRes.headers.getSetCookie()
+    .find((c) => c.startsWith("__Host-scanlatch_session="))
+    .split(";")[0];
+
+  const authRes = await onRequest({
+    request: new Request(`${ORIGIN}/dashboard`, {
+      headers: requestHeaders({
+        Accept: "text/html",
+        Cookie: sessionCookie,
+        "X-ScanLatch-Role": "member",
+        "X-ScanLatch-Actor-Id": "forged",
+      }),
+    }),
+    env,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    next: async (request) => {
+      forwardedRequest = request;
+      return new Response("PAGES_PROTECTED", { status: 200, headers: { "cache-control": "public" } });
+    },
+  });
+  assert.equal(authRes.status, 200);
+  assert.equal(await authRes.text(), "PAGES_PROTECTED");
+  assert.equal(authRes.headers.get("cache-control"), "private, no-store");
+  assert.ok(forwardedRequest);
+  assert.equal(forwardedRequest.headers.get("x-scanlatch-role"), "admin");
+  assert.equal(forwardedRequest.headers.get("x-scanlatch-actor-id"), admin.kid);
+  assert.equal(forwardedRequest.headers.get("x-scanlatch-grant-exp"), "");
+});

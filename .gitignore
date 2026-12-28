@@ -1,0 +1,26 @@
+# Gradle / Android
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+.kotlin/
+captures/
+
+# Signing material — never commit
+*.jks
+*.keystore
+keystore.properties
+android/keystore.properties
+signing/
+
+# Logs / local scratch
+*.log
+*.tmp
+.dev/
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+coverage/

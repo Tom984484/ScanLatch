@@ -1,0 +1,246 @@
+{
+  "version": 1,
+  "algorithm": "ES256",
+  "note": "Throwaway ECDSA P-256 test vectors. Payload is the SPEC section 3.3 version line plus 14 fields, joined by newline (15 lines).",
+  "keys": {
+    "admin_primary": {
+      "kid": "admin-primary",
+      "role": "admin",
+      "spki_b64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESTHYPilHYhqjAZ5PSb1gLEsmkovvoi3-9i2LgaLuo6uUr3kUA3xDc9tMhCDlafKvzV7S-HeTR4vH_PmIc1Fg_Q",
+      "device_id": "Z0pJcRP40SFe190Rb2c0tQ",
+      "fingerprint": "674A-4971"
+    },
+    "admin_backup": {
+      "kid": "admin-backup",
+      "role": "admin",
+      "spki_b64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkRW5n4nKQMTvvDzPZddONtCdcvAWFOwnTOVpV7ZeGLXcflGrqWJU-UqO6BqrdONi_xng7wnKSFoKPsu6DV0ZKg",
+      "device_id": "zyqoL19FgVo9MeKRrPbWaw",
+      "fingerprint": "CF2A-A82F"
+    },
+    "device_member": {
+      "kid": null,
+      "role": "member",
+      "spki_b64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmHpZbFRG80TCONMhSGT15kEMiPXjMDZzLtg6GlfZWT_rvhWcf0eJN0fKkTmxLwOpcZ1yvo1_XC6w5mzN6svhaQ",
+      "device_id": "EUL9sZZUJBk4GMy02SEgng",
+      "fingerprint": "1142-FDB1"
+    }
+  },
+  "signatures": [
+    {
+      "name": "admin_login_approve",
+      "signer": "admin_primary",
+      "action": "login_approve",
+      "method": "POST",
+      "api_path": "/__scanlatch/approve",
+      "origin": "https://panel.example.com",
+      "actor_id": "admin-primary",
+      "sid": "kSp8M9QYVaoOYfCdQrsnyA",
+      "verify_code": "48-92",
+      "target_device_id": "",
+      "decision": "",
+      "grant_exp_ms": "",
+      "nonce": "IikwNz5FTFNaYWhvdn2Eiw",
+      "exp_ms": 1766930400000,
+      "request_body": "{\"actor_id\":\"admin-primary\",\"sid\":\"kSp8M9QYVaoOYfCdQrsnyA\",\"verify_code\":\"48-92\",\"nonce\":\"IikwNz5FTFNaYWhvdn2Eiw\",\"exp_ms\":1766930400000}",
+      "body_sha256_b64url": "MTXcLBFBzahjh39kghaNnXxlhyOooCUPfObkoAY-PU4",
+      "payload": "scanlatch-v1\nES256\nadmin-primary\nlogin_approve\nhttps://panel.example.com\nPOST\n/__scanlatch/approve\nkSp8M9QYVaoOYfCdQrsnyA\n48-92\n\n\n\nIikwNz5FTFNaYWhvdn2Eiw\n1766930400000\nMTXcLBFBzahjh39kghaNnXxlhyOooCUPfObkoAY-PU4",
+      "signature_p1363_b64url": "0jSmwg3s1AOTdBemskbyEs8fjmPUbFGbWGrQ45_zU9eVR84TMnFKu8sRadId1Z-LTdtf5_MCTjwgWYEYpFLrtg",
+      "signature_p1363_hex": "d234a6c20decd403937417a6b246f212cf1f8e63d46c519b586ad0e39ff353d79547ce1332714abbcb1169d21dd59f8b4ddb5fe7f3024e3c20598118a452ebb6",
+      "signature_der_hex": "3046022100d234a6c20decd403937417a6b246f212cf1f8e63d46c519b586ad0e39ff353d70221009547ce1332714abbcb1169d21dd59f8b4ddb5fe7f3024e3c20598118a452ebb6"
+    },
+    {
+      "name": "device_access_apply",
+      "signer": "device_member",
+      "action": "access_apply",
+      "method": "POST",
+      "api_path": "/__scanlatch/apply",
+      "origin": "https://panel.example.com",
+      "actor_id": "EUL9sZZUJBk4GMy02SEgng",
+      "sid": "",
+      "verify_code": "",
+      "target_device_id": "",
+      "decision": "",
+      "grant_exp_ms": "",
+      "nonce": "QUhPVl1ka3J5gIeOlZyjqg",
+      "exp_ms": 1766930400000,
+      "request_body": "{\"actor_id\":\"EUL9sZZUJBk4GMy02SEgng\",\"device_pubkey\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmHpZbFRG80TCONMhSGT15kEMiPXjMDZzLtg6GlfZWT_rvhWcf0eJN0fKkTmxLwOpcZ1yvo1_XC6w5mzN6svhaQ\",\"remark\":\"我的备用机\",\"nonce\":\"QUhPVl1ka3J5gIeOlZyjqg\",\"exp_ms\":1766930400000}",
+      "body_sha256_b64url": "AcURpvZwu-znc_X8JCS4wx2yzNJ4i7vpXnPVxIwQqYU",
+      "payload": "scanlatch-v1\nES256\nEUL9sZZUJBk4GMy02SEgng\naccess_apply\nhttps://panel.example.com\nPOST\n/__scanlatch/apply\n\n\n\n\n\nQUhPVl1ka3J5gIeOlZyjqg\n1766930400000\nAcURpvZwu-znc_X8JCS4wx2yzNJ4i7vpXnPVxIwQqYU",
+      "signature_p1363_b64url": "0hm0xLkaCuyz-nIg776RZ_YXNeJoiQyhm8830VlUhhpiNzheoZupaDMkKCHFG7x-GvIpBJPqwcYHcKvr6qFN7Q",
+      "signature_p1363_hex": "d219b4c4b91a0aecb3fa7220efbe9167f61735e268890ca19bcf37d15954861a6237385ea19ba96833242821c51bbc7e1af2290493eac1c60770abebeaa14ded",
+      "signature_der_hex": "3045022100d219b4c4b91a0aecb3fa7220efbe9167f61735e268890ca19bcf37d15954861a02206237385ea19ba96833242821c51bbc7e1af2290493eac1c60770abebeaa14ded"
+    },
+    {
+      "name": "admin_decide_approve",
+      "signer": "admin_backup",
+      "action": "admin_decide",
+      "method": "POST",
+      "api_path": "/__scanlatch/admin/decide",
+      "origin": "https://panel.example.com",
+      "actor_id": "admin-backup",
+      "sid": "",
+      "verify_code": "",
+      "target_device_id": "EUL9sZZUJBk4GMy02SEgng",
+      "decision": "approve",
+      "grant_exp_ms": 1767016800000,
+      "nonce": "YGdudXyDipGYn6attLvCyQ",
+      "exp_ms": 1766930400000,
+      "request_body": "{\"actor_id\":\"admin-backup\",\"target_device_id\":\"EUL9sZZUJBk4GMy02SEgng\",\"decision\":\"approve\",\"grant_exp_ms\":1767016800000,\"nonce\":\"YGdudXyDipGYn6attLvCyQ\",\"exp_ms\":1766930400000}",
+      "body_sha256_b64url": "leA2GRhGovz8uAd-4tdvX-slMZFPcgyacRCiY649CWc",
+      "payload": "scanlatch-v1\nES256\nadmin-backup\nadmin_decide\nhttps://panel.example.com\nPOST\n/__scanlatch/admin/decide\n\n\nEUL9sZZUJBk4GMy02SEgng\napprove\n1767016800000\nYGdudXyDipGYn6attLvCyQ\n1766930400000\nleA2GRhGovz8uAd-4tdvX-slMZFPcgyacRCiY649CWc",
+      "signature_p1363_b64url": "fMuR47kNCLEDi6oY9fhOwoYCrpmAsDT7haP1XfJUjoTAbtHaZRKke5H8Dsc9Dx6f6YAd_-toIkUSL2t2TCeewQ",
+      "signature_p1363_hex": "7ccb91e3b90d08b1038baa18f5f84ec28602ae9980b034fb85a3f55df2548e84c06ed1da6512a47b91fc0ec73d0f1e9fe9801dffeb682245122f6b764c279ec1",
+      "signature_der_hex": "304502207ccb91e3b90d08b1038baa18f5f84ec28602ae9980b034fb85a3f55df2548e84022100c06ed1da6512a47b91fc0ec73d0f1e9fe9801dffeb682245122f6b764c279ec1"
+    },
+    {
+      "name": "device_login_approve",
+      "signer": "device_member",
+      "action": "login_approve",
+      "method": "POST",
+      "api_path": "/__scanlatch/approve",
+      "origin": "https://panel.example.com",
+      "actor_id": "EUL9sZZUJBk4GMy02SEgng",
+      "sid": "kSp8M9QYVaoOYfCdQrsnyA",
+      "verify_code": "48-92",
+      "target_device_id": "",
+      "decision": "",
+      "grant_exp_ms": "",
+      "nonce": "f4aNlJuiqbC3vsXM09rh6A",
+      "exp_ms": 1766930400000,
+      "request_body": "{\"actor_id\":\"EUL9sZZUJBk4GMy02SEgng\",\"device_pubkey\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmHpZbFRG80TCONMhSGT15kEMiPXjMDZzLtg6GlfZWT_rvhWcf0eJN0fKkTmxLwOpcZ1yvo1_XC6w5mzN6svhaQ\",\"sid\":\"kSp8M9QYVaoOYfCdQrsnyA\",\"verify_code\":\"48-92\",\"nonce\":\"f4aNlJuiqbC3vsXM09rh6A\",\"exp_ms\":1766930400000}",
+      "body_sha256_b64url": "r9xQwciJuB1xUrfHw5ldwvHPMJrIE8jHv9RHqw5Ryhw",
+      "payload": "scanlatch-v1\nES256\nEUL9sZZUJBk4GMy02SEgng\nlogin_approve\nhttps://panel.example.com\nPOST\n/__scanlatch/approve\nkSp8M9QYVaoOYfCdQrsnyA\n48-92\n\n\n\nf4aNlJuiqbC3vsXM09rh6A\n1766930400000\nr9xQwciJuB1xUrfHw5ldwvHPMJrIE8jHv9RHqw5Ryhw",
+      "signature_p1363_b64url": "O-f5-5j_NFv0Z7q-Eikt_ufKszwoZ8FDFk1gdj6pGrqRV04alGVwunaTZIBrwtvhbQKfQlKI5jMDK5iPVN_YbA",
+      "signature_p1363_hex": "3be7f9fb98ff345bf467babe12292dfee7cab33c2867c143164d60763ea91aba91574e1a946570ba769364806bc2dbe16d029f425288e633032b988f54dfd86c",
+      "signature_der_hex": "304502203be7f9fb98ff345bf467babe12292dfee7cab33c2867c143164d60763ea91aba02210091574e1a946570ba769364806bc2dbe16d029f425288e633032b988f54dfd86c"
+    }
+  ],
+  "origin_vectors": {
+    "positive": [
+      {
+        "input": "https://panel.example.com",
+        "expected": "https://panel.example.com"
+      },
+      {
+        "input": "HTTPS://Panel.Example.COM/",
+        "expected": "https://panel.example.com"
+      },
+      {
+        "input": "https://panel.example.com:443/login?from=qr#frag",
+        "expected": "https://panel.example.com"
+      },
+      {
+        "input": "https://Panel.Example.com:8443/app?x=1",
+        "expected": "https://panel.example.com:8443"
+      },
+      {
+        "input": "https://münich.example/",
+        "expected": "https://xn--mnich-kva.example"
+      },
+      {
+        "input": "http://127.0.0.1:8787/login",
+        "expected": "http://127.0.0.1:8787"
+      },
+      {
+        "input": "http://localhost:80/",
+        "expected": "http://localhost"
+      }
+    ],
+    "negative": [
+      {
+        "input": "http://panel.example.com",
+        "expected": null
+      },
+      {
+        "input": "https://user@panel.example.com",
+        "expected": null
+      },
+      {
+        "input": "https://user:pass@panel.example.com",
+        "expected": null
+      },
+      {
+        "input": "https://panel.example.com./",
+        "expected": null
+      },
+      {
+        "input": "https://panel.example.com:0",
+        "expected": null
+      },
+      {
+        "input": "https://panel.example.com:70000",
+        "expected": null
+      },
+      {
+        "input": "ftp://panel.example.com",
+        "expected": null
+      },
+      {
+        "input": "javascript:alert(1)",
+        "expected": null
+      },
+      {
+        "input": "https://",
+        "expected": null
+      },
+      {
+        "input": "https://panel..example.com",
+        "expected": null
+      },
+      {
+        "input": "https://-bad.example.com",
+        "expected": null
+      },
+      {
+        "input": "https://bad_host.example.com",
+        "expected": null
+      },
+      {
+        "input": "https://例子.example:abc",
+        "expected": null
+      },
+      {
+        "input": "http://localhost.evil",
+        "expected": null
+      },
+      {
+        "input": " https://panel.example .com ",
+        "expected": null
+      }
+    ]
+  },
+  "next_vectors": [
+    {
+      "input": "/dashboard?tab=2",
+      "expected": "/dashboard?tab=2"
+    },
+    {
+      "input": "/__scanlatch/login?next=%2Fok",
+      "expected": "/__scanlatch/login?next=%2Fok"
+    },
+    {
+      "input": "https://evil.example/steal",
+      "expected": "/"
+    },
+    {
+      "input": "//evil.example/steal",
+      "expected": "/"
+    },
+    {
+      "input": "https://panel.example.com.evil.example/",
+      "expected": "/"
+    },
+    {
+      "input": "javascript:alert(1)",
+      "expected": "/"
+    },
+    {
+      "input": "https://panel.example.com/dashboard?x=1#top",
+      "expected": "/dashboard?x=1#top"
+    },
+    {
+      "input": "/\\evil.example",
+      "expected": "/"
+    }
+  ]
+}

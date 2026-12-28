@@ -1,0 +1,21 @@
+name = "scanlatch-example"
+main = "index.js"
+compatibility_date = "2025-05-01"
+
+[assets]
+directory = "./public"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "SCANLATCH_DB"
+database_name = "scanlatch"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
+
+[vars]
+SCANLATCH_ORIGIN = "https://panel.example.com"
+SCANLATCH_MODE = "single"
+SCANLATCH_PUBLIC_PATHS = "GET:/health"
+
+# Put SCANLATCH_ADMIN_KEYS, SCANLATCH_SESSION_SECRET and the optional
+# SCANLATCH_NOTIFY_WEBHOOK in `wrangler secret put ...` — never commit them.
+# Do NOT enable D1 read replication for this database.

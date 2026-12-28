@@ -1,0 +1,97 @@
+/**
+ * Fail-Closed configuration loading for ScanLatch.
+ * Error codes are deliberately fixed strings; no secret material is ever echoed.
+ */
+
+import { canonicalizeOrigin, parsePublicPaths } from "./origin.js";
+import { parseAdminKeys, utf8, sha256B64url } from "./crypto.js";
+
+export const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
+const DEFAULT_SESSION_TTL = 86400;
+const MAX_SESSION_TTL = 604800;
+
+export class ConfigError extends Error {
+  constructor(code) {
+    super(code);
+    this.name = "ConfigError";
+    this.code = code;
+  }
+}
+
+export class DbUnavailableError extends Error {
+  constructor() {
+    super("db_unavailable");
+    this.name = "DbUnavailableError";
+    this.code = "db_unavailable";
+  }
+}
+
+function parseSessionTtl(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_SESSION_TTL;
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_SESSION_TTL;
+  return Math.min(parsed, MAX_SESSION_TTL);
+}
+
+export async function loadConfig(env) {
+  const source = env && typeof env === "object" ? env : {};
+
+  const origin = canonicalizeOrigin(source.SCANLATCH_ORIGIN);
+  if (!origin) throw new ConfigError("invalid_origin_config");
+
+  let admin;
+  try {
+    admin = await parseAdminKeys(source.SCANLATCH_ADMIN_KEYS);
+  } catch {
+    throw new ConfigError("invalid_admin_keys");
+  }
+
+  const sessionSecret = typeof source.SCANLATCH_SESSION_SECRET === "string" ? source.SCANLATCH_SESSION_SECRET : "";
+  if (utf8(sessionSecret).length < 32) throw new ConfigError("invalid_session_secret");
+
+  const db = source.SCANLATCH_DB;
+  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") {
+    throw new ConfigError("db_unavailable");
+  }
+
+  const modeRaw = typeof source.SCANLATCH_MODE === "string" && source.SCANLATCH_MODE.trim() !== ""
+    ? source.SCANLATCH_MODE.trim().toLowerCase()
+    : "single";
+  if (modeRaw !== "single" && modeRaw !== "multi") {
+    // An unknown mode is never allowed to silently widen access.
+    throw new ConfigError("invalid_mode_config");
+  }
+
+  const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
+  const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
+  const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+
+  return Object.freeze({
+    origin,
+    adminEntries: admin.entries,
+    adminKeysMap,
+    adminKeysHash: admin.hash,
+    sessionSecret,
+    sessionSecretBytes: utf8(sessionSecret),
+    db,
+    mode: modeRaw,
+    publicPaths: parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS),
+    sessionTtlSeconds: ttlSeconds,
+    sessionTtlMs: ttlSeconds * 1000,
+    notifyWebhook: webhookRaw || null,
+  });
+}
+
+/** Probe D1 before serving any request (including GET login pages). */
+export async function assertDatabase(config) {
+  try {
+    const row = await config.db.prepare("SELECT 1 AS ok").first();
+    if (!row || Number(row.ok) !== 1) throw new Error("db_probe_failed");
+  } catch {
+    throw new ConfigError("db_unavailable");
+  }
+}
+
+export async function configHashForTests(rawAdminKeys) {
+  return sha256B64url(utf8(String(rawAdminKeys).trim()));
+}

@@ -1,0 +1,353 @@
+package com.scanlatch.app.data
+
+import com.scanlatch.app.crypto.CryptoCodec
+import com.scanlatch.app.crypto.DeviceKeyManager
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+
+/**
+ * Minimal OkHttp/JSON client for /__scanlatch/*.
+ *
+ * Every signed request hashes the exact JSON bytes sent, signs the 15-line
+ * canonical payload with the per-site Keystore key, converts DER to r||s and
+ * sends the signature in X-ScanLatch-Signature. exp_ms is based on serverNow
+ * calibration returned by previous responses (and the HTTP Date fallback).
+ */
+class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    @Volatile
+    private var clockOffsetMs: Long = 0L
+
+    fun calibratedNow(): Long = System.currentTimeMillis() + clockOffsetMs
+
+    fun probe(origin: String, sid: String, devicePubkey: String?, adminKid: String?): ProbeInfo {
+        val body = JSONObject().put("sid", sid)
+        if (devicePubkey != null) body.put("device_pubkey", devicePubkey)
+        if (adminKid != null) body.put("admin_kid", adminKid)
+        val json = executeJson("$origin/__scanlatch/probe", body.toString(), null)
+        return ProbeInfo(
+            origin = json.optString("origin", origin),
+            sid = json.optString("sid", sid),
+            verifyCode = json.optString("verify_code", ""),
+            clientIp = json.optString("client_ip", ""),
+            clientGeo = json.optString("client_geo", ""),
+            clientUa = json.optString("client_ua", ""),
+            mode = json.optString("mode", "single"),
+            status = json.optString("status", "none"),
+            deviceId = json.optString("device_id", ""),
+            fingerprint = json.optString("fingerprint", ""),
+            challengeStatus = json.optString("challenge_status", "pending"),
+            expiresAt = json.optLong("expires_at", 0L),
+            serverNow = json.optLong("serverNow", 0L),
+        )
+    }
+
+    fun approveAsAdmin(origin: String, alias: String, kid: String, sid: String, verifyCode: String): JSONObject =
+        postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/approve",
+            action = "login_approve",
+            actorId = kid,
+            alias = alias,
+            extra = linkedMapOf("sid" to sid, "verify_code" to verifyCode),
+            sid = sid,
+            verifyCode = verifyCode,
+        )
+
+    fun approveAsMember(
+        origin: String,
+        alias: String,
+        deviceId: String,
+        devicePubkey: String,
+        sid: String,
+        verifyCode: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/approve",
+        action = "login_approve",
+        actorId = deviceId,
+        alias = alias,
+        extra = linkedMapOf(
+            "device_pubkey" to devicePubkey,
+            "sid" to sid,
+            "verify_code" to verifyCode,
+        ),
+        sid = sid,
+        verifyCode = verifyCode,
+    )
+
+    fun applyAccess(
+        origin: String,
+        alias: String,
+        deviceId: String,
+        devicePubkey: String,
+        remark: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/apply",
+        action = "access_apply",
+        actorId = deviceId,
+        alias = alias,
+        extra = linkedMapOf("device_pubkey" to devicePubkey, "remark" to remark),
+    )
+
+    fun adminList(origin: String, alias: String, kid: String): AdminListData {
+        val json = postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/list",
+            action = "admin_list",
+            actorId = kid,
+            alias = alias,
+            extra = emptyMap(),
+        )
+        return parseAdminList(json)
+    }
+
+    fun adminDecide(
+        origin: String,
+        alias: String,
+        kid: String,
+        targetDeviceId: String,
+        decision: String,
+        grantExpMs: Long?,
+    ): JSONObject {
+        val extra = linkedMapOf<String, Any?>(
+            "target_device_id" to targetDeviceId,
+            "decision" to decision,
+        )
+        if (grantExpMs != null) extra["grant_exp_ms"] = grantExpMs
+        return postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/decide",
+            action = "admin_decide",
+            actorId = kid,
+            alias = alias,
+            extra = extra,
+            targetDeviceId = targetDeviceId,
+            decision = decision,
+            grantExpMs = grantExpMs,
+        )
+    }
+
+    fun adminRevoke(origin: String, alias: String, kid: String, targetDeviceId: String): JSONObject =
+        postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/revoke",
+            action = "admin_revoke",
+            actorId = kid,
+            alias = alias,
+            extra = linkedMapOf("target_device_id" to targetDeviceId, "decision" to "revoke"),
+            targetDeviceId = targetDeviceId,
+            decision = "revoke",
+            grantExpMs = null,
+        )
+
+    fun adminRenew(
+        origin: String,
+        alias: String,
+        kid: String,
+        targetDeviceId: String,
+        grantExpMs: Long?,
+    ): JSONObject {
+        val extra = linkedMapOf<String, Any?>(
+            "target_device_id" to targetDeviceId,
+            "decision" to "renew",
+        )
+        if (grantExpMs != null) extra["grant_exp_ms"] = grantExpMs
+        return postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/revoke",
+            action = "admin_revoke",
+            actorId = kid,
+            alias = alias,
+            extra = extra,
+            targetDeviceId = targetDeviceId,
+            decision = "renew",
+            grantExpMs = grantExpMs,
+        )
+    }
+
+    private fun postSigned(
+        origin: String,
+        apiPath: String,
+        action: String,
+        actorId: String,
+        alias: String,
+        extra: Map<String, Any?>,
+        sid: String = "",
+        verifyCode: String = "",
+        targetDeviceId: String = "",
+        decision: String = "",
+        grantExpMs: Long? = null,
+    ): JSONObject {
+        var lastError: ApiException? = null
+        // Retry once on invalid_signature in case local clock was skewed and the
+        // first HTTP Date header just calibrated us.
+        repeat(2) { attempt ->
+            val nonce = CryptoCodec.randomNonce()
+            val expMs = calibratedNow() + 55_000L
+            val body = JSONObject().put("actor_id", actorId)
+            for ((key, value) in extra) {
+                if (value != null) body.put(key, value)
+            }
+            body.put("nonce", nonce)
+            body.put("exp_ms", expMs)
+            val bodyString = body.toString()
+            val bodySha = CryptoCodec.bodySha256B64Url(bodyString.toByteArray(Charsets.UTF_8))
+            val payload = CryptoCodec.buildSigningPayload(
+                actorId = actorId,
+                action = action,
+                origin = origin,
+                method = "POST",
+                apiPath = apiPath,
+                sid = sid,
+                verifyCode = verifyCode,
+                targetDeviceId = targetDeviceId,
+                decision = decision,
+                grantExpMs = grantExpMs,
+                nonce = nonce,
+                expMs = expMs,
+                bodySha256 = bodySha,
+            )
+            val der = keys.signDer(alias, payload.toByteArray(Charsets.UTF_8))
+            val p1363 = CryptoCodec.derEcdsaToP1363(der)
+            val signature = CryptoCodec.encodeBase64Url(p1363)
+            try {
+                return executeJson("$origin$apiPath", bodyString, signature)
+            } catch (e: ApiException) {
+                lastError = e
+                if (attempt == 0 && e.statusCode == 401 && e.code == "invalid_signature") {
+                    // Fall through and retry once with the refreshed clock.
+                } else {
+                    throw e
+                }
+            }
+        }
+        throw lastError ?: ApiException(0, "network_error", "无法连接站点")
+    }
+
+    private fun executeJson(url: String, bodyString: String, signature: String?): JSONObject {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "ScanLatch-Android/1.0")
+            .post(bodyString.toRequestBody(jsonMedia))
+        if (signature != null) builder.header("X-ScanLatch-Signature", signature)
+        val response = try {
+            client.newCall(builder.build()).execute()
+        } catch (e: IOException) {
+            throw ApiException(0, "network_error", "无法连接站点，请检查网络")
+        } catch (e: IllegalArgumentException) {
+            throw ApiException(0, "invalid_url", "站点地址无效")
+        }
+        response.use { res ->
+            val text = res.body?.string().orEmpty()
+            res.header("Date")?.let { calibrateFromHttpDate(it) }
+            val json = try {
+                if (text.isBlank()) JSONObject() else JSONObject(text)
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            if (json.has("serverNow") && !json.isNull("serverNow")) {
+                val serverNow = json.optLong("serverNow", -1L)
+                if (serverNow > 0) clockOffsetMs = serverNow - System.currentTimeMillis()
+            }
+            if (!res.isSuccessful) {
+                val code = if (json.has("error")) json.optString("error", "http_${res.code}") else "http_${res.code}"
+                throw ApiException(res.code, code, "请求失败（$code）")
+            }
+            if (text.isNotBlank() && json.length() == 0) {
+                throw ApiException(res.code, "invalid_response", "站点返回了无法解析的响应")
+            }
+            return json
+        }
+    }
+
+    private fun calibrateFromHttpDate(header: String) {
+        try {
+            val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+            format.timeZone = TimeZone.getTimeZone("GMT")
+            val parsed = format.parse(header) ?: return
+            clockOffsetMs = parsed.time - System.currentTimeMillis()
+        } catch (_: Exception) {
+            // Date header is only a fallback calibration source.
+        }
+    }
+
+    private fun parseAdminList(json: JSONObject): AdminListData {
+        val pending = ArrayList<PendingRequest>()
+        val pendingArray = json.optJSONArray("pending") ?: JSONArray()
+        for (i in 0 until pendingArray.length()) {
+            val obj = pendingArray.optJSONObject(i) ?: continue
+            pending.add(
+                PendingRequest(
+                    deviceId = obj.optString("device_id", ""),
+                    fingerprint = obj.optString("fingerprint", ""),
+                    remark = obj.optString("remark", ""),
+                    clientIp = obj.optString("client_ip", ""),
+                    createdAt = obj.optLong("created_at", 0L),
+                    updatedAt = obj.optLong("updated_at", 0L),
+                ),
+            )
+        }
+        val grants = ArrayList<GrantInfo>()
+        val grantArray = json.optJSONArray("grants") ?: JSONArray()
+        for (i in 0 until grantArray.length()) {
+            val obj = grantArray.optJSONObject(i) ?: continue
+            grants.add(
+                GrantInfo(
+                    deviceId = obj.optString("device_id", ""),
+                    fingerprint = obj.optString("fingerprint", ""),
+                    remark = obj.optString("remark", ""),
+                    status = obj.optString("status", "revoked"),
+                    grantVersion = obj.optInt("grant_version", 0),
+                    expiresAt = if (!obj.has("expires_at") || obj.isNull("expires_at")) null else obj.optLong("expires_at"),
+                    grantedByKid = obj.optString("granted_by_kid", ""),
+                    createdAt = obj.optLong("created_at", 0L),
+                    updatedAt = obj.optLong("updated_at", 0L),
+                ),
+            )
+        }
+        val audits = ArrayList<AuditEvent>()
+        val auditArray = json.optJSONArray("audit") ?: JSONArray()
+        for (i in 0 until auditArray.length()) {
+            val obj = auditArray.optJSONObject(i) ?: continue
+            audits.add(
+                AuditEvent(
+                    id = obj.optLong("id", 0L),
+                    eventType = obj.optString("event_type", ""),
+                    actorId = obj.optString("actor_id", ""),
+                    targetId = obj.optString("target_id", ""),
+                    detail = obj.optJSONObject("detail")?.toString() ?: "{}",
+                    clientIp = obj.optString("client_ip", ""),
+                    createdAt = obj.optLong("created_at", 0L),
+                ),
+            )
+        }
+        return AdminListData(
+            pending = pending,
+            grants = grants,
+            audit = audits,
+            pendingCount = json.optInt("pending_count", pending.size),
+            serverNow = json.optLong("serverNow", 0L),
+        )
+    }
+}
