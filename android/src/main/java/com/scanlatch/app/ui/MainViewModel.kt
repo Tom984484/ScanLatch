@@ -2,11 +2,14 @@ package com.scanlatch.app.ui
 
 import android.app.Application
 import android.content.Context
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scanlatch.app.crypto.CryptoCodec
 import com.scanlatch.app.crypto.DeviceKeyException
 import com.scanlatch.app.crypto.DeviceKeyManager
+import com.scanlatch.app.crypto.KeystorePayloadSigner
+import com.scanlatch.app.crypto.PayloadSigner
 import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.ApiException
@@ -28,6 +31,7 @@ data class KeyIdentity(
     val deviceId: String,
     val fingerprint: String,
     val spkiB64: String,
+    val requiresUserAuth: Boolean = false,
 )
 
 data class RecoveryState(
@@ -65,12 +69,15 @@ sealed interface ScanUiState {
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SiteStore(application)
     private val keyManager = DeviceKeyManager()
-    private val api = ScanLatchApi(keyManager)
+    private val api = ScanLatchApi()
     private val prefs = application.getSharedPreferences("scanlatch_prefs", Context.MODE_PRIVATE)
+    private val initialSites = store.loadSites()
 
-    val sites = MutableStateFlow(store.loadSites())
+    val sites = MutableStateFlow(initialSites.sites)
+    val storeError = MutableStateFlow(initialSites.error)
     val refreshing = MutableStateFlow(false)
     val adminData = MutableStateFlow<Map<String, AdminListData>>(emptyMap())
+    val siteErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     val adminLoading = MutableStateFlow(false)
     val adminError = MutableStateFlow<String?>(null)
     val lastSetup = MutableStateFlow<AdminSetup?>(null)
@@ -78,6 +85,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val recovery = MutableStateFlow<RecoveryState?>(null)
     val notice = MutableStateFlow<String?>(null)
     val biometricForApprove = MutableStateFlow(prefs.getBoolean(KEY_BIOMETRIC_APPROVE, true))
+
+    @Volatile
+    private var activityRef: FragmentActivity? = null
+
+    fun attachActivity(activity: FragmentActivity) {
+        activityRef = activity
+    }
+
+    fun detachActivity(activity: FragmentActivity) {
+        if (activityRef === activity) activityRef = null
+    }
+
+    /** Server-calibrated millisecond clock; UI countdowns and grant expiry checks use this. */
+    fun calibratedNow(): Long = api.calibratedNow()
+
+    /** True when this origin's signing key is hardware-bound to biometric authentication. */
+    fun isHardwareBiometricBound(origin: String): Boolean =
+        keyManager.isUserAuthRequired(keyManager.aliasFor(origin))
+
+    fun clearStoreError() {
+        storeError.value = null
+    }
 
     fun setNotice(message: String?) {
         notice.value = message
@@ -104,13 +133,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit().putBoolean(KEY_BIOMETRIC_APPROVE, enabled).apply()
     }
 
+    /**
+     * Keys with hardware biometric binding (admin keys, and member keys created on
+     * biometric-capable devices) are unlocked per signature via
+     * BiometricPrompt.CryptoObject; other member keys sign directly in the Keystore.
+     */
+    private fun signerFor(alias: String, title: String, subtitle: String): PayloadSigner {
+        if (!keyManager.isUserAuthRequired(alias)) return KeystorePayloadSigner(keyManager, alias)
+        val activity = activityRef
+            ?: throw DeviceKeyException.Unavailable("页面不可用，无法完成生物识别签名，请重试")
+        if (!BiometricGate.isBiometricAvailable(activity)) {
+            throw DeviceKeyException.Unavailable("本机未设置强生物识别（指纹/面部），无法解锁受生物识别保护的站点密钥")
+        }
+        return BiometricPayloadSigner(activity, keyManager, alias, title, subtitle)
+    }
+
+    /** Missing/invalidated keys lead to the recovery flow; cancelled prompts are only a notice. */
+    private fun reportKeyProblem(origin: String, role: SiteRole, e: DeviceKeyException) {
+        if (e is DeviceKeyException.Unavailable) {
+            notice.value = e.message ?: "硬件密钥暂不可用，请重试"
+        } else {
+            recovery.value = RecoveryState(origin, role, e.message ?: "硬件密钥不可用")
+        }
+    }
+
     private fun buildIdentity(origin: String, kid: String?, requireExisting: Boolean): KeyIdentity {
         val alias = keyManager.aliasFor(origin)
         val publicKey = if (requireExisting) {
             keyManager.publicKeyOrNull(alias)
                 ?: throw DeviceKeyException.Missing("该站点密钥已丢失，请重置管理员密钥或移除成员站点后重新扫码")
         } else {
-            keyManager.getOrCreateKeyPair(alias).public
+            // New member keys are hardware-bound to biometrics whenever the device supports it.
+            val requireUserAuth = BiometricGate.isBiometricAvailable(getApplication<Application>())
+            keyManager.getOrCreateKeyPair(alias, requireUserAuth).public
         }
         val encoded = publicKey.encoded
             ?: throw DeviceKeyException.Unavailable("无法读取站点公钥")
@@ -121,6 +176,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             deviceId = identity.deviceId,
             fingerprint = identity.fingerprint,
             spkiB64 = identity.spkiB64Url,
+            requiresUserAuth = keyManager.isUserAuthRequired(alias),
         )
     }
 
@@ -164,13 +220,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!BiometricGate.isBiometricAvailable(getApplication<Application>())) {
+                    notice.value = "本机未设置锁屏或强生物识别（指纹/面部），无法生成受生物识别保护的管理员密钥"
+                    return@launch
+                }
                 val alias = keyManager.aliasFor(origin)
-                val keyPair = keyManager.generateFreshKeyPair(alias)
+                // Admin keys are always hardware-bound to biometric authentication.
+                val keyPair = keyManager.generateFreshKeyPair(alias, requireUserAuth = true)
                 val encoded = keyPair.public.encoded
                     ?: throw DeviceKeyException.Unavailable("无法读取新生成的公钥")
                 val identity = CryptoCodec.deriveDeviceIdentity(encoded)
                 val kid = CryptoCodec.generateAdminKid()
-                val keyIdentity = KeyIdentity(alias, kid, identity.deviceId, identity.fingerprint, identity.spkiB64Url)
+                val keyIdentity = KeyIdentity(alias, kid, identity.deviceId, identity.fingerprint, identity.spkiB64Url, requiresUserAuth = true)
                 val setup = buildSetup(origin, keyIdentity, kid)
                 val record = SiteRecord(
                     origin = origin,
@@ -187,7 +248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 recovery.value = null
                 notice.value = null
             } catch (e: DeviceKeyException) {
-                recovery.value = RecoveryState(origin, SiteRole.ADMIN, e.message ?: "硬件密钥不可用")
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
             } catch (e: Exception) {
                 notice.value = "无法生成管理员密钥：${e.message ?: "未知错误"}"
             }
@@ -198,14 +259,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetAdminKey(origin: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (!BiometricGate.isBiometricAvailable(getApplication<Application>())) {
+                    notice.value = "本机未设置锁屏或强生物识别（指纹/面部），无法重置受生物识别保护的管理员密钥"
+                    return@launch
+                }
                 val existing = sites.value.firstOrNull { it.origin == origin }
                 val alias = keyManager.aliasFor(origin)
-                val keyPair = keyManager.generateFreshKeyPair(alias)
+                val keyPair = keyManager.generateFreshKeyPair(alias, requireUserAuth = true)
                 val encoded = keyPair.public.encoded
                     ?: throw DeviceKeyException.Unavailable("无法读取新生成的公钥")
                 val identity = CryptoCodec.deriveDeviceIdentity(encoded)
                 val kid = CryptoCodec.generateAdminKid()
-                val keyIdentity = KeyIdentity(alias, kid, identity.deviceId, identity.fingerprint, identity.spkiB64Url)
+                val keyIdentity = KeyIdentity(alias, kid, identity.deviceId, identity.fingerprint, identity.spkiB64Url, requiresUserAuth = true)
                 val setup = buildSetup(origin, keyIdentity, kid)
                 val record = SiteRecord(
                     origin = origin,
@@ -223,7 +288,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 recovery.value = null
                 notice.value = "管理员密钥已重置：请立即更新 Cloudflare 的 SCANLATCH_ADMIN_KEYS，并同时轮换 SCANLATCH_SESSION_SECRET"
             } catch (e: DeviceKeyException) {
-                notice.value = e.message ?: "无法重置管理员密钥"
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
             } catch (e: Exception) {
                 notice.value = "无法重置管理员密钥：${e.message ?: "未知错误"}"
             }
@@ -243,30 +308,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (refreshing.value) return
         viewModelScope.launch(Dispatchers.IO) {
             refreshing.value = true
-            val snapshot = sites.value
-            val updated = snapshot.toMutableList()
-            val dataMap = adminData.value.toMutableMap()
-            var pendingNotice: String? = null
-            for ((index, site) in snapshot.withIndex()) {
-                if (site.role != SiteRole.ADMIN) continue
+            val snapshot = sites.value.filter { it.role == SiteRole.ADMIN && it.kid != null }
+            val pendingCounts = HashMap<String, Int>()
+            val dataUpdates = HashMap<String, AdminListData>()
+            val errors = LinkedHashMap<String, String>()
+            for (site in snapshot) {
                 val kid = site.kid ?: continue
                 try {
-                    val data = api.adminList(site.origin, keyManager.aliasFor(site.origin), kid)
-                    dataMap[site.origin] = data
-                    updated[index] = site.copy(pendingCount = data.pending.size)
+                    val signer = signerFor(
+                        alias = keyManager.aliasFor(site.origin),
+                        title = "刷新待审批数量",
+                        subtitle = "验证身份以读取 ${site.origin} 的待审批队列",
+                    )
+                    val data = api.adminList(site.origin, signer, kid)
+                    dataUpdates[site.origin] = data
+                    pendingCounts[site.origin] = data.pending.size
                 } catch (e: DeviceKeyException) {
-                    recovery.value = RecoveryState(site.origin, SiteRole.ADMIN, e.message ?: "站点密钥失效")
-                    break
+                    // Only this site fails; the remaining sites still refresh.
+                    errors[site.origin] = e.message ?: "站点密钥失效"
                 } catch (e: ApiException) {
-                    pendingNotice = mapApiError(e)
+                    errors[site.origin] = mapApiError(e)
                 } catch (_: Exception) {
-                    pendingNotice = "刷新待审数量失败，请稍后重试"
+                    errors[site.origin] = "刷新待审数量失败，请稍后重试"
                 }
             }
-            adminData.value = dataMap
-            if (updated != snapshot) saveSites(updated)
+            // Merge by origin into the *latest* sites so concurrent add/remove is never clobbered.
+            val latest = sites.value
+            val merged = latest.map { site ->
+                val count = pendingCounts[site.origin]
+                if (count != null && site.pendingCount != count) site.copy(pendingCount = count) else site
+            }
+            if (merged != latest) saveSites(merged)
+            if (dataUpdates.isNotEmpty()) adminData.value = adminData.value + dataUpdates
+            siteErrors.value = errors
             refreshing.value = false
-            if (pendingNotice != null && recovery.value == null) notice.value = pendingNotice
+            if (errors.isNotEmpty()) {
+                notice.value = if (errors.size == 1) {
+                    val only = errors.entries.first()
+                    "${only.key} 刷新失败：${only.value}"
+                } else {
+                    "${errors.size} 个站点刷新失败：" + errors.entries.joinToString("；") { "${it.key}（${it.value}）" }
+                }
+            }
         }
     }
 
@@ -278,12 +361,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             adminLoading.value = true
             adminError.value = null
             try {
-                val data = api.adminList(origin, keyManager.aliasFor(origin), kid)
+                val signer = signerFor(
+                    alias = keyManager.aliasFor(origin),
+                    title = "读取管理员后台",
+                    subtitle = "验证身份以读取 $origin 的待审批队列与授权列表",
+                )
+                val data = api.adminList(origin, signer, kid)
                 adminData.value = adminData.value + (origin to data)
                 updatePendingCount(origin, data.pending.size)
                 adminError.value = null
             } catch (e: DeviceKeyException) {
-                recovery.value = RecoveryState(origin, SiteRole.ADMIN, e.message ?: "站点密钥失效")
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
             } catch (e: ApiException) {
                 adminError.value = mapApiError(e)
             } catch (_: Exception) {
@@ -294,18 +382,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun runAdminAction(origin: String, action: (suspend () -> AdminListData)) {
+    private fun runAdminAction(
+        origin: String,
+        biometricTitle: String,
+        biometricSubtitle: String,
+        action: suspend (PayloadSigner) -> Unit,
+    ) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
-        val kid = site.kid ?: return
+        site.kid ?: return
         if (site.role != SiteRole.ADMIN) return
         viewModelScope.launch(Dispatchers.IO) {
             adminError.value = null
             try {
-                val data = action()
-                adminData.value = adminData.value + (origin to data)
-                updatePendingCount(origin, data.pending.size)
+                val signer = signerFor(keyManager.aliasFor(origin), biometricTitle, biometricSubtitle)
+                action(signer)
             } catch (e: DeviceKeyException) {
-                recovery.value = RecoveryState(origin, SiteRole.ADMIN, e.message ?: "站点密钥失效")
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
             } catch (e: ApiException) {
                 adminError.value = mapApiError(e)
             } catch (_: Exception) {
@@ -317,34 +409,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun decide(origin: String, targetDeviceId: String, decision: String, durationMs: Long?) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
         val kid = site.kid ?: return
-        runAdminAction(origin) {
+        runAdminAction(origin, "管理员审批", "验证身份以确认本次审批操作") { signer ->
             val grantExp = if (decision == "approve") {
                 if (durationMs == null) null else api.calibratedNow() + durationMs
             } else {
                 null
             }
-            api.adminDecide(origin, keyManager.aliasFor(origin), kid, targetDeviceId, decision, grantExp)
-            api.adminList(origin, keyManager.aliasFor(origin), kid)
+            api.adminDecide(origin, signer, kid, targetDeviceId, decision, grantExp)
+            applyDecisionLocally(origin, targetDeviceId, decision)
         }
     }
 
     fun revoke(origin: String, targetDeviceId: String) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
         val kid = site.kid ?: return
-        runAdminAction(origin) {
-            api.adminRevoke(origin, keyManager.aliasFor(origin), kid, targetDeviceId)
-            api.adminList(origin, keyManager.aliasFor(origin), kid)
+        runAdminAction(origin, "吊销设备授权", "验证身份以确认立即吊销该设备") { signer ->
+            api.adminRevoke(origin, signer, kid, targetDeviceId)
+            markGrantRevokedLocally(origin, targetDeviceId)
         }
     }
 
     fun renew(origin: String, targetDeviceId: String, durationMs: Long?) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
         val kid = site.kid ?: return
-        runAdminAction(origin) {
+        runAdminAction(origin, "续期设备授权", "验证身份以确认延长该设备的授权有效期") { signer ->
             val grantExp = if (durationMs == null) null else api.calibratedNow() + durationMs
-            api.adminRenew(origin, keyManager.aliasFor(origin), kid, targetDeviceId, grantExp)
-            api.adminList(origin, keyManager.aliasFor(origin), kid)
+            api.adminRenew(origin, signer, kid, targetDeviceId, grantExp)
+            markGrantRenewedLocally(origin, targetDeviceId, grantExp)
         }
+    }
+
+    /** Optimistic local patch after an admin action; no extra signed admin_list round-trip. */
+    private fun applyDecisionLocally(origin: String, targetDeviceId: String, decision: String) {
+        val current = adminData.value[origin] ?: return
+        val removesPending = decision == "approve" || decision == "reject" || decision == "block"
+        val remaining = if (removesPending) {
+            current.pending.filterNot { it.deviceId == targetDeviceId }
+        } else {
+            current.pending
+        }
+        val grants = if (decision == "block") {
+            current.grants.map {
+                if (it.deviceId == targetDeviceId) {
+                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow())
+                } else {
+                    it
+                }
+            }
+        } else {
+            current.grants
+        }
+        adminData.value = adminData.value + (
+            origin to current.copy(pending = remaining, pendingCount = remaining.size, grants = grants)
+            )
+        updatePendingCount(origin, remaining.size)
+    }
+
+    private fun markGrantRevokedLocally(origin: String, targetDeviceId: String) {
+        val current = adminData.value[origin] ?: return
+        val grants = current.grants.map {
+            if (it.deviceId == targetDeviceId) {
+                it.copy(status = "revoked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow())
+            } else {
+                it
+            }
+        }
+        adminData.value = adminData.value + (origin to current.copy(grants = grants))
+    }
+
+    private fun markGrantRenewedLocally(origin: String, targetDeviceId: String, grantExpMs: Long?) {
+        val current = adminData.value[origin] ?: return
+        val grants = current.grants.map {
+            if (it.deviceId == targetDeviceId) {
+                it.copy(expiresAt = grantExpMs, updatedAt = api.calibratedNow())
+            } else {
+                it
+            }
+        }
+        adminData.value = adminData.value + (origin to current.copy(grants = grants))
     }
 
     fun handleScan(raw: String) {
@@ -364,6 +506,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val adminKid = if (local?.role == SiteRole.ADMIN) local.kid else null
                 val probe = api.probe(qr.origin, qr.sid, identity.spkiB64, adminKid)
+                // The site response must echo exactly what the QR encoded.
+                if (probe.origin != qr.origin || probe.verifyCode != qr.code) {
+                    scanState.value = ScanUiState.Error(
+                        "核对码不一致",
+                        "站点返回的域名或核对码与本二维码不一致，已中止本次操作。请刷新网页二维码后重新扫描。",
+                    )
+                    return@launch
+                }
                 if (probe.challengeStatus != "pending") {
                     scanState.value = ScanUiState.Error(
                         "二维码已失效",
@@ -420,7 +570,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: DeviceKeyException) {
                 val role = sites.value.firstOrNull { it.origin == qr.origin }?.role ?: SiteRole.MEMBER
-                recovery.value = RecoveryState(qr.origin, role, e.message ?: "硬件密钥不可用")
+                reportKeyProblem(qr.origin, role, e)
                 scanState.value = ScanUiState.Idle
             } catch (e: ApiException) {
                 scanState.value = if (e.code == "challenge_expired") {
@@ -440,12 +590,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scanState.value = ScanUiState.Loading(current.origin)
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val signer = signerFor(
+                    alias = current.identity.alias,
+                    title = "批准浏览器登录",
+                    subtitle = "验证身份以批准 ${current.origin} 的本次登录",
+                )
                 if (current.role == "admin") {
                     val kid = current.site.kid
                         ?: throw ApiException(0, "missing_kid", "本机缺少管理员标识")
                     api.approveAsAdmin(
                         origin = current.origin,
-                        alias = current.identity.alias,
+                        signer = signer,
                         kid = kid,
                         sid = current.qr.sid,
                         verifyCode = current.qr.code,
@@ -453,7 +608,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     api.approveAsMember(
                         origin = current.origin,
-                        alias = current.identity.alias,
+                        signer = signer,
                         deviceId = current.identity.deviceId,
                         devicePubkey = current.identity.spkiB64,
                         sid = current.qr.sid,
@@ -463,8 +618,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (current.role == "member") updateMemberPending(current.origin, false)
                 scanState.value = ScanUiState.Success(current.origin, current.role)
             } catch (e: DeviceKeyException) {
-                recovery.value = RecoveryState(current.origin, current.site.role, e.message ?: "硬件密钥不可用")
-                scanState.value = ScanUiState.Idle
+                scanState.value = current
+                reportKeyProblem(current.origin, current.site.role, e)
             } catch (e: ApiException) {
                 scanState.value = ScanUiState.Error("批准失败", mapApiError(e))
             } catch (_: Exception) {
@@ -479,9 +634,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scanState.value = ScanUiState.Loading(current.origin)
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val signer = signerFor(
+                    alias = current.identity.alias,
+                    title = "提交首次信任申请",
+                    subtitle = "验证身份以向 ${current.origin} 提交本机访问申请",
+                )
                 val json = api.applyAccess(
                     origin = current.origin,
-                    alias = current.identity.alias,
+                    signer = signer,
                     deviceId = current.identity.deviceId,
                     devicePubkey = current.identity.spkiB64,
                     remark = remark,
@@ -510,8 +670,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (e: DeviceKeyException) {
-                recovery.value = RecoveryState(current.origin, SiteRole.MEMBER, e.message ?: "硬件密钥不可用")
-                scanState.value = ScanUiState.Idle
+                scanState.value = current
+                reportKeyProblem(current.origin, SiteRole.MEMBER, e)
             } catch (e: ApiException) {
                 scanState.value = ScanUiState.Error("提交申请失败", mapApiError(e))
             } catch (_: Exception) {

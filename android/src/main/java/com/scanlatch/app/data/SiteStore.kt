@@ -18,11 +18,21 @@ import javax.crypto.spec.GCMParameterSpec
  * lives in Android Keystore. No private key and no SCANLATCH_SESSION_SECRET is
  * ever written here.
  */
+data class SiteLoadResult(
+    val sites: List<SiteRecord>,
+    /** Non-null when persisted data exists but could not be decrypted/parsed. */
+    val error: String? = null,
+)
+
 class SiteStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadSites(): List<SiteRecord> {
-        val stored = prefs.getString(KEY_SITES, null) ?: return emptyList()
+    /**
+     * Decryption failures are surfaced instead of silently returning an empty
+     * list, so the UI can explain that the Keystore key changed or was cleared.
+     */
+    fun loadSites(): SiteLoadResult {
+        val stored = prefs.getString(KEY_SITES, null) ?: return SiteLoadResult(emptyList(), null)
         return try {
             val plain = decrypt(stored)
             val array = JSONArray(plain)
@@ -48,9 +58,12 @@ class SiteStore(context: Context) {
                     ),
                 )
             }
-            result
+            SiteLoadResult(result, null)
         } catch (_: Exception) {
-            emptyList()
+            SiteLoadResult(
+                sites = emptyList(),
+                error = "本机加密站点列表解密失败：Keystore 密钥可能已变更或被系统清除。请重新添加站点或重新扫码提交申请。",
+            )
         }
     }
 

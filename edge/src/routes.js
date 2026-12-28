@@ -343,14 +343,6 @@ async function handleChallenge(request, config, ctx, repo) {
 
   const now = Date.now();
   const ip = clientIpOf(request);
-  const pendingCount = await repo.countPendingChallengesByIp(ip, now);
-  if (pendingCount >= MAX_ACTIVE_CHALLENGES_PER_IP) {
-    throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "30" } });
-  }
-  const recentCount = await repo.countRecentChallengesByIp(ip, now - 60_000);
-  if (recentCount >= MAX_CHALLENGE_ISSUES_PER_MINUTE) {
-    throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
-  }
 
   const secret = config.sessionSecretBytes;
   const existingBind = readCookie(request, BIND_COOKIE);
@@ -367,7 +359,7 @@ async function handleChallenge(request, config, ctx, repo) {
   const clientGeo = clientGeoOf(request);
   const clientUa = clientUaOf(request);
 
-  await repo.createChallenge({
+  const results = await repo.createChallenge({
     sid,
     bindHash: bind.hash,
     verifyCode,
@@ -376,7 +368,15 @@ async function handleChallenge(request, config, ctx, repo) {
     clientUa,
     createdAt: now,
     expiresAt,
+    rateSince: now - 60_000,
+    maxActivePerIp: MAX_ACTIVE_CHALLENGES_PER_IP,
+    maxIssuesPerMinute: MAX_CHALLENGE_ISSUES_PER_MINUTE,
   });
+  // Limits are enforced inside the same batch as the INSERT, so a 0-row
+  // result is the authoritative "rate limited" signal (no TOCTOU window).
+  if (changesOf(results[0]) === 0) {
+    throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
+  }
   scheduleCleanup(ctx, repo, now, config.origin);
 
   const safeNext = sanitizeNext(typeof body.next === "string" ? body.next : null, config.origin);
@@ -652,10 +652,6 @@ async function handleApply(request, config, ctx, repo) {
 
   const deviceId = signed.actorId;
   const ip = clientIpOf(request);
-  const recent = await repo.countRecentAppliesByIp(ip, now - APPLY_RATE_WINDOW_MS);
-  if (recent >= APPLY_RATE_MAX) {
-    throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
-  }
 
   const [existing, existingGrant] = await Promise.all([
     repo.getRequest(deviceId),
@@ -665,17 +661,14 @@ async function handleApply(request, config, ctx, repo) {
     throw new ApiError(403, "access_denied");
   }
 
-  const alreadyActive = existing?.status === "approved" || existingGrant?.status === "active";
-  const alreadyPending = existing?.status === "pending";
-  if (!alreadyPending && !alreadyActive) {
-    const pendingTotal = await repo.countPendingRequests();
-    if (pendingTotal >= MAX_PENDING_REQUESTS) {
-      throw new ApiError(429, "queue_full", { headers: { "Retry-After": "300" } });
-    }
-  }
+  // The grant row is the single source of truth for "still has access".
+  // `approved` request rows left over from a previously revoked grant must not
+  // count as active.
+  const alreadyActive = existingGrant?.status === "active";
 
   const remark = sanitizeRemark(body.remark);
-  await runBatch(repo.applyAccess({
+  const rateSince = now - APPLY_RATE_WINDOW_MS;
+  const results = await runBatch(repo.applyAccess({
     deviceId,
     devicePubkey: signed.signer.devicePubkey,
     fingerprint: signed.signer.fingerprint,
@@ -684,13 +677,32 @@ async function handleApply(request, config, ctx, repo) {
     now,
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
+    rateSince,
+    maxApplies: APPLY_RATE_MAX,
+    maxPending: MAX_PENDING_REQUESTS,
   }));
+  if (changesOf(results[0]) === 0) {
+    // The per-IP rate limit and the queue cap are both folded into the
+    // conditional INSERT; re-read only to report the precise error code.
+    const recent = await repo.countRecentAppliesByIp(ip, rateSince);
+    if (recent >= APPLY_RATE_MAX) {
+      throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
+    }
+    const pendingTotal = await repo.countPendingRequests();
+    if (pendingTotal >= MAX_PENDING_REQUESTS) {
+      throw new ApiError(429, "queue_full", { headers: { "Retry-After": "300" } });
+    }
+    throw new ApiError(429, "rate_limited", { headers: { "Retry-After": "60" } });
+  }
 
   const finalRequest = await repo.getRequest(deviceId);
   const finalStatus = finalRequest?.status ?? "pending";
   if (finalStatus === "blocked") throw new ApiError(403, "access_denied");
 
-  const isNewApplication = !existing || existing.status === "rejected";
+  const isNewApplication = !existing
+    || existing.status === "rejected"
+    || existing.status === "revoked"
+    || (existing.status === "approved" && !alreadyActive);
   if (isNewApplication && finalStatus === "pending" && config.notifyWebhook) {
     const text = buildApplyNotification({
       origin: config.origin,

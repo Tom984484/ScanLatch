@@ -26,10 +26,20 @@ export class DbUnavailableError extends Error {
   }
 }
 
+const SESSION_TTL_RE = /^\d+$/;
+
+/**
+ * SCANLATCH_SESSION_TTL is strict Fail-Closed: unset/empty uses the default,
+ * anything else must be a plain positive integer. Malformed values never fall
+ * back to the default; they surface as 503 invalid_session_ttl.
+ */
 function parseSessionTtl(raw) {
-  if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_SESSION_TTL;
-  const parsed = Number.parseInt(String(raw).trim(), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_SESSION_TTL;
+  if (raw === undefined || raw === null) return DEFAULT_SESSION_TTL;
+  const text = String(raw).trim();
+  if (text === "") return DEFAULT_SESSION_TTL;
+  if (!SESSION_TTL_RE.test(text)) throw new ConfigError("invalid_session_ttl");
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new ConfigError("invalid_session_ttl");
   return Math.min(parsed, MAX_SESSION_TTL);
 }
 

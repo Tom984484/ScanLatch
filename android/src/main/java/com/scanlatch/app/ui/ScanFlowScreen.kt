@@ -69,6 +69,8 @@ fun ScanFlowScreen(
 ) {
     val colors = LocalScanLatchColors.current
     val biometricEnabled by viewModel.biometricForApprove.collectAsStateWithLifecycle()
+    // Approval and TOFU screens carry live challenge codes: block screenshots/recording.
+    SecureScreenFlag(state is ScanUiState.Approval || state is ScanUiState.Tofu)
     val title = when (state) {
         is ScanUiState.Approval -> "确认登录批准"
         is ScanUiState.Tofu -> "首次信任确认"
@@ -186,7 +188,8 @@ private fun ApprovalContent(
 ) {
     val colors = LocalScanLatchColors.current
     val biometricAvailable = BiometricGate.isAvailable(activity)
-    val willPrompt = biometricEnabled && biometricAvailable
+    val hardwareBound = state.identity.requiresUserAuth
+    val willPrompt = hardwareBound || (biometricEnabled && biometricAvailable)
     val location = listOf(state.probe.clientIp, state.probe.clientGeo)
         .filter { it.isNotBlank() }
         .joinToString(" · ")
@@ -266,7 +269,7 @@ private fun ApprovalContent(
                 InfoDivider()
                 InfoRow(
                     label = "二维码剩余有效期",
-                    value = formatScanRemaining(state.probe.expiresAt),
+                    value = formatScanRemaining(state.probe.expiresAt, viewModel.calibratedNow()),
                 )
             }
         }
@@ -286,6 +289,24 @@ private fun ApprovalContent(
             )
         }
 
+        if (state.role == "member" && !hardwareBound && (!biometricAvailable || !biometricEnabled)) {
+            Spacer(Modifier.height(12.dp))
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = colors.dangerSoft),
+                border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "当前无生物识别保护：本机未设置锁屏/强生物识别，或已关闭批准前验证，本次批准不会进行身份验证。建议先设置指纹或面容并开启生物识别。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.danger,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(13.dp),
+                )
+            }
+        }
+
         Spacer(Modifier.height(14.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -294,22 +315,29 @@ private fun ApprovalContent(
             Column(Modifier.weight(1f)) {
                 Text("批准前进行生物识别", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
                 Text(
-                    text = if (biometricAvailable) "默认开启；可在本页临时关闭" else "本机不可用，将直接确认",
+                    text = when {
+                        hardwareBound -> "该站点密钥已绑定硬件生物识别，每次签名都会强制验证"
+                        biometricAvailable -> "默认开启；可在本页临时关闭"
+                        else -> "本机未设置生物识别，将直接确认"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
             }
             Switch(
-                checked = biometricEnabled,
+                checked = if (hardwareBound) true else biometricEnabled,
                 onCheckedChange = { viewModel.setBiometricForApprove(it) },
-                enabled = biometricAvailable,
+                enabled = biometricAvailable && !hardwareBound,
             )
         }
 
         Spacer(Modifier.height(18.dp))
         Button(
             onClick = {
-                if (willPrompt) {
+                if (hardwareBound) {
+                    // Hardware layer gate: BiometricPrompt.CryptoObject unlocks the key while signing.
+                    viewModel.approveLogin()
+                } else if (willPrompt) {
                     BiometricGate.authenticate(
                         activity = activity,
                         title = "批准浏览器登录",
@@ -440,7 +468,9 @@ private fun TofuContent(state: ScanUiState.Tofu, viewModel: MainViewModel) {
 
         OutlinedTextField(
             value = remark,
-            onValueChange = { remark = CryptoCodec.sanitizeRemark(it) },
+            // Typing must keep literal spaces: only control chars/newlines are filtered here.
+            // Trimming happens once, at submit time (CryptoCodec.sanitizeRemark).
+            onValueChange = { remark = CryptoCodec.filterRemarkInput(it) },
             label = { Text("申请备注（可选，≤ 100 字符）") },
             placeholder = { Text("例如：我的备用手机") },
             supportingText = { Text("${remark.length}/100 · 将纯文本展示给管理员") },
@@ -568,8 +598,8 @@ private fun InfoDivider() {
     )
 }
 
-private fun formatScanRemaining(expiresAt: Long): String {
-    val delta = expiresAt - System.currentTimeMillis()
+private fun formatScanRemaining(expiresAt: Long, now: Long): String {
+    val delta = expiresAt - now
     if (delta <= 0L) return "已过期"
     val seconds = delta / 1000L
     val minutes = seconds / 60L

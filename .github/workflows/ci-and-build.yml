@@ -34,6 +34,11 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Build paste-ready demo worker and verify the committed bundle is current
+        run: |
+          node scripts/build-demo-worker.mjs
+          git diff --exit-code -- edge/dist/demo-worker.js
+
       - name: Run edge tests (vectors, Fail-Closed, binding, concurrency, SSRF)
         run: node --test edge/tests/*.test.mjs
 

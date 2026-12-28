@@ -575,6 +575,63 @@ test("multi-mode member: TOFU apply, admin approve, member session, renew, insta
   for (const expected of ["challenge_issued", "access_applied", "grant_decided", "session_issued", "session_revoked"]) {
     assert.ok(eventTypes.has(expected), `audit is missing ${expected}`);
   }
+
+  // Regression (M2): revoke also marks the request row, and a revoked member
+  // can re-apply, re-enter the pending queue and be approved again.
+  const reqAfterRevoke = app.db.sqlite.prepare("SELECT status FROM __scanlatch_requests WHERE origin = ? AND device_id = ?").get(ORIGIN, device.deviceId);
+  assert.equal(reqAfterRevoke.status, "revoked");
+
+  const reapply = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, remark: "re-apply after revoke" },
+  });
+  const reapplyRes = await app.fetch(reapply.request, app.env, app.ctx);
+  assert.equal(reapplyRes.status, 200, JSON.stringify(await reapplyRes.clone().json()));
+  assert.equal((await reapplyRes.json()).status, "pending");
+  const reqPendingAgain = app.db.sqlite.prepare("SELECT status, decided_by_kid FROM __scanlatch_requests WHERE origin = ? AND device_id = ?").get(ORIGIN, device.deviceId);
+  assert.equal(reqPendingAgain.status, "pending");
+  assert.equal(reqPendingAgain.decided_by_kid, null);
+
+  const listReapply = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/list",
+    action: "admin_list",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+  });
+  const listReapplyRes = await app.fetch(listReapply.request, app.env, app.ctx);
+  assert.equal(listReapplyRes.status, 200);
+  const listReapplyData = await listReapplyRes.json();
+  assert.ok(listReapplyData.pending.some((p) => p.device_id === device.deviceId), "revoked member re-appears in the pending queue");
+
+  const approveAgain = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/decide",
+    action: "admin_decide",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: device.deviceId, decision: "approve" },
+    payloadFields: { targetDeviceId: device.deviceId, decision: "approve" },
+  });
+  const approveAgainRes = await app.fetch(approveAgain.request, app.env, app.ctx);
+  assert.equal(approveAgainRes.status, 200, JSON.stringify(await approveAgainRes.clone().json()));
+  const grantAfterReapprove = app.db.sqlite.prepare("SELECT * FROM __scanlatch_grants WHERE origin = ? AND device_id = ?").get(ORIGIN, device.deviceId);
+  assert.equal(grantAfterReapprove.status, "active");
+  assert.equal(grantAfterReapprove.grant_version, 3);
+
+  // The member can approve the browser login again with a new grant version.
+  const approveMemberAgain = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, sid: fresh.data.sid, verify_code: fresh.data.verify_code },
+    payloadFields: { sid: fresh.data.sid, verifyCode: fresh.data.verify_code },
+  });
+  const approveMemberAgainRes = await app.fetch(approveMemberAgain.request, app.env, app.ctx);
+  assert.equal(approveMemberAgainRes.status, 200, JSON.stringify(await approveMemberAgainRes.clone().json()));
+  assert.equal((await approveMemberAgainRes.json()).role, "member");
 });
 
 test("single mode rejects member apply and probe reports single mode", async () => {

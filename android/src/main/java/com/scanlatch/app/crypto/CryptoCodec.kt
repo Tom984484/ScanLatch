@@ -25,10 +25,17 @@ object CryptoCodec {
     fun encodeBase64Url(bytes: ByteArray): String = urlEncoder.encodeToString(bytes)
 
     fun decodeBase64Url(text: String): ByteArray {
-        require(text.isNotEmpty() && text.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+        require(
+            text.isNotEmpty() &&
+                text.length % 4 != 1 &&
+                text.all { it.isLetterOrDigit() || it == '-' || it == '_' },
+        ) {
             "invalid base64url"
         }
-        return urlDecoder.decode(text)
+        val decoded = urlDecoder.decode(text)
+        // Reject non-canonical encodings (e.g. non-zero trailing bits) by re-encoding.
+        require(urlEncoder.encodeToString(decoded) == text) { "non-canonical base64url" }
+        return decoded
     }
 
     fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -82,7 +89,7 @@ object CryptoCodec {
         val (r, afterR) = readDerInteger(der, seqStart)
         val (s, afterS) = readDerInteger(der, afterR)
         require(afterS == der.size) { "trailing DER bytes" }
-        require(r.size <= 32 && s.size <= 32) { "ECDSA scalar larger than 32 bytes" }
+        require(r.size in 1..32 && s.size in 1..32) { "ECDSA scalar larger than 32 bytes" }
         val out = ByteArray(64)
         System.arraycopy(r, 0, out, 32 - r.size, r.size)
         System.arraycopy(s, 0, out, 64 - s.size, s.size)
@@ -95,11 +102,13 @@ object CryptoCodec {
         if (first < 0x80) return Pair(first, start + 1)
         val count = first and 0x7F
         require(count in 1..4 && start + 1 + count <= data.size) { "invalid DER length" }
+        // Minimal length encoding: no leading zero octet, long form only for >= 128.
+        require((data[start + 1].toInt() and 0xFF) != 0) { "non-minimal DER length" }
         var length = 0
         for (i in 0 until count) {
             length = (length shl 8) or (data[start + 1 + i].toInt() and 0xFF)
         }
-        require(length >= 0) { "negative DER length" }
+        require(length >= 0x80) { "non-minimal DER length" }
         return Pair(length, start + 1 + count)
     }
 
@@ -110,9 +119,19 @@ object CryptoCodec {
         val valueEnd = valueStart + length
         require(length > 0 && valueEnd <= data.size) { "invalid DER integer length" }
         require((data[valueStart].toInt() and 0x80) == 0) { "negative DER integer" }
-        var pos = valueStart
-        while (pos < valueEnd - 1 && data[pos].toInt() == 0) pos += 1
-        return Pair(data.copyOfRange(pos, valueEnd), valueEnd)
+        // Minimal two's-complement INTEGER: a leading 0x00 is only valid when the next
+        // byte has its sign bit set (0x00 0x80...), never as redundant padding.
+        if ((data[valueStart].toInt() and 0xFF) == 0) {
+            require(length > 1 && (data[valueStart + 1].toInt() and 0x80) != 0) {
+                "non-minimal DER integer"
+            }
+            val value = data.copyOfRange(valueStart + 1, valueEnd)
+            require(value.any { it.toInt() != 0 }) { "zero ECDSA scalar" }
+            return Pair(value, valueEnd)
+        }
+        val value = data.copyOfRange(valueStart, valueEnd)
+        require(value.any { it.toInt() != 0 }) { "zero ECDSA scalar" }
+        return Pair(value, valueEnd)
     }
 
     fun buildSigningPayload(
@@ -179,5 +198,23 @@ object CryptoCodec {
             }
         }
         return cleaned.trim().take(100)
+    }
+
+    /**
+     * Text-field input filter: keeps literal spaces, maps newlines/tabs to a space,
+     * drops other control characters and caps the length at 100. It never trims —
+     * trimming is applied once at submit time by [sanitizeRemark].
+     */
+    fun filterRemarkInput(input: String): String {
+        val cleaned = buildString {
+            for (ch in input) {
+                when {
+                    ch == '\n' || ch == '\r' || ch == '\t' -> append(' ')
+                    ch.isISOControl() -> Unit
+                    else -> append(ch)
+                }
+            }
+        }
+        return cleaned.take(100)
     }
 }

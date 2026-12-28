@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -160,5 +161,59 @@ class CryptoVectorsTest {
         assertTrue(clean.length <= 100)
         assertTrue(!clean.contains('\n') && !clean.contains('\r'))
         assertEquals("第一行 第二行", CryptoCodec.sanitizeRemark("  第一行\n第二行\r\n"))
+
+        // Input-state filter keeps literal spaces and never trims; trimming happens on submit.
+        assertEquals("我的 备用 手机", CryptoCodec.filterRemarkInput("我的 备用 手机"))
+        assertEquals(" a ", CryptoCodec.filterRemarkInput(" a "))
+        assertEquals("第一行 第二行", CryptoCodec.filterRemarkInput("第一行\n第二行"))
+        assertTrue(CryptoCodec.filterRemarkInput("y".repeat(140)).length == 100)
+        assertTrue(!CryptoCodec.filterRemarkInput("a\u0007b").contains('\u0007'))
+    }
+
+    @Test
+    fun decodeBase64UrlRejectsBadLengthAndNonCanonicalEncodings() {
+        assertEquals("abc", String(CryptoCodec.decodeBase64Url("YWJj"), Charsets.UTF_8))
+        // length % 4 == 1 is never valid base64url.
+        assertThrows(IllegalArgumentException::class.java) { CryptoCodec.decodeBase64Url("A") }
+        assertThrows(IllegalArgumentException::class.java) { CryptoCodec.decodeBase64Url("AAAAA") }
+        // Non-zero trailing bits: "AB" decodes like "AA" but is not the canonical encoding.
+        assertThrows(IllegalArgumentException::class.java) { CryptoCodec.decodeBase64Url("AB") }
+        // Standard base64 alphabet and padding are rejected.
+        assertThrows(IllegalArgumentException::class.java) { CryptoCodec.decodeBase64Url("YWJj+") }
+        assertThrows(IllegalArgumentException::class.java) { CryptoCodec.decodeBase64Url("YWJj=") }
+        assertThrows(IllegalArgumentException::class.java) { CryptoCodec.decodeBase64Url("") }
+    }
+
+    @Test
+    fun derEcdsaToP1363RejectsNonMinimalAndZeroScalars() {
+        // Valid minimal DER: r = 1, s = 2 -> 30 06 02 01 01 02 01 02
+        val valid = CryptoCodec.derEcdsaToP1363(hexToBytes("3006020101020102"))
+        assertEquals("00".repeat(31) + "01" + "00".repeat(31) + "02", CryptoCodec.hex(valid).lowercase())
+
+        // Redundant leading 0x00 in a scalar (non-minimal INTEGER).
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoCodec.derEcdsaToP1363(hexToBytes("300702020001020101"))
+        }
+        // Non-minimal long-form length for a short sequence.
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoCodec.derEcdsaToP1363(hexToBytes("308106020101020102"))
+        }
+        // Zero scalars are never valid ECDSA signatures.
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoCodec.derEcdsaToP1363(hexToBytes("3006020100020102"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoCodec.derEcdsaToP1363(hexToBytes("3006020101020100"))
+        }
+        // Negative INTEGER and trailing garbage.
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoCodec.derEcdsaToP1363(hexToBytes("3006020180020102"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoCodec.derEcdsaToP1363(hexToBytes("300602010102010200"))
+        }
+        // Leading 0x00 is allowed when the following byte has its sign bit set.
+        val padded = CryptoCodec.derEcdsaToP1363(hexToBytes("300702020080020101"))
+        assertEquals("80", CryptoCodec.hex(padded.copyOfRange(31, 32)).lowercase())
     }
 }

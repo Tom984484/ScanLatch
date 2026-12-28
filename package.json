@@ -1,0 +1,15 @@
+{
+  "name": "scanlatch",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ScanLatch — zero-dependency QR edge gate for Cloudflare Workers/Pages plus an Android approval client.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test edge/tests/*.test.mjs",
+    "build:demo": "node scripts/build-demo-worker.mjs"
+  }
+}

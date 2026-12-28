@@ -24,14 +24,15 @@ ScanLatch/
 ├── edge/                         # Cloudflare Workers / Pages 服务端插件
 │   ├── src/{index,config,crypto,origin,db,routes,webhook,ui}.js
 │   ├── migrations/0001_init.sql  # D1 全表 __scanlatch_* 前缀 + origin 隔离
-│   ├── examples/                 # Workers 接入示例、Pages _middleware + _routes.json
+│   ├── examples/                 # Workers / Pages 接入示例 + demo 单文件示例站源码
+│   ├── dist/demo-worker.js       # 可直接粘贴 Cloudflare 控制台的打包产物
 │   └── tests/                    # Node 原生 node:test + SQLite-backed Mock D1
 ├── android/                      # com.scanlatch.app（minSdk 26 / targetSdk 35）
 │   ├── src/main/java/com/scanlatch/app/{crypto,data,ui}
 │   └── src/test/                 # JVM 单测：直接读取共享向量
 ├── vectors/SCANLATCH_TEST_VECTORS.json
 ├── .github/workflows/ci-and-build.yml
-└── scripts/generate-vectors.mjs
+└── scripts/{generate-vectors.mjs,build-demo-worker.mjs}
 ```
 
 浏览器流程：`GET` 受保护页 → 内置扫码页（GET 不写 D1）→ `POST /__scanlatch/challenge` 创建 120 秒挑战与绑定 Cookie → Android 扫码 `/probe` → 批准 `/approve` 写入 `approved` → 浏览器 `/poll` 原子消费并换取会话 Cookie。
@@ -41,6 +42,13 @@ Android 签名请求：请求体为紧凑 JSON，`X-ScanLatch-Signature` 头携�
 > 说明：SPEC §3.3 的签名载荷为 `scanlatch-v1` 版本行 + 14 个字段行，按 `\n` 拼接共 **15 行**（与规范代码块逐行一致，空字段保留占位）。
 
 ## Cloudflare 快速部署
+
+### 0. 控制台粘贴单文件示例（最快真机测试）
+
+1. Workers 控制台新建 Worker → Edit code，整文件粘贴 [`edge/dist/demo-worker.js`](edge/dist/demo-worker.js) 后 Deploy（本地重打包：`node scripts/build-demo-worker.mjs`）。
+2. Settings → Bindings 添加 D1 数据库绑定，变量名固定为 `SCANLATCH_DB`；首请求会自动 `ensureSchema()` 建表，无需跑迁移 CLI。
+3. Settings → Variables and Secrets 填 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、`SCANLATCH_SESSION_SECRET`、`SCANLATCH_MODE=multi`、`SCANLATCH_PUBLIC_PATHS=GET:/health`。
+4. 绑定与 `SCANLATCH_ORIGIN` 一致的自定义域名后打开：扫码放行页会显示透传身份头、D1 状态，并可点「测试受保护 API (/api/me)」与「退出门禁」验证 401/200 与登出即拦截。
 
 ### 1. 创建 D1 并执行迁移
 
@@ -102,6 +110,7 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 - [SPEC.md](SPEC.md)：密码学、Origin 规范化、D1 Schema、API 契约、Android 交互与 V2 边界。
 - [edge/examples/worker](edge/examples/worker)：Workers + Static Assets 接入示例。
 - [edge/examples/pages](edge/examples/pages)：Pages `functions/_middleware.js` + `_routes.json` 示例。
+- [edge/examples/demo/worker.js](edge/examples/demo/worker.js)：单文件示例站源码（`edge/dist/demo-worker.js` 的打包入口，含 `/health`、`/api/me`、退出按钮）。
 - [edge/src/routes.js](edge/src/routes.js)：Android 签名请求体字段与全部端点实现。
 - [vectors/SCANLATCH_TEST_VECTORS.json](vectors/SCANLATCH_TEST_VECTORS.json)：双端共享 ECDSA / DER→r||s / 指纹 / 载荷 / Origin 向量。
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：内置扫码页内嵌 QR 编码器（Project Nayuki，MIT）声明。

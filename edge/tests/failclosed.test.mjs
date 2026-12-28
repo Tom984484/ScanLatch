@@ -161,3 +161,21 @@ test("preview environment with missing env stays 503, not 403/200", async () => 
   assert.equal(res.status, 503);
   assert.equal(res.headers.get("X-ScanLatch-Config-Error"), "invalid_origin_config");
 });
+
+test("SCANLATCH_SESSION_TTL is strict Fail-Closed: malformed values return 503 invalid_session_ttl", async () => {
+  const badValues = ["abc", "12abc", "1.5", "-60", "0", "0x10", "1e3", "+30", "60s"];
+  for (const value of badValues) {
+    const env = goodEnv({ SCANLATCH_SESSION_TTL: value });
+    const res = await call(env, "/", { headers: requestHeaders({ Accept: "text/html" }) });
+    assert.equal(res.status, 503, `TTL ${JSON.stringify(value)} must fail closed`);
+    assert.equal(res.headers.get("X-ScanLatch-Config-Error"), "invalid_session_ttl");
+    assert.equal((await res.json()).error, "invalid_session_ttl");
+  }
+
+  // Unset/empty keeps the documented default; valid integers are accepted.
+  for (const value of [undefined, "", "60", "86400"]) {
+    const env = goodEnv({ SCANLATCH_SESSION_TTL: value });
+    const res = await call(env, "/__scanlatch/login", { headers: requestHeaders({ Accept: "text/html" }) });
+    assert.equal(res.status, 200, `TTL ${JSON.stringify(value)} should be accepted`);
+  }
+});

@@ -8,6 +8,121 @@
 
 import { DbUnavailableError } from "./config.js";
 
+/**
+ * Idempotent schema bootstrap for zero-CLI deployments (Cloudflare dashboard
+ * "paste and deploy"). Every statement is CREATE ... IF NOT EXISTS, so running
+ * it against an already-migrated database is a no-op. The promise is cached
+ * per D1 binding object, i.e. schema setup runs at most once per Worker
+ * isolate.
+ */
+export const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS __scanlatch_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_challenges (
+    origin TEXT NOT NULL,
+    sid TEXT NOT NULL,
+    bind_hash TEXT NOT NULL,
+    verify_code TEXT NOT NULL,
+    status TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    client_geo TEXT NOT NULL DEFAULT '',
+    client_ua TEXT NOT NULL DEFAULT '',
+    approved_role TEXT,
+    approved_device_id TEXT,
+    approved_grant_version INTEGER,
+    approved_grant_exp INTEGER,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (origin, sid)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_ch_exp ON __scanlatch_challenges (origin, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_ch_ip ON __scanlatch_challenges (origin, client_ip, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_requests (
+    origin TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    device_pubkey TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    remark TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    decided_by_kid TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (origin, device_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_req_status ON __scanlatch_requests (origin, status, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_grants (
+    origin TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    device_pubkey TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    remark TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    grant_version INTEGER NOT NULL DEFAULT 1,
+    expires_at INTEGER,
+    granted_by_kid TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (origin, device_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_sessions (
+    origin TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    grant_version INTEGER NOT NULL DEFAULT 0,
+    admin_keys_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL,
+    client_ip TEXT NOT NULL,
+    client_ua TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (origin, session_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_sess_actor ON __scanlatch_sessions (origin, actor_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_sess_exp ON __scanlatch_sessions (origin, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_nonces (
+    origin TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (origin, nonce)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_nonce_exp ON __scanlatch_nonces (origin, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    target_id TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    client_ip TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created_at)`,
+  `INSERT OR IGNORE INTO __scanlatch_meta (key, value) VALUES ('schema_version', '1')`,
+];
+
+const schemaTasks = new WeakMap();
+
+export function ensureSchema(db) {
+  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") {
+    return Promise.reject(new DbUnavailableError());
+  }
+  const cached = schemaTasks.get(db);
+  if (cached) return cached;
+  const task = (async () => {
+    await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+  })();
+  schemaTasks.set(db, task);
+  task.catch(() => {
+    // A failed bootstrap must not poison later requests in this isolate.
+    if (schemaTasks.get(db) === task) schemaTasks.delete(db);
+  });
+  return task;
+}
+
 export class UniqueConstraintError extends Error {
   constructor() {
     super("replay_detected");
@@ -64,22 +179,11 @@ export function createRepository(rawDb, origin) {
 
     /* ------------------------- challenges / browser ------------------------- */
 
-    countPendingChallengesByIp(clientIp, now) {
-      return first(
-        `SELECT COUNT(*) AS c FROM __scanlatch_challenges
-         WHERE origin = ? AND client_ip = ? AND status = 'pending' AND expires_at > ?`,
-        origin, clientIp, now,
-      ).then((row) => Number(row?.c ?? 0));
-    },
-
-    countRecentChallengesByIp(clientIp, since) {
-      return first(
-        `SELECT COUNT(*) AS c FROM __scanlatch_challenges
-         WHERE origin = ? AND client_ip = ? AND created_at > ?`,
-        origin, clientIp, since,
-      ).then((row) => Number(row?.c ?? 0));
-    },
-
+    /**
+     * Atomic per-IP limits: the INSERT only happens when both the live pending
+     * challenge cap and the per-minute issue rate still have room. A result of
+     * 0 changed rows means "rate limited" (routes maps this to 429).
+     */
     createChallenge(record) {
       const s1 = stmt(
         db,
@@ -87,16 +191,24 @@ export function createRepository(rawDb, origin) {
           (origin, sid, bind_hash, verify_code, status, client_ip, client_geo, client_ua,
            approved_role, approved_device_id, approved_grant_version, approved_grant_exp,
            created_at, expires_at)
-         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
+         SELECT ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?
+         WHERE (SELECT COUNT(*) FROM __scanlatch_challenges
+                WHERE origin = ? AND client_ip = ? AND status = 'pending' AND expires_at > ?) < ?
+           AND (SELECT COUNT(*) FROM __scanlatch_challenges
+                WHERE origin = ? AND client_ip = ? AND created_at > ?) < ?`,
         origin, record.sid, record.bindHash, record.verifyCode, record.clientIp,
         record.clientGeo, record.clientUa, record.createdAt, record.expiresAt,
+        origin, record.clientIp, record.createdAt, record.maxActivePerIp,
+        origin, record.clientIp, record.rateSince, record.maxIssuesPerMinute,
       );
       const s2 = stmt(
         db,
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         VALUES (?, 'challenge_issued', 'browser', ?, ?, ?, ?)`,
+         SELECT ?, 'challenge_issued', 'browser', ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM __scanlatch_challenges WHERE origin = ? AND sid = ?)`,
         origin, record.sid, JSON.stringify({ expires_at: record.expiresAt }), record.clientIp, record.createdAt,
+        origin, record.sid,
       );
       return batch([s1, s2]);
     },
@@ -259,28 +371,69 @@ export function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_requests
           (origin, device_id, device_pubkey, fingerprint, remark, status, client_ip,
            decided_by_kid, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, ?, ?)
+         SELECT ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, ?
+         WHERE (
+           (SELECT COUNT(*) FROM __scanlatch_audit a
+            WHERE a.origin = ? AND a.event_type = 'access_applied'
+              AND a.client_ip = ? AND a.created_at > ?) < ?
+           AND (
+             EXISTS (SELECT 1 FROM __scanlatch_requests r
+                     WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending')
+             OR EXISTS (SELECT 1 FROM __scanlatch_grants g
+                        WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active')
+             OR (SELECT COUNT(*) FROM __scanlatch_requests q
+                 WHERE q.origin = ? AND q.status = 'pending') < ?
+           )
+         )
          ON CONFLICT(origin, device_id) DO UPDATE SET
            device_pubkey = excluded.device_pubkey,
            fingerprint = excluded.fingerprint,
            remark = CASE
-             WHEN __scanlatch_requests.status IN ('pending', 'rejected') THEN excluded.remark
+             WHEN __scanlatch_requests.status IN ('pending', 'rejected', 'revoked') THEN excluded.remark
+             WHEN __scanlatch_requests.status = 'approved'
+                  AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
+                                  WHERE g2.origin = excluded.origin
+                                    AND g2.device_id = excluded.device_id
+                                    AND g2.status = 'active')
+               THEN excluded.remark
              ELSE __scanlatch_requests.remark
            END,
            status = CASE
-             WHEN __scanlatch_requests.status = 'rejected' THEN 'pending'
+             WHEN __scanlatch_requests.status IN ('rejected', 'revoked') THEN 'pending'
+             WHEN __scanlatch_requests.status = 'approved'
+                  AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
+                                  WHERE g2.origin = excluded.origin
+                                    AND g2.device_id = excluded.device_id
+                                    AND g2.status = 'active')
+               THEN 'pending'
              ELSE __scanlatch_requests.status
            END,
            decided_by_kid = CASE
-             WHEN __scanlatch_requests.status = 'rejected' THEN NULL
+             WHEN __scanlatch_requests.status IN ('rejected', 'revoked') THEN NULL
+             WHEN __scanlatch_requests.status = 'approved'
+                  AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
+                                  WHERE g2.origin = excluded.origin
+                                    AND g2.device_id = excluded.device_id
+                                    AND g2.status = 'active')
+               THEN NULL
              ELSE __scanlatch_requests.decided_by_kid
            END,
            updated_at = CASE
-             WHEN __scanlatch_requests.status IN ('pending', 'rejected') THEN excluded.updated_at
+             WHEN __scanlatch_requests.status IN ('pending', 'rejected', 'revoked') THEN excluded.updated_at
+             WHEN __scanlatch_requests.status = 'approved'
+                  AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
+                                  WHERE g2.origin = excluded.origin
+                                    AND g2.device_id = excluded.device_id
+                                    AND g2.status = 'active')
+               THEN excluded.updated_at
              ELSE __scanlatch_requests.updated_at
            END`,
         origin, params.deviceId, params.devicePubkey, params.fingerprint, params.remark,
         params.clientIp, params.now, params.now,
+        origin, params.clientIp, params.rateSince, params.maxApplies,
+        origin, params.deviceId,
+        origin, params.deviceId,
+        origin, params.maxPending,
       );
       const s2 = stmt(
         db,
@@ -418,6 +571,19 @@ export function createRepository(rawDb, origin) {
          WHERE origin = ? AND device_id = ? AND status = 'active'`,
         params.now, origin, params.targetDeviceId,
       );
+      // Keep the request row in sync so a revoked member can re-apply and
+      // re-enter the pending queue (status = 'revoked' -> 'pending').
+      const sRequest = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ?
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_grants
+             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
+           )`,
+        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
+      );
       const s2 = stmt(
         db,
         `UPDATE __scanlatch_sessions SET revoked_at = ?
@@ -445,7 +611,7 @@ export function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([s1, s2, s3, s4]);
+      return batch([s1, sRequest, s2, s3, s4]);
     },
 
     adminRenew(params) {

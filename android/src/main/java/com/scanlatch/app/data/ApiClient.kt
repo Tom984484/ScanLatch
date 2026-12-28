@@ -1,7 +1,7 @@
 package com.scanlatch.app.data
 
 import com.scanlatch.app.crypto.CryptoCodec
-import com.scanlatch.app.crypto.DeviceKeyManager
+import com.scanlatch.app.crypto.PayloadSigner
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
  * sends the signature in X-ScanLatch-Signature. exp_ms is based on serverNow
  * calibration returned by previous responses (and the HTTP Date fallback).
  */
-class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
+class ScanLatchApi {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -35,6 +35,9 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
 
     @Volatile
     private var clockOffsetMs: Long = 0L
+
+    @Volatile
+    private var calibratedFromServer = false
 
     fun calibratedNow(): Long = System.currentTimeMillis() + clockOffsetMs
 
@@ -60,21 +63,21 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         )
     }
 
-    fun approveAsAdmin(origin: String, alias: String, kid: String, sid: String, verifyCode: String): JSONObject =
+    suspend fun approveAsAdmin(origin: String, signer: PayloadSigner, kid: String, sid: String, verifyCode: String): JSONObject =
         postSigned(
             origin = origin,
             apiPath = "/__scanlatch/approve",
             action = "login_approve",
             actorId = kid,
-            alias = alias,
+            signer = signer,
             extra = linkedMapOf("sid" to sid, "verify_code" to verifyCode),
             sid = sid,
             verifyCode = verifyCode,
         )
 
-    fun approveAsMember(
+    suspend fun approveAsMember(
         origin: String,
-        alias: String,
+        signer: PayloadSigner,
         deviceId: String,
         devicePubkey: String,
         sid: String,
@@ -84,7 +87,7 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         apiPath = "/__scanlatch/approve",
         action = "login_approve",
         actorId = deviceId,
-        alias = alias,
+        signer = signer,
         extra = linkedMapOf(
             "device_pubkey" to devicePubkey,
             "sid" to sid,
@@ -94,9 +97,9 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         verifyCode = verifyCode,
     )
 
-    fun applyAccess(
+    suspend fun applyAccess(
         origin: String,
-        alias: String,
+        signer: PayloadSigner,
         deviceId: String,
         devicePubkey: String,
         remark: String,
@@ -105,25 +108,25 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         apiPath = "/__scanlatch/apply",
         action = "access_apply",
         actorId = deviceId,
-        alias = alias,
+        signer = signer,
         extra = linkedMapOf("device_pubkey" to devicePubkey, "remark" to remark),
     )
 
-    fun adminList(origin: String, alias: String, kid: String): AdminListData {
+    suspend fun adminList(origin: String, signer: PayloadSigner, kid: String): AdminListData {
         val json = postSigned(
             origin = origin,
             apiPath = "/__scanlatch/admin/list",
             action = "admin_list",
             actorId = kid,
-            alias = alias,
+            signer = signer,
             extra = emptyMap(),
         )
         return parseAdminList(json)
     }
 
-    fun adminDecide(
+    suspend fun adminDecide(
         origin: String,
-        alias: String,
+        signer: PayloadSigner,
         kid: String,
         targetDeviceId: String,
         decision: String,
@@ -139,7 +142,7 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
             apiPath = "/__scanlatch/admin/decide",
             action = "admin_decide",
             actorId = kid,
-            alias = alias,
+            signer = signer,
             extra = extra,
             targetDeviceId = targetDeviceId,
             decision = decision,
@@ -147,22 +150,22 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         )
     }
 
-    fun adminRevoke(origin: String, alias: String, kid: String, targetDeviceId: String): JSONObject =
+    suspend fun adminRevoke(origin: String, signer: PayloadSigner, kid: String, targetDeviceId: String): JSONObject =
         postSigned(
             origin = origin,
             apiPath = "/__scanlatch/admin/revoke",
             action = "admin_revoke",
             actorId = kid,
-            alias = alias,
+            signer = signer,
             extra = linkedMapOf("target_device_id" to targetDeviceId, "decision" to "revoke"),
             targetDeviceId = targetDeviceId,
             decision = "revoke",
             grantExpMs = null,
         )
 
-    fun adminRenew(
+    suspend fun adminRenew(
         origin: String,
-        alias: String,
+        signer: PayloadSigner,
         kid: String,
         targetDeviceId: String,
         grantExpMs: Long?,
@@ -177,7 +180,7 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
             apiPath = "/__scanlatch/admin/revoke",
             action = "admin_revoke",
             actorId = kid,
-            alias = alias,
+            signer = signer,
             extra = extra,
             targetDeviceId = targetDeviceId,
             decision = "renew",
@@ -185,12 +188,12 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         )
     }
 
-    private fun postSigned(
+    private suspend fun postSigned(
         origin: String,
         apiPath: String,
         action: String,
         actorId: String,
-        alias: String,
+        signer: PayloadSigner,
         extra: Map<String, Any?>,
         sid: String = "",
         verifyCode: String = "",
@@ -227,7 +230,7 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
                 expMs = expMs,
                 bodySha256 = bodySha,
             )
-            val der = keys.signDer(alias, payload.toByteArray(Charsets.UTF_8))
+            val der = signer.signDer(payload.toByteArray(Charsets.UTF_8))
             val p1363 = CryptoCodec.derEcdsaToP1363(der)
             val signature = CryptoCodec.encodeBase64Url(p1363)
             try {
@@ -260,15 +263,23 @@ class ScanLatchApi(private val keys: DeviceKeyManager = DeviceKeyManager()) {
         }
         response.use { res ->
             val text = res.body?.string().orEmpty()
-            res.header("Date")?.let { calibrateFromHttpDate(it) }
             val json = try {
                 if (text.isBlank()) JSONObject() else JSONObject(text)
             } catch (_: Exception) {
                 JSONObject()
             }
-            if (json.has("serverNow") && !json.isNull("serverNow")) {
-                val serverNow = json.optLong("serverNow", -1L)
-                if (serverNow > 0) clockOffsetMs = serverNow - System.currentTimeMillis()
+            val serverNow = if (json.has("serverNow") && !json.isNull("serverNow")) {
+                json.optLong("serverNow", -1L)
+            } else {
+                -1L
+            }
+            if (serverNow > 0) {
+                clockOffsetMs = serverNow - System.currentTimeMillis()
+                calibratedFromServer = true
+            } else if (!calibratedFromServer) {
+                // The HTTP Date header is seconds precision. It is only a first-resort
+                // fallback and must never overwrite a millisecond serverNow calibration.
+                res.header("Date")?.let { calibrateFromHttpDate(it) }
             }
             if (!res.isSuccessful) {
                 val code = if (json.has("error")) json.optString("error", "http_${res.code}") else "http_${res.code}"

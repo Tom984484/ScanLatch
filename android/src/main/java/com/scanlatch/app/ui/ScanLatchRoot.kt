@@ -1,5 +1,12 @@
 package com.scanlatch.app.ui
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -25,8 +32,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -55,18 +62,20 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -86,6 +95,7 @@ import com.scanlatch.app.data.SiteRecord
 import com.scanlatch.app.data.SiteRole
 import com.scanlatch.app.ui.theme.LocalScanLatchColors
 import com.scanlatch.app.ui.theme.MonoNumeric
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -106,10 +116,16 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
     val recovery by viewModel.recovery.collectAsStateWithLifecycle()
     val scanState by viewModel.scanState.collectAsStateWithLifecycle()
     val notice by viewModel.notice.collectAsStateWithLifecycle()
+    val storeError by viewModel.storeError.collectAsStateWithLifecycle()
     val adminData by viewModel.adminData.collectAsStateWithLifecycle()
 
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     var scannerOpen by remember { mutableStateOf(false) }
+
+    DisposableEffect(activity) {
+        viewModel.attachActivity(activity)
+        onDispose { viewModel.detachActivity(activity) }
+    }
 
     LaunchedEffect(notice) {
         val message = notice
@@ -170,6 +186,8 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
             else -> HomeScreen(
                 sites = sites,
                 refreshing = refreshing,
+                storeError = storeError,
+                onDismissStoreError = { viewModel.clearStoreError() },
                 onScan = { scannerOpen = true },
                 onAddSite = { screen = Screen.AddSite },
                 onOpenAdmin = { origin -> screen = Screen.AdminDetail(origin) },
@@ -199,6 +217,8 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
 private fun HomeScreen(
     sites: List<SiteRecord>,
     refreshing: Boolean,
+    storeError: String?,
+    onDismissStoreError: () -> Unit,
     onScan: () -> Unit,
     onAddSite: () -> Unit,
     onOpenAdmin: (String) -> Unit,
@@ -233,6 +253,29 @@ private fun HomeScreen(
                 .padding(padding)
                 .fillMaxSize(),
         ) {
+            if (storeError != null) {
+                Card(
+                    shape = RoundedCornerShape(0.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.dangerSoft),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = storeError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.danger,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = onDismissStoreError) {
+                            Text("知道了", color = colors.danger, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -443,7 +486,7 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
                 title = { Text("添加管理站点", color = colors.textPrimary) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Outlined.ArrowBack, contentDescription = "返回", tint = colors.textPrimary)
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = colors.textPrimary)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -489,8 +532,8 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
             Button(
                 onClick = {
                     val origin = normalized ?: return@Button
-                    if (!BiometricGate.isAvailable(activity)) {
-                        viewModel.setNotice("本机未设置强生物识别或设备凭据，无法生成管理员密钥")
+                    if (!BiometricGate.isBiometricAvailable(activity)) {
+                        viewModel.setNotice("本机未设置锁屏或强生物识别（指纹/面部），无法生成受生物识别保护的管理员密钥")
                         return@Button
                     }
                     BiometricGate.authenticate(
@@ -538,15 +581,17 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
 @Composable
 private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
     val colors = LocalScanLatchColors.current
-    val clipboard = LocalClipboardManager.current
+    var confirmExit by remember { mutableStateOf(false) }
+    // One-time SCANLATCH_SESSION_SECRET is on screen: block screenshots and screen recording.
+    SecureScreenFlag(true)
     Scaffold(
         containerColor = colors.background,
         topBar = {
             TopAppBar(
                 title = { Text("管理员配置面板", color = colors.textPrimary) },
                 navigationIcon = {
-                    IconButton(onClick = onDone) {
-                        Icon(Icons.Outlined.ArrowBack, contentDescription = "完成", tint = colors.textPrimary)
+                    IconButton(onClick = { confirmExit = true }) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "完成", tint = colors.textPrimary)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -574,9 +619,9 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
                 color = colors.textSecondary,
             )
             Spacer(Modifier.height(8.dp))
-            CopyBlock("SCANLATCH_ORIGIN", setup.origin, clipboard)
-            CopyBlock("SCANLATCH_ADMIN_KEYS", setup.adminKeysLine, clipboard)
-            CopyBlock("SCANLATCH_SESSION_SECRET（仅显示一次）", setup.sessionSecret, clipboard)
+            CopyBlock("SCANLATCH_ORIGIN", setup.origin)
+            CopyBlock("SCANLATCH_ADMIN_KEYS", setup.adminKeysLine)
+            CopyBlock("SCANLATCH_SESSION_SECRET（仅显示一次）", setup.sessionSecret)
             Spacer(Modifier.height(8.dp))
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -603,11 +648,35 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
             }
         }
     }
+    if (confirmExit) {
+        AlertDialog(
+            onDismissRequest = { confirmExit = false },
+            title = { Text("确认关闭配置面板？") },
+            text = {
+                Text("SCANLATCH_SESSION_SECRET 是仅显示一次的一次性密钥，关闭后无法在本机再次查看。请确认已把 SCANLATCH_ORIGIN、SCANLATCH_ADMIN_KEYS 与该密钥保存到 Cloudflare。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmExit = false
+                        onDone()
+                    },
+                ) {
+                    Text("我已保存，关闭", color = colors.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExit = false }) { Text("返回查看") }
+            },
+        )
+    }
 }
 
 @Composable
-private fun CopyBlock(label: String, value: String, clipboard: androidx.compose.ui.platform.ClipboardManager) {
+private fun CopyBlock(label: String, value: String) {
     val colors = LocalScanLatchColors.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     Column(Modifier.padding(vertical = 7.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
         Spacer(Modifier.height(5.dp))
@@ -626,7 +695,20 @@ private fun CopyBlock(label: String, value: String, clipboard: androidx.compose.
                 color = colors.textPrimary,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = { clipboard.setText(AnnotatedString(value)) }) {
+            IconButton(
+                onClick = {
+                    scope.launch {
+                        val clip = ClipData.newPlainText(label, value)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            // Android 13+: hide the copied secret from clipboard previews.
+                            clip.description.extras = Bundle().apply {
+                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        }
+                        clipboard.setClipEntry(ClipEntry(clip))
+                    }
+                },
+            ) {
                 Icon(Icons.Outlined.ContentCopy, contentDescription = "复制 $label", tint = colors.accent)
             }
         }
@@ -693,8 +775,8 @@ private fun RecoveryScreen(
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = {
-                        if (!BiometricGate.isAvailable(activity)) {
-                            viewModel.setNotice("本机未设置强生物识别或设备凭据，无法重置管理员密钥")
+                        if (!BiometricGate.isBiometricAvailable(activity)) {
+                            viewModel.setNotice("本机未设置锁屏或强生物识别（指纹/面部），无法重置受生物识别保护的管理员密钥")
                             return@Button
                         }
                         BiometricGate.authenticate(
@@ -813,7 +895,7 @@ private fun AdminSiteScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Outlined.ArrowBack, contentDescription = "返回", tint = colors.textPrimary)
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = colors.textPrimary)
                     }
                 },
                 actions = {
@@ -894,12 +976,12 @@ private fun AdminSiteScreen(
                     data = data,
                     onApprove = { approveTarget = it },
                     onReject = { target ->
-                        withBiometric(activity, "拒绝访问申请", "确认拒绝短指纹 ${target.fingerprint} 的申请", viewModel) {
+                        gatedAdminAction(activity, viewModel, origin, "拒绝访问申请", "确认拒绝短指纹 ${target.fingerprint} 的申请") {
                             viewModel.decide(origin, target.deviceId, "reject", null)
                         }
                     },
                     onBlock = { target ->
-                        withBiometric(activity, "拉黑访问申请", "确认拉黑短指纹 ${target.fingerprint}，并吊销其现有会话", viewModel) {
+                        gatedAdminAction(activity, viewModel, origin, "拉黑访问申请", "确认拉黑短指纹 ${target.fingerprint}，并吊销其现有会话") {
                             viewModel.decide(origin, target.deviceId, "block", null)
                         }
                     },
@@ -907,6 +989,7 @@ private fun AdminSiteScreen(
 
                 tab == 1 -> GrantsTab(
                     data = data,
+                    now = viewModel.calibratedNow(),
                     onRenew = { renewTarget = it },
                     onRevoke = { revokeTarget = it },
                 )
@@ -922,7 +1005,7 @@ private fun AdminSiteScreen(
             onDismiss = { approveTarget = null },
             onSelect = { label, durationMs ->
                 approveTarget = null
-                withBiometric(activity, "批准访问申请", "确认批准 ${target.fingerprint}（$label）", viewModel) {
+                gatedAdminAction(activity, viewModel, origin, "批准访问申请", "确认批准 ${target.fingerprint}（$label）") {
                     viewModel.decide(origin, target.deviceId, "approve", durationMs)
                 }
             },
@@ -935,7 +1018,7 @@ private fun AdminSiteScreen(
             onDismiss = { renewTarget = null },
             onSelect = { label, durationMs ->
                 renewTarget = null
-                withBiometric(activity, "续期设备授权", "确认将 ${grant.fingerprint} 的授权续期为 $label", viewModel) {
+                gatedAdminAction(activity, viewModel, origin, "续期设备授权", "确认将 ${grant.fingerprint} 的授权续期为 $label") {
                     viewModel.renew(origin, grant.deviceId, durationMs)
                 }
             },
@@ -953,7 +1036,7 @@ private fun AdminSiteScreen(
                 TextButton(
                     onClick = {
                         revokeTarget = null
-                        withBiometric(activity, "吊销设备授权", "确认立即吊销 ${grant.fingerprint}", viewModel) {
+                        gatedAdminAction(activity, viewModel, origin, "吊销设备授权", "确认立即吊销 ${grant.fingerprint}") {
                             viewModel.revoke(origin, grant.deviceId)
                         }
                     },
@@ -966,6 +1049,26 @@ private fun AdminSiteScreen(
             },
         )
     }
+}
+
+/**
+ * Admin keys are generated with setUserAuthenticationRequired(true), so the
+ * signature itself is gated by BiometricPrompt.CryptoObject inside the API call.
+ * Legacy keys created before that binding still get a UI confirmation prompt.
+ */
+private fun gatedAdminAction(
+    activity: FragmentActivity,
+    viewModel: MainViewModel,
+    origin: String,
+    title: String,
+    subtitle: String,
+    onConfirmed: () -> Unit,
+) {
+    if (viewModel.isHardwareBiometricBound(origin)) {
+        onConfirmed()
+        return
+    }
+    withBiometric(activity, title, subtitle, viewModel, onConfirmed)
 }
 
 private fun withBiometric(
@@ -1078,11 +1181,11 @@ private fun PendingTab(
 @Composable
 private fun GrantsTab(
     data: AdminListData,
+    now: Long,
     onRenew: (GrantInfo) -> Unit,
     onRevoke: (GrantInfo) -> Unit,
 ) {
     val colors = LocalScanLatchColors.current
-    val now = System.currentTimeMillis()
     if (data.grants.isEmpty()) {
         EmptyTab("暂无已授权成员", "批准一个成员申请后，其授权状态、有效期与吊销操作会显示在这里。")
         return
@@ -1125,7 +1228,7 @@ private fun GrantsTab(
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "有效期：${formatRemaining(grant.expiresAt)}",
+                        text = "有效期：${formatRemaining(grant.expiresAt, now)}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textPrimary,
                     )
@@ -1321,6 +1424,37 @@ private fun auditLabel(eventType: String): String = when (eventType) {
     else -> eventType
 }
 
+/**
+ * Dynamically toggles FLAG_SECURE on the hosting window while [enabled] is true
+ * (one-time SCANLATCH_SESSION_SECRET panel, login approval / TOFU screens) and
+ * clears it when the screen leaves composition.
+ */
+@Composable
+fun SecureScreenFlag(enabled: Boolean) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findFragmentActivity() }
+    DisposableEffect(enabled, activity) {
+        val window = activity?.window
+        if (window != null && enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (window != null && enabled) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+}
+
+private fun Context.findFragmentActivity(): FragmentActivity? {
+    var current: Context? = this
+    while (current != null) {
+        if (current is FragmentActivity) return current
+        current = (current as? ContextWrapper)?.baseContext
+    }
+    return null
+}
+
 private fun formatTime(timestamp: Long): String {
     if (timestamp <= 0L) return "—"
     return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timestamp))
@@ -1331,9 +1465,9 @@ private fun formatDateTime(timestamp: Long): String {
     return SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timestamp))
 }
 
-private fun formatRemaining(expiresAt: Long?): String {
+private fun formatRemaining(expiresAt: Long?, now: Long): String {
     if (expiresAt == null) return "永久"
-    val delta = expiresAt - System.currentTimeMillis()
+    val delta = expiresAt - now
     if (delta <= 0L) return "已过期"
     val minutes = delta / 60_000L
     val hours = minutes / 60L
