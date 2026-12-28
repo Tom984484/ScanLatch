@@ -5,7 +5,7 @@ import android.content.ClipDescription
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
-import android.os.Bundle
+import android.os.PersistableBundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -701,7 +701,7 @@ private fun CopyBlock(label: String, value: String) {
                         val clip = ClipData.newPlainText(label, value)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             // Android 13+: hide the copied secret from clipboard previews.
-                            clip.description.extras = Bundle().apply {
+                            clip.description.extras = PersistableBundle().apply {
                                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                             }
                         }
