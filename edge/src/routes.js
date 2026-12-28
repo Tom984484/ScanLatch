@@ -14,7 +14,6 @@
  */
 
 import {
-  b64urlDecode,
   buildPayload,
   constantTimeEqual,
   cleanText,
@@ -34,7 +33,7 @@ import {
   verifySessionCookie,
   verifySignature,
 } from "./crypto.js";
-import { acceptsHtml, sanitizeNext } from "./origin.js";
+import { sanitizeNext } from "./origin.js";
 import { changesOf, scheduleCleanup, UniqueConstraintError } from "./db.js";
 import { renderScannerPage } from "./ui.js";
 import { buildApplyNotification, sendWebhook } from "./webhook.js";
@@ -798,7 +797,7 @@ async function handleAdminDecide(request, config, repo) {
   const decision = body.decision;
   const grantExpRaw = parseGrantExpiryRaw(body.grant_exp_ms);
   if (decision === "approve") {
-    if (grantExpRaw !== null && (Number.isNaN(grantExpRaw) || grantExpRaw <= now + 60_000)) {
+    if (grantExpRaw !== null && (Number.isNaN(grantExpRaw) || grantExpRaw <= now)) {
       throw new ApiError(400, "invalid_grant_exp");
     }
   } else if (grantExpRaw !== null) {
@@ -859,7 +858,7 @@ async function handleAdminRevoke(request, config, repo) {
   let grantExp = null;
   if (isRenew) {
     grantExp = parseGrantExpiryRaw(body.grant_exp_ms);
-    if (grantExp !== null && (Number.isNaN(grantExp) || grantExp <= now + 60_000)) {
+    if (grantExp !== null && (Number.isNaN(grantExp) || grantExp <= now)) {
       throw new ApiError(400, "invalid_grant_exp");
     }
   } else if (body.grant_exp_ms !== undefined && body.grant_exp_ms !== null && body.grant_exp_ms !== "") {
@@ -987,4 +986,4 @@ export async function handleInternal(request, ctx, config, repo, path) {
   }
 }
 
-export { ApiError, readCookie, clientIpOf, acceptsHtml };
+export { ApiError, readCookie, clientIpOf };

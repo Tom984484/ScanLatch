@@ -12,7 +12,6 @@ import {
   authRequiredResponse,
   handleInternal,
   htmlResponse,
-  jsonResponse,
   readCookie,
 } from "./routes.js";
 import { verifySessionCookie } from "./crypto.js";
