@@ -23,14 +23,36 @@ test("scanner page is self-contained and the embedded QR encoder produces a real
   assert.ok(html.includes('var ORIGIN = "https://panel.example.com";'));
   assert.ok(html.includes('var NEXT = "/dashboard?tab=2";'));
   assert.ok(!html.includes("__ORIGIN_JSON__") && !html.includes("__NEXT_JSON__"));
+  // Brand: inline (no external asset) mark + brand palette for both colour schemes.
+  assert.ok(html.includes('class="brandlogo"'), "header carries the inline brand logo");
+  assert.ok(html.includes('class="sl-c1"') && html.includes('class="sl-lock"'), "inline mark uses themeable classes");
+  assert.ok(!/src\s*=\s*["'][^"']*logo/i.test(html), "logo must be inline, not an external image");
+  assert.ok(html.includes("--accent:#5a9bff"), "dark-scheme brand accent");
+  assert.ok(html.includes("--accent:#0157f7"), "light-scheme brand accent");
+  assert.ok(html.includes("@media (prefers-color-scheme: light)"));
 
   const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
   assert.equal(scripts.length, 2);
+  // QR hardening: error correction forced to H, centre logo footprint kept at 18%-22%.
+  assert.match(scripts[1], /var QR_ECC = qrcodegen\.QrCode\.Ecc\.HIGH;/);
+  assert.match(scripts[1], /encodeText\(text, QR_ECC\)/);
+  const ratioMatch = /var QR_LOGO_RATIO = ([0-9.]+);/.exec(scripts[1]);
+  assert.ok(ratioMatch, "QR_LOGO_RATIO must be a literal in the page script");
+  const ratio = Number(ratioMatch[1]);
+  assert.ok(ratio >= 0.18 && ratio <= 0.22, `QR centre logo ratio ${ratio} must stay within 18%-22%`);
+  assert.ok(scripts[1].includes("drawCenterMark("), "centre brand mark is drawn on the QR canvas");
+  assert.ok(scripts[1].includes('ctx.fillStyle = "#ffffff"'), "QR keeps a pure white plate in both themes");
+  assert.ok(scripts[1].includes('ctx.fillStyle = "#021737"'), "QR modules stay dark navy on white");
   // First script is the vendored QR encoder; evaluate it only to obtain a QR.
   const qr = new Function(
     `${scripts[0]}\nreturn qrcodegen.QrCode.encodeText(arguments[0], qrcodegen.QrCode.Ecc.MEDIUM);`,
   )(JSON.stringify({ v: 1, origin: ORIGIN, sid: "A".repeat(22), code: "48-92", exp: 1766930400000 }));
   assert.ok(qr.size >= 21);
+  const qrHigh = new Function(
+    `${scripts[0]}\nreturn qrcodegen.QrCode.encodeText(arguments[0], qrcodegen.QrCode.Ecc.HIGH);`,
+  )(JSON.stringify({ v: 1, origin: ORIGIN, sid: "A".repeat(22), code: "48-92", exp: 1766930400000 }));
+  assert.ok(qrHigh.size >= qr.size, "ECC H symbol is at least as large as the MEDIUM one");
+  assert.equal(qrHigh.errorCorrectionLevel.ordinal, 3, "level H ordinal");
   let dark = 0;
   for (let y = 0; y < qr.size; y++) {
     for (let x = 0; x < qr.size; x++) if (qr.getModule(x, y)) dark += 1;

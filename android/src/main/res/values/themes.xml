@@ -7,6 +7,6 @@
         <item name="android:navigationBarColor">@color/launch_background</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:colorAccent">#2DD4BF</item>
+        <item name="android:colorAccent">@color/brand_primary</item>
     </style>
 </resources>

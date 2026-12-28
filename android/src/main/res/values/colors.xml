@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="launch_background">#06110F</color>
-    <color name="ic_launcher_background">#0F766E</color>
+    <!-- Brand palette extracted from assets/logo.svg (see edge/src/brand.js). -->
+    <color name="brand_primary">#0157F7</color>
+    <color name="brand_primary_deep">#0B3FC4</color>
+    <color name="brand_cyan">#00BEFE</color>
+    <color name="brand_navy">#021737</color>
+
+    <!-- Splash / launch window background: brand navy (dark surface, cyan mark reads well). -->
+    <color name="launch_background">#021737</color>
+    <!-- Adaptive launcher icon background. -->
+    <color name="ic_launcher_background">#021737</color>
 </resources>

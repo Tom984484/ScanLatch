@@ -9,6 +9,7 @@ import android.os.PersistableBundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -76,6 +77,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -85,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.scanlatch.app.R
 import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.AuditEvent
@@ -231,17 +234,25 @@ private fun HomeScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "扫闩 ScanLatch",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = colors.textPrimary,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_brand_mark),
+                            contentDescription = "扫闩 ScanLatch",
+                            modifier = Modifier.size(30.dp),
                         )
-                        Text(
-                            text = "硬件密钥 · 纯二维码边缘门禁",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.textSecondary,
-                        )
+                        Spacer(Modifier.width(9.dp))
+                        Column {
+                            Text(
+                                text = "扫闩 ScanLatch",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = "硬件密钥 · 纯二维码边缘门禁",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textSecondary,
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -366,11 +377,10 @@ private fun EmptyHome() {
                 .background(colors.accentSoft),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Outlined.QrCodeScanner,
+            Image(
+                painter = painterResource(R.drawable.ic_brand_mark),
                 contentDescription = null,
-                tint = colors.accent,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(44.dp),
             )
         }
         Spacer(Modifier.height(18.dp))

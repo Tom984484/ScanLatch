@@ -1,16 +1,24 @@
 #!/usr/bin/env node
 /**
- * Bundle the ScanLatch edge modules + the paste-ready demo site worker into a
- * single dependency-free file: `edge/dist/demo-worker.js`.
+ * ScanLatch edge bundler — zero external dependencies (Node built-ins only).
  *
- * The output can be pasted, as one file, into the Cloudflare dashboard
- * (Workers & Pages -> Create -> Worker -> Edit code) with no CLI, no npm
- * install and no manual SQL migration (the worker calls ensureSchema()).
+ * Emits two single-file, paste-ready artifacts from the same bundling logic:
  *
- * Zero external dependencies; only Node built-ins. All edge/src modules are
- * ESM with plain relative imports and static `export` declarations, so the
- * bundler wraps each module in an IIFE and rewires imports to the wrapped
- * module objects. Deterministic output: same sources -> same bytes.
+ *   1. edge/dist/demo-worker.js
+ *      Full demo Worker for the Cloudflare dashboard: ScanLatch gate + a small
+ *      protected site (/health, /, /api/me, logout). Paste as the whole Worker.
+ *
+ *   2. edge/dist/scanlatch-snippet.js
+ *      A zero-pollution IIFE `const withScanLatch = (() => { ... })();` that
+ *      embeds the complete edge/src gate + ensureSchema(). Drop it at the top
+ *      or bottom of any existing Worker and wrap the default export:
+ *        - object export { fetch, scheduled, queue, ... } -> only fetch is wrapped,
+ *          every other property/handler is preserved;
+ *        - plain fetch function -> wrapped directly.
+ *
+ * All edge/src modules are ESM with relative imports and static `export`
+ * declarations, so each module is wrapped in an IIFE and its imports are
+ * rewired to the wrapped module objects. Deterministic: same sources -> same bytes.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,8 +27,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
-const ENTRY = resolve(ROOT, "edge/examples/demo/worker.js");
-const OUT = resolve(ROOT, "edge/dist/demo-worker.js");
+const DEMO_ENTRY = resolve(ROOT, "edge/examples/demo/worker.js");
+const GATE_ENTRY = resolve(ROOT, "edge/src/index.js");
+const DEMO_OUT = resolve(ROOT, "edge/dist/demo-worker.js");
+const SNIPPET_OUT = resolve(ROOT, "edge/dist/scanlatch-snippet.js");
 
 const IMPORT_RE = /^import\s+([\s\S]*?)\s+from\s+["']([^"']+)["'];?[ \t]*$/gm;
 const SIDE_EFFECT_IMPORT_RE = /^import\s+["']([^"']+)["'];?[ \t]*$/gm;
@@ -70,32 +80,35 @@ function resolveImport(fromFile, specifier) {
 
 /* ------------------------------ module graph ------------------------------ */
 
-const modules = [];
-const moduleIds = new Map();
+function collectModules(entryFile) {
+  const modules = [];
+  const moduleIds = new Map();
 
-function visit(file, stack) {
-  const existing = moduleIds.get(file);
-  if (existing !== undefined) return existing;
-  if (stack.includes(file)) {
-    throw new Error(`circular import detected: ${[...stack, file].map(rel).join(" -> ")}`);
+  function visit(file, stack) {
+    const existing = moduleIds.get(file);
+    if (existing !== undefined) return existing;
+    if (stack.includes(file)) {
+      throw new Error(`circular import detected: ${[...stack, file].map(rel).join(" -> ")}`);
+    }
+    stack.push(file);
+    const source = readFileSync(file, "utf8");
+    const imports = findImports(source);
+    const deps = [];
+    for (const entry of imports) {
+      const depFile = resolveImport(file, entry.specifier);
+      const depId = visit(depFile, stack);
+      deps.push({ entry, depFile, depId });
+    }
+    stack.pop();
+    const id = modules.length;
+    moduleIds.set(file, id);
+    modules.push({ id, file, source, deps });
+    return id;
   }
-  stack.push(file);
-  const source = readFileSync(file, "utf8");
-  const imports = findImports(source);
-  const deps = [];
-  for (const entry of imports) {
-    const depFile = resolveImport(file, entry.specifier);
-    const depId = visit(depFile, stack);
-    deps.push({ entry, depFile, depId });
-  }
-  stack.pop();
-  const id = modules.length;
-  moduleIds.set(file, id);
-  modules.push({ id, file, source, deps });
-  return id;
+
+  const entryId = visit(entryFile, []);
+  return { modules, moduleIds, entryId };
 }
-
-const entryId = visit(ENTRY, []);
 
 /* -------------------------------- transform ------------------------------- */
 
@@ -176,7 +189,19 @@ function renderModule(mod) {
   return lines.join("\n");
 }
 
-const HEADER = `/**
+function renderModules(graph) {
+  return graph.modules.map(renderModule).join("\n");
+}
+
+function moduleIdFor(graph, file) {
+  const id = graph.moduleIds.get(resolve(ROOT, file));
+  if (id === undefined) throw new Error(`module not bundled: ${file}`);
+  return id;
+}
+
+/* ------------------------------ demo worker ------------------------------- */
+
+const DEMO_HEADER = `/**
  * ScanLatch demo worker — SINGLE FILE, paste-ready for the Cloudflare dashboard.
  *
  * Generated by scripts/build-demo-worker.mjs. Do not edit by hand; edit
@@ -207,25 +232,179 @@ const HEADER = `/**
  */
 `;
 
-const chunks = [HEADER];
-for (const mod of modules) chunks.push(renderModule(mod));
-chunks.push(`export default __m${entryId}.default;`);
-chunks.push("");
-
-const bundle = chunks.join("\n");
-
-mkdirSync(dirname(OUT), { recursive: true });
-writeFileSync(OUT, bundle, "utf8");
-
-// Validate the generated bundle: it must load and expose a fetch handler.
-const mod = await import(`${pathToFileURL(OUT).href}?built=${Date.now()}`);
-if (!mod || typeof mod.default?.fetch !== "function") {
-  throw new Error("bundle validation failed: default.fetch is missing");
+function buildDemoBundle() {
+  const graph = collectModules(DEMO_ENTRY);
+  const code = [
+    DEMO_HEADER,
+    renderModules(graph),
+    `export default __m${graph.entryId}.default;`,
+    "",
+  ].join("\n");
+  return { code, graph };
 }
 
-const bytes = Buffer.byteLength(bundle, "utf8");
-const lines = bundle.split("\n").length;
-console.log(`built ${toPosix(relative(ROOT, OUT))}`);
-console.log(`  modules: ${modules.length} (${modules.map((m) => rel(m.file)).join(", ")})`);
-console.log(`  size:    ${bytes} bytes, ${lines} lines`);
-console.log("  check:   default.fetch exported OK");
+/* -------------------------------- snippet --------------------------------- */
+
+const SNIPPET_HEADER = `/**
+ * ScanLatch snippet — ONE file, ONE IIFE, ZERO global pollution:
+ *   const withScanLatch = (() => { ... })();   // embeds the whole edge/src gate
+ *
+ * Paste at the BOTTOM of your existing worker.js (3 lines):
+ *   // 1) change \`export default { fetch, scheduled, queue }\` to:  const originalWorker = { fetch, scheduled, queue };
+ *   // 2) paste this whole file below that line (it defines withScanLatch)
+ *   export default withScanLatch(originalWorker);
+ *
+ * Paste at the TOP of your existing worker.js (3 lines):
+ *   // 1) paste this whole file above your code (it defines withScanLatch)
+ *   // 2) name your handler:  async function handleRequest(request, env, ctx) { ... }
+ *   export default withScanLatch(handleRequest);
+ *
+ * withScanLatch(target) accepts either:
+ *   - a Worker module object { fetch, scheduled, queue, ... } -> ONLY fetch is wrapped;
+ *     every other property/handler is copied onto the returned object unchanged;
+ *   - a plain fetch function (request, env, ctx) => Response -> wrapped directly.
+ *
+ * Requirements (Cloudflare Settings -> Bindings / Variables and Secrets):
+ *   SCANLATCH_DB (D1), SCANLATCH_ORIGIN, SCANLATCH_ADMIN_KEYS, SCANLATCH_SESSION_SECRET,
+ *   optional SCANLATCH_MODE / SCANLATCH_PUBLIC_PATHS / SCANLATCH_SESSION_TTL / SCANLATCH_NOTIFY_WEBHOOK.
+ * ensureSchema() runs automatically (idempotent, once per isolate) so no CLI migration is needed.
+ *
+ * Generated by scripts/build-demo-worker.mjs — do not edit by hand.
+ */
+`;
+
+function buildSnippetBundle() {
+  const graph = collectModules(GATE_ENTRY);
+  const gateId = moduleIdFor(graph, "edge/src/index.js");
+  const dbId = moduleIdFor(graph, "edge/src/db.js");
+  const wrapper = `/* ======================= public wrapper: withScanLatch(target) ======================= */
+const __scanlatchGate = __m${gateId}.withScanLatch;
+const __scanlatchEnsureSchema = __m${dbId}.ensureSchema;
+
+function __scanlatchBoot(env) {
+  var db = env && env.SCANLATCH_DB;
+  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") return null;
+  try {
+    return __scanlatchEnsureSchema(db);
+  } catch (_) {
+    return null;
+  }
+}
+
+function __scanlatchGuard(guarded, request, env, ctx) {
+  var ready = __scanlatchBoot(env);
+  if (!ready) return guarded(request, env, ctx);
+  return Promise.resolve(ready).then(
+    function () { return guarded(request, env, ctx); },
+    function () { return guarded(request, env, ctx); },
+  );
+}
+
+function __scanlatchWrapFetch(owner, fetchImpl) {
+  var guarded = __scanlatchGate(function (request, env, ctx) {
+    return fetchImpl.call(owner, request, env, ctx);
+  });
+  return function scanlatchFetch(request, env, ctx) {
+    return __scanlatchGuard(guarded, request, env, ctx);
+  };
+}
+
+function withScanLatch(target) {
+  if (typeof target === "function") {
+    return __scanlatchWrapFetch(null, target);
+  }
+  if (!target || typeof target !== "object" || typeof target.fetch !== "function") {
+    throw new TypeError("withScanLatch(target): expected a Worker module object with fetch(), or a fetch function");
+  }
+  var wrapped = Object.create(Object.getPrototypeOf(target));
+  for (var key of Reflect.ownKeys(target)) {
+    if (key === "fetch") continue;
+    var descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor) Object.defineProperty(wrapped, key, descriptor);
+  }
+  Object.defineProperty(wrapped, "fetch", {
+    value: __scanlatchWrapFetch(target, target.fetch),
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return wrapped;
+}
+
+return withScanLatch;
+})();
+`;
+  const code = [
+    SNIPPET_HEADER,
+    `const withScanLatch = (() => {\n"use strict";`,
+    renderModules(graph),
+    wrapper,
+    "",
+  ].join("\n");
+  return { code, graph };
+}
+
+/* --------------------------------- emit ----------------------------------- */
+
+mkdirSync(dirname(DEMO_OUT), { recursive: true });
+
+const demo = buildDemoBundle();
+writeFileSync(DEMO_OUT, demo.code, "utf8");
+
+const snippet = buildSnippetBundle();
+writeFileSync(SNIPPET_OUT, snippet.code, "utf8");
+
+/* -------------------------------- validate -------------------------------- */
+
+// 1) Demo bundle: default export must expose a fetch handler.
+const demoMod = await import(`${pathToFileURL(DEMO_OUT).href}?built=${Date.now()}`);
+if (!demoMod || typeof demoMod.default?.fetch !== "function") {
+  throw new Error("demo bundle validation failed: default.fetch is missing");
+}
+
+// 2) Snippet: evaluate the IIFE in an isolated function scope and probe the wrapper
+//    with both host styles (object export and plain function export).
+const snippetSource = readFileSync(SNIPPET_OUT, "utf8");
+const withScanLatch = new Function(`${snippetSource}\nreturn withScanLatch;`)();
+if (typeof withScanLatch !== "function") throw new Error("snippet validation failed: withScanLatch missing");
+
+const hostObject = {
+  async fetch() {
+    return new Response("HOST_OK", { status: 200 });
+  },
+  async scheduled() {
+    return "scheduled-ok";
+  },
+  queue: () => "queue-ok",
+};
+const wrappedObject = withScanLatch(hostObject);
+if (typeof wrappedObject.fetch !== "function" || wrappedObject.fetch === hostObject.fetch) {
+  throw new Error("snippet validation failed: object fetch was not wrapped");
+}
+if (wrappedObject.scheduled !== hostObject.scheduled || wrappedObject.queue !== hostObject.queue) {
+  throw new Error("snippet validation failed: non-fetch handlers were not preserved");
+}
+await wrappedObject.scheduled();
+const wrappedFunction = withScanLatch(hostObject.fetch);
+if (typeof wrappedFunction !== "function") throw new Error("snippet validation failed: function export not wrapped");
+let threw = false;
+try {
+  withScanLatch({});
+} catch (error) {
+  threw = error instanceof TypeError;
+}
+if (!threw) throw new Error("snippet validation failed: invalid target must throw TypeError");
+
+/* --------------------------------- report --------------------------------- */
+
+function report(label, outFile, graph, code) {
+  const bytes = Buffer.byteLength(code, "utf8");
+  const lines = code.split("\n").length;
+  console.log(`built ${toPosix(relative(ROOT, outFile))}`);
+  console.log(`  modules: ${graph.modules.length} (${graph.modules.map((m) => rel(m.file)).join(", ")})`);
+  console.log(`  size:    ${bytes} bytes, ${lines} lines`);
+  console.log(`  check:   ${label}`);
+}
+
+report("default.fetch exported OK", DEMO_OUT, demo.graph, demo.code);
+report("withScanLatch object+function targets OK", SNIPPET_OUT, snippet.graph, snippet.code);

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="88" alt="ScanLatch 扫闩 Logo">
+</p>
+
 # 扫闩 ScanLatch v1.0
 
 > 面向 Cloudflare Workers / Pages 的零第三方运行时依赖、纯二维码边缘门禁，以及配套的 Android 原生审批客户端。
@@ -21,18 +25,20 @@ ScanLatch 把 Android Keystore 的硬件密钥能力变成 Cloudflare 边缘的�
 ```text
 ScanLatch/
 ├── SPEC.md                       # 技术与安全规范（唯一事实来源）
+├── assets/logo.svg               # 正方形矫正后的品牌 Logo（2048² 源 → 1800² 居中）
 ├── edge/                         # Cloudflare Workers / Pages 服务端插件
-│   ├── src/{index,config,crypto,origin,db,routes,webhook,ui}.js
+│   ├── src/{index,config,crypto,origin,db,routes,webhook,ui,brand}.js
 │   ├── migrations/0001_init.sql  # D1 全表 __scanlatch_* 前缀 + origin 隔离
 │   ├── examples/                 # Workers / Pages 接入示例 + demo 单文件示例站源码
 │   ├── dist/demo-worker.js       # 可直接粘贴 Cloudflare 控制台的打包产物
+│   ├── dist/scanlatch-snippet.js # 可粘贴到任意 Worker 顶部/尾部的零污染 IIFE 片段
 │   └── tests/                    # Node 原生 node:test + SQLite-backed Mock D1
 ├── android/                      # com.scanlatch.app（minSdk 26 / targetSdk 35）
 │   ├── src/main/java/com/scanlatch/app/{crypto,data,ui}
 │   └── src/test/                 # JVM 单测：直接读取共享向量
 ├── vectors/SCANLATCH_TEST_VECTORS.json
 ├── .github/workflows/ci-and-build.yml
-└── scripts/{generate-vectors.mjs,build-demo-worker.mjs}
+└── scripts/{generate-vectors.mjs,build-demo-worker.mjs,build-brand-assets.mjs}
 ```
 
 浏览器流程：`GET` 受保护页 → 内置扫码页（GET 不写 D1）→ `POST /__scanlatch/challenge` 创建 120 秒挑战与绑定 Cookie → Android 扫码 `/probe` → 批准 `/approve` 写入 `approved` → 浏览器 `/poll` 原子消费并换取会话 Cookie。
@@ -49,6 +55,16 @@ Android 签名请求：请求体为紧凑 JSON，`X-ScanLatch-Signature` 头携�
 2. Settings → Bindings 添加 D1 数据库绑定，变量名固定为 `SCANLATCH_DB`；首请求会自动 `ensureSchema()` 建表，无需跑迁移 CLI。
 3. Settings → Variables and Secrets 填 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、`SCANLATCH_SESSION_SECRET`、`SCANLATCH_MODE=multi`、`SCANLATCH_PUBLIC_PATHS=GET:/health`。
 4. 绑定与 `SCANLATCH_ORIGIN` 一致的自定义域名后打开：扫码放行页会显示透传身份头、D1 状态，并可点「测试受保护 API (/api/me)」与「退出门禁」验证 401/200 与登出即拦截。
+
+### 0.1 已有 Worker 接入：粘贴 `edge/dist/scanlatch-snippet.js`
+
+```js
+// 粘贴在现有 worker.js 尾部：withScanLatch 包住你原来的默认导出的 fetch（对象/函数导出都支持）
+export default withScanLatch(originalWorker);        // originalWorker = { fetch, scheduled, queue, ... } 或 async (req, env, ctx) => Response
+// 或粘贴在顶部，然后 `export default withScanLatch({ fetch: handler })`
+```
+
+片段是单个 `const withScanLatch = (() => { ... })();` IIFE，零全局命名污染；对象导出仅包裹 `fetch`，其余属性（`scheduled` / `queue` / `tail` 等）原样保留。
 
 ### 1. 创建 D1 并执行迁移
 
@@ -104,6 +120,7 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 - 本地仅需运行轻量 Node 单测：`node --test edge/tests/*.test.mjs`（Node ≥ 22，使用内置 `node:sqlite` 驱动 Mock D1）。
 - Android JVM 单测、Lint、Debug/Release APK 全部由 [.github/workflows/ci-and-build.yml](.github/workflows/ci-and-build.yml) 在 GitHub Actions 云端执行：`main` 推送产出 `ScanLatch-debug-APK` Artifact；`v*` Tag 强制校验 `ANDROID_KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 四个签名 Secrets 后发布 Release APK。
 - 向量可重新生成：`node scripts/generate-vectors.mjs`（使用一次性测试密钥，结果写入 `vectors/SCANLATCH_TEST_VECTORS.json`；Android 与 Edge 共用）。
+- 品牌资源可重新生成：`node scripts/build-brand-assets.mjs`（读取 `assets/logo.svg`，写出 `edge/src/brand.js` 与 Android 矢量图标）；`node scripts/build-demo-worker.mjs` 会同步重建两个 `edge/dist/*` 粘贴产物。配色对比度：正文/背景与按钮文字/主色 ≥ 4.5:1，Logo 图形/底色 ≥ 3:1（Light 主色 `#0157F7`，Dark 主色 `#5A9BFF`）。
 
 ## 文档导航
 
@@ -111,6 +128,8 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 - [edge/examples/worker](edge/examples/worker)：Workers + Static Assets 接入示例。
 - [edge/examples/pages](edge/examples/pages)：Pages `functions/_middleware.js` + `_routes.json` 示例。
 - [edge/examples/demo/worker.js](edge/examples/demo/worker.js)：单文件示例站源码（`edge/dist/demo-worker.js` 的打包入口，含 `/health`、`/api/me`、退出按钮）。
+- [edge/dist/scanlatch-snippet.js](edge/dist/scanlatch-snippet.js)：可粘贴到任意 Worker 顶部/尾部的零污染 `withScanLatch(target)` 片段（对象/函数导出均兼容）。
+- [assets/logo.svg](assets/logo.svg)：正方形矫正后的品牌 Logo（1800² viewBox，含暗色主题字标变体）。
 - [edge/src/routes.js](edge/src/routes.js)：Android 签名请求体字段与全部端点实现。
 - [vectors/SCANLATCH_TEST_VECTORS.json](vectors/SCANLATCH_TEST_VECTORS.json)：双端共享 ECDSA / DER→r||s / 指纹 / 载荷 / Origin 向量。
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：内置扫码页内嵌 QR 编码器（Project Nayuki，MIT）声明。

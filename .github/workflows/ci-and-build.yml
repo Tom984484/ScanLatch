@@ -37,7 +37,12 @@ jobs:
       - name: Build paste-ready demo worker and verify the committed bundle is current
         run: |
           node scripts/build-demo-worker.mjs
-          git diff --exit-code -- edge/dist/demo-worker.js
+          git diff --exit-code -- edge/dist/demo-worker.js edge/dist/scanlatch-snippet.js
+
+      - name: Regenerate brand assets and verify the committed logo assets are current
+        run: |
+          node scripts/build-brand-assets.mjs
+          git diff --exit-code -- edge/src/brand.js android/src/main/res/drawable
 
       - name: Run edge tests (vectors, Fail-Closed, binding, concurrency, SSRF)
         run: node --test edge/tests/*.test.mjs

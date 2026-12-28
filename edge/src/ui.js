@@ -3,6 +3,8 @@
  * QR encoder are all embedded. The page only talks to same-origin /__scanlatch/*.
  */
 
+import { MARK_PATHS, MARK_SVG, MARK_VIEWBOX } from "./brand.js";
+
 function scriptJson(value) {
   return JSON.stringify(value)
     .replace(/</g, "\\u003c")
@@ -22,30 +24,33 @@ const HTML_HEAD = `<!doctype html>
 <title>扫闩 ScanLatch · 安全门禁</title>
 <style>
 :root{
-  --bg:#06110f;--bg2:#0a1a17;--card:#0d1f1b;--card2:#102520;--border:#1e3d36;
-  --text:#effaf7;--muted:#94b5ac;--accent:#2dd4bf;--accent-strong:#5eead4;
-  --accent-ink:#042f2c;--soft:rgba(45,212,191,.12);--danger:#fb7185;--danger-soft:rgba(251,113,133,.12);
-  --shadow:0 28px 80px rgba(0,0,0,.42);
+  --bg:#050b18;--bg2:#081226;--card:#0b1730;--card2:#0f1f3d;--border:#1e3760;
+  --text:#eaf3ff;--muted:#9fb6d6;--accent:#5a9bff;--accent-2:#7fe0ff;--accent-strong:#9cc4ff;
+  --accent-ink:#03112b;--soft:rgba(90,155,255,.14);--danger:#ff8fa3;--danger-soft:rgba(255,143,163,.12);
+  --shadow:0 28px 80px rgba(0,0,0,.5);
 }
 @media (prefers-color-scheme: light){
-  :root{--bg:#eef5f2;--bg2:#e4efeb;--card:#ffffff;--card2:#f5faf8;--border:#d3e4de;
-    --text:#10231f;--muted:#4f6d65;--accent:#0f766e;--accent-strong:#0b5f58;
-    --accent-ink:#ffffff;--soft:rgba(15,118,110,.09);--danger:#be123c;--danger-soft:rgba(190,18,60,.08);
-    --shadow:0 24px 70px rgba(16,50,43,.14);}
+  :root{--bg:#f3f8ff;--bg2:#e6f0ff;--card:#ffffff;--card2:#f6faff;--border:#d3e1f7;
+    --text:#021737;--muted:#4a5f80;--accent:#0157f7;--accent-2:#0198fc;--accent-strong:#0b3fc4;
+    --accent-ink:#ffffff;--soft:rgba(1,87,247,.08);--danger:#be123c;--danger-soft:rgba(190,18,60,.08);
+    --shadow:0 24px 70px rgba(2,23,55,.14);}
 }
 *{box-sizing:border-box}
 html,body{min-height:100%}
 body{margin:0;padding:28px 16px 40px;font-family:"Segoe UI",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
   color:var(--text);background:
-  radial-gradient(900px 460px at 12% -10%,rgba(45,212,191,.16),transparent 62%),
-  radial-gradient(760px 420px at 100% 0%,rgba(20,184,166,.10),transparent 56%),
+  radial-gradient(900px 460px at 12% -10%,rgba(90,155,255,.18),transparent 62%),
+  radial-gradient(760px 420px at 100% 0%,rgba(0,190,254,.12),transparent 56%),
   linear-gradient(160deg,var(--bg),var(--bg2));display:flex;align-items:flex-start;justify-content:center}
 .shell{width:100%;max-width:472px}
 .brandline{display:flex;align-items:center;justify-content:space-between;margin:0 4px 14px;color:var(--muted);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
 .brandmark{display:inline-flex;align-items:center;gap:9px;font-weight:700;color:var(--text);letter-spacing:.04em;text-transform:none;font-size:14px}
-.latchicon{width:26px;height:26px;border-radius:9px;background:linear-gradient(145deg,var(--accent-strong),var(--accent));position:relative;box-shadow:0 0 0 1px rgba(255,255,255,.12) inset,0 6px 16px rgba(45,212,191,.28)}
-.latchicon:before{content:"";position:absolute;width:9px;height:9px;border-radius:50%;border:2.4px solid var(--accent-ink);left:7px;top:5px}
-.latchicon:after{content:"";position:absolute;width:2.6px;height:9px;border-radius:2px;background:var(--accent-ink);left:11px;top:12px}
+.brandlogo{display:block;width:30px;height:30px;flex:0 0 30px;filter:drop-shadow(0 5px 12px rgba(1,87,247,.28))}
+.sl-c1{fill:var(--accent-2)}
+.sl-c2{fill:var(--accent)}
+.sl-s1{fill:var(--accent-strong)}
+.sl-s2{fill:var(--accent)}
+.sl-lock{fill:var(--accent-ink)}
 .card{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--border);border-radius:26px;
   padding:26px 24px 22px;box-shadow:var(--shadow);position:relative;overflow:hidden}
 .card:before{content:"";position:absolute;inset:0 0 auto;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);opacity:.8}
@@ -59,9 +64,9 @@ h1 small{display:block;font-size:13px;letter-spacing:.16em;color:var(--accent-st
 .hidden{display:none !important}
 @keyframes rise{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 .qrstage{display:flex;flex-direction:column;align-items:center;gap:14px}
-.qrframe{position:relative;padding:12px;border-radius:22px;background:#fff;box-shadow:0 12px 32px rgba(0,0,0,.24),0 0 0 1px rgba(255,255,255,.6) inset}
+.qrframe{position:relative;padding:12px;border-radius:22px;background:#fff;box-shadow:0 12px 32px rgba(2,23,55,.28),0 0 0 1px rgba(255,255,255,.6) inset}
 .qrframe canvas{display:block;width:236px;height:236px;image-rendering:pixelated;border-radius:4px}
-.corner{position:absolute;width:24px;height:24px;border:3px solid var(--accent);pointer-events:none}
+.corner{position:absolute;width:24px;height:24px;border:3px solid #0157f7;pointer-events:none}
 .corner.tl{left:-5px;top:-5px;border-right:0;border-bottom:0;border-radius:10px 0 0 0}
 .corner.tr{right:-5px;top:-5px;border-left:0;border-bottom:0;border-radius:0 10px 0 0}
 .corner.bl{left:-5px;bottom:-5px;border-right:0;border-top:0;border-radius:0 0 0 10px}
@@ -80,20 +85,20 @@ h1 small{display:block;font-size:13px;letter-spacing:.16em;color:var(--accent-st
 button{font:inherit;border:0;cursor:pointer;border-radius:14px;padding:13px 17px;font-weight:700;transition:transform .12s ease,filter .12s ease}
 button:active{transform:scale(.985)}
 button:disabled{opacity:.55;cursor:default}
-.btn-primary{background:linear-gradient(145deg,var(--accent-strong),var(--accent));color:var(--accent-ink);flex:1;box-shadow:0 8px 22px rgba(45,212,191,.22)}
+.btn-primary{background:linear-gradient(145deg,var(--accent-strong),var(--accent));color:var(--accent-ink);flex:1;box-shadow:0 8px 22px rgba(1,87,247,.24)}
 .btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
 .btn-ghost:hover{color:var(--text)}
 .center{text-align:center}
 .bigicon{width:64px;height:64px;border-radius:20px;display:inline-flex;align-items:center;justify-content:center;margin:6px auto 14px;font-size:30px;font-weight:800}
 .bigicon.ok{background:var(--soft);color:var(--accent-strong);border:1px solid var(--border)}
-.bigicon.warn{background:var(--danger-soft);color:var(--danger);border:1px solid rgba(251,113,133,.28)}
+.bigicon.warn{background:var(--danger-soft);color:var(--danger);border:1px solid rgba(255,143,163,.3)}
 .panel h2{font-size:20px;margin:0 0 7px}
 .panel p{margin:0;color:var(--muted);font-size:14px;line-height:1.7}
 .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:20px;padding-top:18px;border-top:1px dashed var(--border)}
 .step{background:var(--card2);border:1px solid var(--border);border-radius:14px;padding:10px 9px;font-size:11px;color:var(--muted);line-height:1.5}
 .step b{display:block;color:var(--text);font-size:12px;margin-bottom:3px}
 .foot{margin:14px 6px 0;color:var(--muted);font-size:11px;line-height:1.65;text-align:center}
-.errbox{background:var(--danger-soft);border:1px solid rgba(251,113,133,.3);color:var(--danger);border-radius:14px;padding:12px 14px;font-size:13px;line-height:1.6;margin-top:14px;word-break:break-word}
+.errbox{background:var(--danger-soft);border:1px solid rgba(255,143,163,.32);color:var(--danger);border-radius:14px;padding:12px 14px;font-size:13px;line-height:1.6;margin-top:14px;word-break:break-word}
 .codehint{font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;opacity:.9}
 @media (max-width:400px){.card{padding:22px 17px 18px;border-radius:22px}.qrframe canvas{width:210px;height:210px}.code{font-size:34px}h1{font-size:24px}}
 @media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
@@ -101,7 +106,7 @@ button:disabled{opacity:.55;cursor:default}
 </head>
 <body>
 <div class="shell">
-  <div class="brandline"><span class="brandmark"><span class="latchicon" aria-hidden="true"></span>扫闩 ScanLatch</span><span>Zero-password gate</span></div>
+  <div class="brandline"><span class="brandmark">${MARK_SVG}扫闩 ScanLatch</span><span>Zero-password gate</span></div>
   <main class="card">
     <span class="eyebrow"><span class="dot"></span>一次性浏览器访问请求</span>
     <h1>用手机扫一扫<small>One scan, one latch</small></h1>
@@ -1002,6 +1007,13 @@ var qrcodegen;
   var pollTimer = null;
   var countdownTimer = null;
   var redirectTimer = null;
+  // Centre mark for the QR code (flat fills are tuned for the pure-white plate).
+  var BRAND_MARK = ${scriptJson(MARK_PATHS)};
+  var BRAND_BOX = ${scriptJson(MARK_VIEWBOX)};
+  // Error correction is forced to HIGH (~30%) because a logo sits in the centre.
+  var QR_ECC = qrcodegen.QrCode.Ecc.HIGH;
+  // Centre plate footprint as a fraction of the QR symbol edge (must stay in 18%..22%).
+  var QR_LOGO_RATIO = 0.2;
 
   function el(id){ return document.getElementById(id); }
   function show(panel){
@@ -1048,8 +1060,31 @@ var qrcodegen;
     el("btn-retry").classList.toggle("hidden", canRetry === false);
     show("panel-error");
   }
+  function roundRectPath(ctx, x, y, w, h, r){
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function drawCenterMark(ctx, cx, cy, plate){
+    var size = plate * 0.76;
+    var s = size / BRAND_BOX.size;
+    ctx.save();
+    ctx.translate(cx - size / 2 - BRAND_BOX.x * s, cy - size / 2 - BRAND_BOX.y * s);
+    ctx.scale(s, s);
+    for(var i = 0; i < BRAND_MARK.length; i++){
+      var item = BRAND_MARK[i];
+      var path = new Path2D(item.d);
+      ctx.fillStyle = item.fill;
+      ctx.fill(path, item.evenOdd ? "evenodd" : "nonzero");
+    }
+    ctx.restore();
+  }
   function renderQr(text){
-    var qr = qrcodegen.QrCode.encodeText(text, qrcodegen.QrCode.Ecc.MEDIUM);
+    var qr = qrcodegen.QrCode.encodeText(text, QR_ECC);
     var border = 4;
     var count = qr.size + border * 2;
     var canvas = el("qr-canvas");
@@ -1062,12 +1097,25 @@ var qrcodegen;
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#07110f";
+    ctx.fillStyle = "#021737";
     for(var y = 0; y < qr.size; y++){
       for(var x = 0; x < qr.size; x++){
         if(qr.getModule(x, y)) ctx.fillRect((x + border) * scale, (y + border) * scale, scale, scale);
       }
     }
+    // Always light-on-dark QR modules (never theme-inverted): pure white rounded plate
+    // with a quiet rim, then the brand mark at <= 20% of the symbol edge.
+    var symbol = qr.size * scale;
+    var plate = Math.round(symbol * QR_LOGO_RATIO);
+    if(plate % 2 !== 0){ plate += 1; }
+    var pad = Math.max(2, Math.round(plate * 0.1));
+    var cx = Math.round(canvas.width / 2);
+    var cy = Math.round(canvas.height / 2);
+    var total = plate + pad * 2;
+    ctx.fillStyle = "#ffffff";
+    roundRectPath(ctx, cx - total / 2, cy - total / 2, total, total, Math.round(total * 0.18));
+    ctx.fill();
+    drawCenterMark(ctx, cx, cy, plate);
   }
   function pad(n){ return n < 10 ? "0" + n : String(n); }
   function updateCountdown(){
