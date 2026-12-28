@@ -15,7 +15,6 @@ val hasReleaseSigning = releaseStorePath != null &&
 android {
     namespace = "com.scanlatch.app"
     compileSdk = 35
-    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.scanlatch.app"
