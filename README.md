@@ -33,12 +33,14 @@ ScanLatch/
 │   ├── dist/demo-worker.js       # 可直接粘贴 Cloudflare 控制台的打包产物
 │   ├── dist/scanlatch-snippet.js # 可粘贴到任意 Worker 顶部/尾部的零污染 IIFE 片段
 │   └── tests/                    # Node 原生 node:test + SQLite-backed Mock D1
+├── tools/scanlatch-worker-merger.html # 单文件离线 Worker.js 拼接器（GitHub Pages 同步发布）
+├── tools/vendor/acorn.cjs        # 内联进拼接页面的 acorn 8.15.0（MIT）
 ├── android/                      # com.scanlatch.app（minSdk 26 / targetSdk 35）
 │   ├── src/main/java/com/scanlatch/app/{crypto,data,ui}
 │   └── src/test/                 # JVM 单测：直接读取共享向量
 ├── vectors/SCANLATCH_TEST_VECTORS.json
-├── .github/workflows/ci-and-build.yml
-└── scripts/{generate-vectors.mjs,build-demo-worker.mjs,build-brand-assets.mjs}
+├── .github/workflows/{ci-and-build.yml,pages.yml}
+└── scripts/{generate-vectors.mjs,build-demo-worker.mjs,build-brand-assets.mjs,build-worker-merger.mjs,worker-merger-core.mjs}
 ```
 
 浏览器流程：`GET` 受保护页 → 内置扫码页（GET 不写 D1）→ `POST /__scanlatch/challenge` 创建 120 秒挑战与绑定 Cookie → Android 扫码 `/probe` → 批准 `/approve` 写入 `approved` → 浏览器 `/poll` 原子消费并换取会话 Cookie。
@@ -65,6 +67,13 @@ export default withScanLatch(originalWorker);        // originalWorker = { fetch
 ```
 
 片段是单个 `const withScanLatch = (() => { ... })();` IIFE，零全局命名污染；对象导出仅包裹 `fetch`，其余属性（`scheduled` / `queue` / `tail` 等）原样保留。
+
+### 0.2 可视化拼接：Worker.js 纯前端拼接工具
+
+- 在线（GitHub Pages）：<https://tom984484.github.io/ScanLatch/>（由 [.github/workflows/pages.yml](.github/workflows/pages.yml) 发布，首次需在仓库 Settings → Pages 将 Source 设为 GitHub Actions）。
+- 本地离线：直接双击 [`tools/scanlatch-worker-merger.html`](tools/scanlatch-worker-merger.html)（单文件、零外链；内联 acorn 8.15.0 与最新 `edge/dist/scanlatch-snippet.js`，代码只在本机浏览器内处理，不发出任何请求）。
+
+粘贴或拖入 `worker.js` → AST 识别 `export default`（表达式 / 函数声明 / `export { x as default }`，兼容压缩与 `javascript-obfuscator` 混淆产物）→ 预览改动并一键复制或下载；再次粘贴已拼接文件会自动移除旧注入、升级到最新 snippet（绝不嵌套 `withScanLatch`），也可一键「纯还原」。`node scripts/build-demo-worker.mjs` 会同时重建 `edge/dist/demo-worker.js`、`edge/dist/scanlatch-snippet.js` 与本页面。
 
 ### 1. 创建 D1 并执行迁移
 
@@ -124,6 +133,8 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 - 向量可重新生成：`node scripts/generate-vectors.mjs`（使用一次性测试密钥，结果写入 `vectors/SCANLATCH_TEST_VECTORS.json`；Android 与 Edge 共用）。
 - 品牌资源可重新生成：`node scripts/build-brand-assets.mjs`（读取 `assets/logo.svg`，写出 `edge/src/brand.js` 与 Android 矢量图标）；`node scripts/build-demo-worker.mjs` 会同步重建两个 `edge/dist/*` 粘贴产物。配色对比度：正文/背景与按钮文字/主色 ≥ 4.5:1，Logo 图形/底色 ≥ 3:1（Light 主色 `#0157F7`，Dark 主色 `#5A9BFF`）。
 
+- 拼接器可重新生成：`node scripts/build-demo-worker.mjs` 末尾会调用 `scripts/build-worker-merger.mjs`，用 `scripts/worker-merger-core.mjs`（AST 拼接/还原核心，`edge/tests/worker-merger.test.mjs` 直接单测）+ `scripts/worker-merger.template.html` + `tools/vendor/acorn.cjs` 重新生成 `tools/scanlatch-worker-merger.html`。
+
 ## 文档导航
 
 - [SPEC.md](SPEC.md)：密码学、Origin 规范化、D1 Schema、API 契约、Android 交互与 V2 边界。
@@ -134,4 +145,5 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 - [assets/logo.svg](assets/logo.svg)：正方形矫正后的品牌 Logo（1800² viewBox，含暗色主题字标变体）。
 - [edge/src/routes.js](edge/src/routes.js)：Android 签名请求体字段与全部端点实现。
 - [vectors/SCANLATCH_TEST_VECTORS.json](vectors/SCANLATCH_TEST_VECTORS.json)：双端共享 ECDSA / DER→r||s / 指纹 / 载荷 / Origin 向量。
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：内置扫码页内嵌 QR 编码器（Project Nayuki，MIT）声明。
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：内置扫码页内嵌 QR 编码器（Project Nayuki，MIT）与拼接器内联 acorn（MIT）声明。
+- [tools/scanlatch-worker-merger.html](tools/scanlatch-worker-merger.html)：纯前端离线 Worker.js 拼接器（在线：<https://tom984484.github.io/ScanLatch/>）。

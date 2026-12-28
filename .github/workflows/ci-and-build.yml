@@ -37,7 +37,7 @@ jobs:
       - name: Build paste-ready demo worker and verify the committed bundle is current
         run: |
           node scripts/build-demo-worker.mjs
-          git diff --exit-code -- edge/dist/demo-worker.js edge/dist/scanlatch-snippet.js
+          git diff --exit-code -- edge/dist/demo-worker.js edge/dist/scanlatch-snippet.js tools/scanlatch-worker-merger.html
 
       - name: Regenerate brand assets and verify the committed logo assets are current
         run: |

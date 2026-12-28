@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>ScanLatch · Worker.js 拼接工具</title>
+<style>
+  :root{
+    --bg:#f3f8ff;--bg2:#e6f0ff;--card:#ffffff;--card2:#f8fbff;--border:#d3e1f7;
+    --text:#021737;--muted:#4a5f80;--accent:#0157f7;--accent-2:#0198fc;--accent-strong:#0b3fc4;
+    --soft:rgba(1,87,247,.08);--danger:#be123c;--danger-soft:rgba(190,18,60,.08);
+    --ok:#047857;--ok-soft:rgba(4,120,87,.10);--warn:#b45309;--warn-soft:rgba(180,83,9,.10);
+    --radius:16px;--mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono","Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;min-height:100vh;color:var(--text);
+    background:linear-gradient(160deg,var(--bg),var(--bg2) 70%,var(--bg));
+    font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    font-size:14px;line-height:1.5;
+  }
+  .wrap{max-width:1460px;margin:0 auto;padding:20px 22px 26px;display:flex;flex-direction:column;gap:16px;min-height:100vh}
+  header.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:12px;min-width:0}
+  .brandlogo{width:38px;height:38px;flex:0 0 38px;display:block;filter:drop-shadow(0 5px 12px rgba(1,87,247,.22))}
+  .sl-c1{fill:var(--accent-2)}
+  .sl-c2{fill:var(--accent)}
+  .sl-s1{fill:var(--accent-strong)}
+  .sl-s2{fill:var(--accent)}
+  .sl-lock{fill:#ffffff}
+  h1{font-size:19px;margin:0;letter-spacing:.01em}
+  .sub{margin:2px 0 0;color:var(--muted);font-size:12.5px}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+  .chip{font-size:11.5px;color:var(--muted);background:var(--card);border:1px solid var(--border);border-radius:999px;padding:4px 10px;white-space:nowrap}
+  main.grid{display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,1fr);gap:16px;flex:1;min-height:0}
+  @media (max-width:980px){ main.grid{grid-template-columns:1fr} }
+  .panel{background:var(--card);border:1px solid var(--border);border-radius:20px;box-shadow:0 18px 40px -30px rgba(2,23,55,.35);padding:16px;display:flex;flex-direction:column;gap:12px;min-width:0;min-height:0}
+  .panel h2{font-size:13px;margin:0;color:var(--text);font-weight:650;letter-spacing:.02em}
+  .panel .head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .panel .head .grow{flex:1}
+  .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .btn{appearance:none;border:1px solid var(--border);background:var(--card);color:var(--text);border-radius:10px;padding:7px 12px;font-size:12.5px;font-weight:600;cursor:pointer;transition:transform .08s ease,border-color .12s ease,background .12s ease}
+  .btn:hover{border-color:#a9c6f5;background:var(--card2)}
+  .btn:active{transform:translateY(1px)}
+  .btn:disabled{opacity:.42;cursor:not-allowed;transform:none}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.primary:hover{background:var(--accent-strong);border-color:var(--accent-strong)}
+  .btn.ghost{background:transparent}
+  label.btn{display:inline-flex;align-items:center}
+  .seg{display:inline-flex;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--card2)}
+  .segbtn{appearance:none;border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:600;padding:7px 11px;cursor:pointer}
+  .segbtn.active{background:var(--accent);color:#fff}
+  textarea#input{
+    flex:1;width:100%;min-height:360px;resize:vertical;border:1px solid var(--border);border-radius:12px;
+    background:#fbfdff;color:var(--text);padding:12px;font-family:var(--mono);font-size:12.5px;line-height:1.55;
+    white-space:pre;overflow:auto;tab-size:2;outline:none;
+  }
+  textarea#input:focus{border-color:#8fb4ff;box-shadow:0 0 0 3px var(--soft)}
+  textarea#input.drag{border-color:var(--accent);background:#eef5ff;border-style:dashed}
+  .meta{color:var(--muted);font-size:11.5px}
+  .badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:5px 12px;font-size:12px;font-weight:650;border:1px solid var(--border);background:var(--card2);color:var(--muted);width:fit-content;max-width:100%}
+  .badge.ok{color:var(--ok);background:var(--ok-soft);border-color:rgba(4,120,87,.25)}
+  .badge.merged{color:var(--accent-strong);background:var(--soft);border-color:rgba(1,87,247,.28)}
+  .badge.bad{color:var(--danger);background:var(--danger-soft);border-color:rgba(190,18,60,.25)}
+  .badge.idle{color:var(--muted)}
+  .notice{border-radius:12px;padding:9px 12px;font-size:12.5px;border:1px solid var(--border);background:var(--card2);color:var(--muted);white-space:pre-wrap;word-break:break-word}
+  .notice.bad{color:var(--danger);background:var(--danger-soft);border-color:rgba(190,18,60,.22)}
+  .notice.warn{color:var(--warn);background:var(--warn-soft);border-color:rgba(180,83,9,.22)}
+  .notice.good{color:var(--ok);background:var(--ok-soft);border-color:rgba(4,120,87,.22)}
+  .hidden{display:none !important}
+  .summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .stat{border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--card2);min-width:0}
+  .stat b{display:block;font-size:11px;font-weight:500;color:var(--muted);letter-spacing:.02em}
+  .stat span{display:block;font-size:12.5px;color:var(--text);word-break:break-word;margin-top:2px}
+  .diff{display:flex;flex-direction:column;gap:9px;max-height:44vh;overflow:auto;padding-right:2px}
+  .change{border:1px solid var(--border);border-radius:12px;padding:9px 11px;background:var(--card2)}
+  .ctitle{font-size:12px;font-weight:650;color:var(--text)}
+  .cdetail{font-size:11.5px;color:var(--muted);margin-top:1px}
+  .cline{font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-all;border-radius:7px;padding:5px 8px;margin-top:6px}
+  .cline.del{background:var(--danger-soft);color:var(--danger)}
+  .cline.add{background:var(--ok-soft);color:var(--ok)}
+  .placeholder{color:var(--muted);font-size:12.5px;border:1px dashed var(--border);border-radius:12px;padding:14px;text-align:center;background:var(--card2)}
+  .actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:auto}
+  footer{color:var(--muted);font-size:11.5px;text-align:center}
+  footer code{font-family:var(--mono);font-size:11px;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:1px 6px}
+  #toast{position:fixed;right:20px;bottom:20px;background:#021737;color:#eaf3ff;border-radius:10px;padding:9px 14px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .18s ease;max-width:70vw;z-index:9}
+  #toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      %%BRAND_SVG%%
+      <div>
+        <h1>Worker.js 拼接工具</h1>
+        <p class="sub">纯本地离线运行 · 代码不离开浏览器 · 自动内联最新 ScanLatch snippet</p>
+      </div>
+    </div>
+    <div class="chips">
+      <span class="chip">零外链 · 离线可用</span>
+      <span class="chip" id="chipSnippet">snippet</span>
+      <span class="chip">acorn 8.15.0 · MIT</span>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="panel">
+      <div class="head">
+        <h2>你的 worker.js</h2>
+        <span class="grow"></span>
+        <div class="row">
+          <label class="btn ghost" for="file">选择 .js 文件</label>
+          <input id="file" type="file" accept=".js,.mjs,.cjs,.txt,text/javascript" hidden>
+          <button id="sample" class="btn ghost" type="button">示例</button>
+          <button id="clear" class="btn ghost" type="button">清空</button>
+        </div>
+      </div>
+      <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="粘贴 worker.js，或把 .js 文件拖到这里…"></textarea>
+      <div class="row">
+        <span class="meta" id="inputMeta">0 字节</span>
+        <span class="grow"></span>
+        <div class="seg" role="group" aria-label="插入位置">
+          <button class="segbtn active" type="button" data-pos="bottom">底部（推荐）</button>
+          <button class="segbtn" type="button" data-pos="top">顶部</button>
+        </div>
+        <button id="merge" class="btn primary" type="button">拼接 Worker</button>
+      </div>
+      <div id="badge" class="badge idle">等待输入</div>
+      <div id="notice" class="notice hidden"></div>
+    </section>
+
+    <section class="panel">
+      <h2>结构检测</h2>
+      <div id="summary" class="summary"></div>
+      <h2>改动预览（仅改动处）</h2>
+      <div id="diff" class="diff"><div class="placeholder">粘贴 worker.js 后自动检测并预览改动…</div></div>
+      <div id="validation" class="notice hidden"></div>
+      <div class="actions">
+        <button id="copy" class="btn primary" type="button" disabled>复制完整 worker.js</button>
+        <button id="download" class="btn" type="button" disabled>下载 worker.js</button>
+        <button id="strip" class="btn ghost" type="button" disabled>纯还原（移除 ScanLatch）</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    本地离线：<code>tools/scanlatch-worker-merger.html</code> · 在线：GitHub Pages（同一构建产物） · snippet 与 <code>edge/dist/scanlatch-snippet.js</code> 同源构建
+  </footer>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+%%ACORN%%
+</script>
+<script>
+%%CORE%%
+window.ScanLatchMergerCore = { createWorkerMerger, MERGER_VERSION, SNIPPET_BEGIN, SNIPPET_END, WRAP_BEGIN, WRAP_END, MergerError };
+</script>
+<script>
+"use strict";
+var SNIPPET_TEXT = %%SNIPPET_JSON%%;
+var BUILD_INFO = %%BUILD_INFO%%;
+(function () {
+  var core = window.ScanLatchMergerCore;
+  var merger = core.createWorkerMerger(window.acorn);
+
+  var $ = function (id) { return document.getElementById(id); };
+  var input = $("input");
+  var badge = $("badge");
+  var notice = $("notice");
+  var summary = $("summary");
+  var diff = $("diff");
+  var validation = $("validation");
+  var inputMeta = $("inputMeta");
+  var toastEl = $("toast");
+  var copyBtn = $("copy");
+  var downloadBtn = $("download");
+  var stripBtn = $("strip");
+  var mergeBtn = $("merge");
+  var fileInput = $("file");
+  var segBtns = Array.prototype.slice.call(document.querySelectorAll(".segbtn"));
+
+  var state = { position: "bottom", fileName: "", result: null, analysis: null, timer: 0, toastTimer: 0 };
+
+  $("chipSnippet").textContent = "snippet " + BUILD_INFO.snippetBytes.toLocaleString("en-US") + " B · " + BUILD_INFO.snippetLines.toLocaleString("en-US") + " 行";
+
+  function formatBytes(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1024 / 1024).toFixed(2) + " MB";
+  }
+  function posLabel(pos) {
+    if (pos === "top") return "顶部（import 之后）";
+    if (pos === "bottom") return "底部（文件末尾）";
+    return "—";
+  }
+  function byteLen(text) { return new TextEncoder().encode(text).length; }
+  function lineCount(text) { return text ? text.split("\n").length : 0; }
+
+  function toast(message) {
+    toastEl.textContent = message;
+    toastEl.classList.add("show");
+    window.clearTimeout(state.toastTimer);
+    state.toastTimer = window.setTimeout(function () { toastEl.classList.remove("show"); }, 2000);
+  }
+
+  function updateInputMeta() {
+    var text = input.value;
+    inputMeta.textContent = formatBytes(byteLen(text)) + " · " + lineCount(text).toLocaleString("en-US") + " 行";
+  }
+
+  function stat(label, value) {
+    var box = document.createElement("div");
+    box.className = "stat";
+    var b = document.createElement("b");
+    b.textContent = label;
+    var s = document.createElement("span");
+    s.textContent = value;
+    box.appendChild(b);
+    box.appendChild(s);
+    return box;
+  }
+
+  function formLabel(analysis) {
+    if (analysis.form === "expression") return "默认导出：表达式";
+    if (analysis.form === "function") return "默认导出：函数声明";
+    if (analysis.form === "specifier") return "默认导出：具名导出项";
+    return "—";
+  }
+
+  function renderBadge(analysis) {
+    badge.className = "badge";
+    if (analysis.status === "empty") {
+      badge.classList.add("idle");
+      badge.textContent = "等待输入";
+    } else if (analysis.status === "ready") {
+      badge.classList.add("ok");
+      var tags = "ES Module · 可拼接";
+      if (analysis.minified) tags += " · 压缩";
+      if (analysis.obfuscated) tags += " · 混淆";
+      badge.textContent = tags;
+    } else if (analysis.status === "merged") {
+      badge.classList.add("merged");
+      badge.textContent = "已接入 ScanLatch · 可升级 / 还原 · " + posLabel(analysis.merged && analysis.merged.position);
+    } else {
+      badge.classList.add("bad");
+      badge.textContent = "不兼容 · " + analysis.code + (analysis.line ? "（第 " + analysis.line + " 行" + (analysis.column ? " 第 " + analysis.column + " 列" : "") + "）" : "");
+    }
+  }
+
+  function renderNotice(analysis, result) {
+    var lines = [];
+    var kind = "";
+    if (analysis.status === "blocked") {
+      lines.push(analysis.message);
+      kind = "bad";
+    } else if (result && !result.ok) {
+      lines.push(result.error.message);
+      kind = "bad";
+    } else if (analysis.warnings && analysis.warnings.length) {
+      lines = lines.concat(analysis.warnings);
+      kind = "warn";
+    }
+    if (lines.length === 0) {
+      notice.className = "notice hidden";
+      notice.textContent = "";
+      return;
+    }
+    notice.className = "notice " + kind;
+    notice.textContent = lines.join("\n");
+  }
+
+  function renderSummary(analysis, result) {
+    summary.replaceChildren();
+    summary.appendChild(stat("输入", formatBytes(analysis.bytes) + " · " + analysis.lines.toLocaleString("en-US") + " 行"));
+    var tags = formLabel(analysis);
+    if (analysis.status === "merged") tags = "已接入 · " + tags;
+    summary.appendChild(stat("识别", tags));
+    summary.appendChild(stat("import", analysis.imports ? analysis.imports.total + " 条（外部 " + analysis.imports.bare.length + "）" : "—"));
+    summary.appendChild(stat("具名导出", analysis.namedExports && analysis.namedExports.length ? analysis.namedExports.join("、") : "无"));
+    if (analysis.merged) {
+      summary.appendChild(stat("已有注入", "snippet ×" + analysis.merged.snippet + " · 包装 ×" + analysis.merged.wrap));
+      summary.appendChild(stat("原插入位置", posLabel(analysis.merged.position)));
+    }
+    if (result && result.ok) {
+      summary.appendChild(stat("插入位置", posLabel(result.position)));
+      summary.appendChild(stat("内部命名", result.names.wrapper + "(" + result.names.upstream + ")"));
+      summary.appendChild(stat("输出", formatBytes(result.output.bytes) + " · " + result.output.lines.toLocaleString("en-US") + " 行"));
+    }
+  }
+
+  function changeCard(change, index) {
+    var card = document.createElement("div");
+    card.className = "change";
+    var title = document.createElement("div");
+    title.className = "ctitle";
+    title.textContent = index + ". " + change.title + (change.line ? " · 第 " + change.line + " 行" : "");
+    card.appendChild(title);
+    if (change.detail) {
+      var detail = document.createElement("div");
+      detail.className = "cdetail";
+      detail.textContent = change.detail;
+      card.appendChild(detail);
+    }
+    if (change.removed) {
+      var del = document.createElement("div");
+      del.className = "cline del";
+      del.textContent = "− " + change.removed;
+      card.appendChild(del);
+    }
+    if (change.added) {
+      var add = document.createElement("div");
+      add.className = "cline add";
+      add.textContent = "+ " + change.added;
+      card.appendChild(add);
+    }
+    return card;
+  }
+
+  function renderDiff(result, analysis) {
+    diff.replaceChildren();
+    if (!result) {
+      var placeholder = document.createElement("div");
+      placeholder.className = "placeholder";
+      placeholder.textContent = analysis && analysis.status === "blocked"
+        ? "未生成代码：" + analysis.message
+        : "粘贴 worker.js 后自动检测并预览改动…";
+      diff.appendChild(placeholder);
+      return;
+    }
+    if (!result.ok) {
+      var failed = document.createElement("div");
+      failed.className = "placeholder";
+      failed.textContent = "未生成代码：" + result.error.message;
+      diff.appendChild(failed);
+      return;
+    }
+    if (result.removedOld) {
+      var old = document.createElement("div");
+      old.className = "change";
+      var oldTitle = document.createElement("div");
+      oldTitle.className = "ctitle";
+      oldTitle.textContent = "0. 移除旧的 ScanLatch 注入（升级 / 重新定位）";
+      var oldDetail = document.createElement("div");
+      oldDetail.className = "cdetail";
+      oldDetail.textContent = "snippet ×" + result.removedOld.snippet + " · 包装 ×" + result.removedOld.wrap + (result.removedOld.position ? " · 原位置：" + posLabel(result.removedOld.position) : "");
+      old.appendChild(oldTitle);
+      old.appendChild(oldDetail);
+      diff.appendChild(old);
+    }
+    result.changes.forEach(function (change, i) {
+      diff.appendChild(changeCard(change, i + 1));
+    });
+  }
+
+  function renderValidation(result) {
+    if (!result) {
+      validation.className = "notice hidden";
+      validation.textContent = "";
+      return;
+    }
+    if (!result.ok) {
+      validation.className = "notice bad";
+      validation.textContent = result.error.message;
+      return;
+    }
+    validation.className = "notice good";
+    validation.textContent = "AST 二次校验通过：export default ×1 → " + result.names.wrapper + "(" + result.wrapArg + ") · 具名导出未变 · snippet 标记 ×1";
+  }
+
+  function runPipeline() {
+    var source = input.value;
+    updateInputMeta();
+    var analysis;
+    try {
+      analysis = merger.analyze(source);
+    } catch (error) {
+      analysis = { status: "blocked", code: "internal_error", message: String(error && error.message ? error.message : error), bytes: byteLen(source), lines: lineCount(source) };
+    }
+    state.analysis = analysis;
+    renderBadge(analysis);
+
+    var result = null;
+    if (analysis.status === "ready" || analysis.status === "merged") {
+      try {
+        result = merger.merge(source, { snippet: SNIPPET_TEXT, position: state.position });
+      } catch (error) {
+        result = { ok: false, error: { code: "internal_error", message: String(error && error.message ? error.message : error) } };
+      }
+    }
+    state.result = result;
+    renderSummary(analysis, result);
+    renderDiff(result, analysis);
+    renderValidation(result);
+    renderNotice(analysis, result);
+
+    copyBtn.disabled = !(result && result.ok);
+    downloadBtn.disabled = !(result && result.ok);
+    stripBtn.disabled = source.trim() === "";
+    mergeBtn.disabled = !(analysis.status === "ready" || analysis.status === "merged");
+  }
+
+  function schedule() {
+    window.clearTimeout(state.timer);
+    state.timer = window.setTimeout(runPipeline, 220);
+  }
+
+  input.addEventListener("input", schedule);
+
+  segBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      state.position = btn.getAttribute("data-pos") === "top" ? "top" : "bottom";
+      segBtns.forEach(function (other) { other.classList.toggle("active", other === btn); });
+      runPipeline();
+    });
+  });
+
+  mergeBtn.addEventListener("click", runPipeline);
+
+  input.addEventListener("keydown", function (event) {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      runPipeline();
+    }
+  });
+
+  $("clear").addEventListener("click", function () {
+    input.value = "";
+    state.fileName = "";
+    runPipeline();
+    input.focus();
+  });
+
+  $("sample").addEventListener("click", function () {
+    input.value = [
+      "export default {",
+      "  async fetch(request, env, ctx) {",
+      "    const url = new URL(request.url);",
+      "    if (url.pathname === \"/api/hello\") {",
+      "      return Response.json({ ok: true, hello: \"worker\" });",
+      "    }",
+      "    return new Response(\"Hello from my worker\", { headers: { \"content-type\": \"text/plain; charset=utf-8\" } });",
+      "  },",
+      "  async scheduled(event, env, ctx) {",
+      "    // keep your cron handler",
+      "  },",
+      "};",
+      "",
+    ].join("\n");
+    state.fileName = "worker.js";
+    runPipeline();
+  });
+
+  fileInput.addEventListener("change", function () {
+    var file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    loadFile(file);
+    fileInput.value = "";
+  });
+
+  function loadFile(file) {
+    file.text().then(function (text) {
+      input.value = text;
+      state.fileName = file.name || "";
+      toast("已载入 " + (file.name || "文件") + " · " + formatBytes(file.size));
+      runPipeline();
+    }, function () {
+      toast("读取文件失败");
+    });
+  }
+
+  ["dragenter", "dragover"].forEach(function (name) {
+    input.addEventListener(name, function (event) {
+      event.preventDefault();
+      input.classList.add("drag");
+    });
+  });
+  ["dragleave", "dragend"].forEach(function (name) {
+    input.addEventListener(name, function () { input.classList.remove("drag"); });
+  });
+  input.addEventListener("drop", function (event) {
+    event.preventDefault();
+    input.classList.remove("drag");
+    var file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    if (file) loadFile(file);
+    else {
+      var text = event.dataTransfer && event.dataTransfer.getData("text/plain");
+      if (text) {
+        input.value = text;
+        runPipeline();
+      }
+    }
+  });
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return legacyCopy(text); });
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+  function legacyCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (error) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  copyBtn.addEventListener("click", function () {
+    if (!state.result || !state.result.ok) return;
+    copyText(state.result.code).then(function (ok) {
+      toast(ok ? "已复制完整 worker.js（" + formatBytes(byteLen(state.result.code)) + "）" : "复制失败，请手动全选复制");
+    });
+  });
+
+  downloadBtn.addEventListener("click", function () {
+    if (!state.result || !state.result.ok) return;
+    var name = state.fileName ? state.fileName.replace(/\.(m|c)?js$/i, "") : "worker";
+    var blob = new Blob([state.result.code], { type: "text/javascript;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = name + ".scanlatch.js";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+  });
+
+  stripBtn.addEventListener("click", function () {
+    var source = input.value;
+    var stripped;
+    try {
+      stripped = merger.strip(source);
+    } catch (error) {
+      toast("还原失败：" + (error && error.message ? error.message : error));
+      return;
+    }
+    if (!stripped.ok) {
+      toast("还原失败：" + stripped.error.message);
+      return;
+    }
+    if (!stripped.changed) {
+      toast("当前代码未检测到 ScanLatch 注入");
+      return;
+    }
+    input.value = stripped.code;
+    runPipeline();
+    toast("已还原：移除 snippet ×" + stripped.removedSnippet + " · 包装 ×" + stripped.removedWrap);
+  });
+
+  updateInputMeta();
+  runPipeline();
+})();
+</script>
+</body>
+</html>

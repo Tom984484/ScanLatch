@@ -408,3 +408,11 @@ function report(label, outFile, graph, code) {
 
 report("default.fetch exported OK", DEMO_OUT, demo.graph, demo.code);
 report("withScanLatch object+function targets OK", SNIPPET_OUT, snippet.graph, snippet.code);
+
+/* --------------------------- worker merger page --------------------------- */
+
+// One command refreshes all three paste-ready artifacts: demo-worker.js,
+// scanlatch-snippet.js and the offline / GitHub Pages merger page
+// (tools/scanlatch-worker-merger.html), which inlines the snippet just built.
+const { buildWorkerMerger } = await import("./build-worker-merger.mjs");
+await buildWorkerMerger();
