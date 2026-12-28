@@ -11,6 +11,7 @@
  *   - admin_decide: target_device_id, decision (approve|reject|block), optional grant_exp_ms
  *   - admin_revoke: target_device_id, decision (revoke|renew; omitted = revoke),
  *                   grant_exp_ms (renew only)
+ *   - admin_purge: no extra fields (site-wide revoke: grants, requests, sessions)
  */
 
 import {
@@ -253,7 +254,12 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
 
   let key;
   let signer;
-  if (action === "admin_list" || action === "admin_decide" || action === "admin_revoke") {
+  if (
+    action === "admin_list" ||
+    action === "admin_decide" ||
+    action === "admin_revoke" ||
+    action === "admin_purge"
+  ) {
     const admin = config.adminKeysMap.get(actorId);
     if (!admin) throw new ApiError(401, "invalid_signature");
     key = admin.key;
@@ -333,7 +339,7 @@ async function handleLogin(request, config) {
   }
   const url = new URL(request.url);
   const safeNext = sanitizeNext(url.searchParams.get("next"), config.origin);
-  return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext }));
+  return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext, siteName: config.siteName }));
 }
 
 async function handleChallenge(request, config, ctx, repo) {
@@ -551,6 +557,7 @@ async function handleProbe(request, config, repo) {
   return jsonResponse({
     ok: true,
     origin: config.origin,
+    site_name: config.siteName,
     sid: challenge.sid,
     verify_code: challenge.verify_code,
     client_ip: challenge.client_ip,
@@ -763,6 +770,7 @@ async function handleAdminList(request, config, ctx, repo) {
   return jsonResponse({
     ok: true,
     origin: config.origin,
+    site_name: config.siteName,
     mode: config.mode,
     serverNow: now,
     pending: pendingRows.map((row) => ({
@@ -937,6 +945,43 @@ async function handleAdminRevoke(request, config, repo) {
   });
 }
 
+/**
+ * Site-wide purge: revoke all grants (+grant_version), close pending/approved
+ * requests, revoke every live browser session and write a `site_purged` audit
+ * row — all in one D1 batch() with the nonce consumption.
+ */
+async function handleAdminPurge(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: "admin_purge",
+    apiPath: "/__scanlatch/admin/purge",
+    fields: {},
+    now,
+  });
+
+  await runBatch(repo.adminPurge({
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+
+  return jsonResponse({
+    ok: true,
+    action: "purge",
+    origin: config.origin,
+    serverNow: now,
+  });
+}
+
 async function handleLogout(request, config, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
@@ -985,6 +1030,8 @@ export async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminDecide(request, config, repo);
       case "/__scanlatch/admin/revoke":
         return await handleAdminRevoke(request, config, repo);
+      case "/__scanlatch/admin/purge":
+        return await handleAdminPurge(request, config, repo);
       case "/__scanlatch/logout":
         return await handleLogout(request, config, repo);
       default:

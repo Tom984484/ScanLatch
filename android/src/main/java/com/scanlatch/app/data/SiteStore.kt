@@ -55,6 +55,8 @@ class SiteStore(context: Context) {
                         pending = obj.optBoolean("pending", false),
                         pendingCount = obj.optInt("pendingCount", 0),
                         addedAt = obj.optLong("addedAt", System.currentTimeMillis()),
+                        displayName = obj.optString("displayName", ""),
+                        isCustomName = obj.optBoolean("isCustomName", false),
                     ),
                 )
             }
@@ -80,6 +82,8 @@ class SiteStore(context: Context) {
                 .put("pending", site.pending)
                 .put("pendingCount", site.pendingCount)
                 .put("addedAt", site.addedAt)
+                .put("displayName", site.displayName)
+                .put("isCustomName", site.isCustomName)
             array.put(obj)
         }
         val encrypted = encrypt(array.toString())

@@ -22,7 +22,16 @@ test("scanner page is self-contained and the embedded QR encoder produces a real
   assert.ok(!/url\(\s*["']?https?:/i.test(html));
   assert.ok(html.includes('var ORIGIN = "https://panel.example.com";'));
   assert.ok(html.includes('var NEXT = "/dashboard?tab=2";'));
+  assert.ok(html.includes('var SITE_NAME = "";'));
   assert.ok(!html.includes("__ORIGIN_JSON__") && !html.includes("__NEXT_JSON__"));
+  // Minimal page: brand logo, site name placeholder, QR, 4-digit code and one short status line.
+  assert.ok(html.includes('id="site-name"'), "site name slot is rendered");
+  assert.ok(!html.includes("__SITE_NAME_JSON__"));
+  assert.ok(html.includes("请使用扫闩 App 扫码"));
+  assert.ok(!html.includes("一次性浏览器访问请求") && !html.includes("One scan, one latch"));
+  const named = renderScannerPage({ origin: ORIGIN, siteName: 'Ops "A" </script><img src=x>' });
+  assert.ok(named.includes('var SITE_NAME = "Ops \\"A\\" \\u003c/script\\u003e\\u003cimg src=x\\u003e";'), "site name is JSON-escaped for the inline script");
+  assert.ok(!named.includes("</script><img"));
   // Brand: inline (no external asset) mark + brand palette for both colour schemes.
   assert.ok(html.includes('class="brandlogo"'), "header carries the inline brand logo");
   assert.ok(html.includes('class="sl-c1"') && html.includes('class="sl-lock"'), "inline mark uses themeable classes");

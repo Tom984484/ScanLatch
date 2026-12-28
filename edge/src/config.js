@@ -9,6 +9,7 @@ import { parseAdminKeys, utf8, sha256B64url } from "./crypto.js";
 export const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
 const DEFAULT_SESSION_TTL = 86400;
 const MAX_SESSION_TTL = 604800;
+const MAX_SITE_NAME_CHARS = 40;
 
 export class ConfigError extends Error {
   constructor(code) {
@@ -43,6 +44,19 @@ function parseSessionTtl(raw) {
   return Math.min(parsed, MAX_SESSION_TTL);
 }
 
+/**
+ * SCANLATCH_SITE_NAME is optional and purely cosmetic: strip control chars,
+ * collapse whitespace and cap at 40 characters. Anything non-string is ignored.
+ */
+function parseSiteName(raw) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(cleaned).slice(0, MAX_SITE_NAME_CHARS).join("");
+}
+
 export async function loadConfig(env) {
   const source = env && typeof env === "object" ? env : {};
 
@@ -75,6 +89,7 @@ export async function loadConfig(env) {
   const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
   const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
 
   return Object.freeze({
     origin,
@@ -89,6 +104,7 @@ export async function loadConfig(env) {
     sessionTtlSeconds: ttlSeconds,
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,
+    siteName,
   });
 }
 

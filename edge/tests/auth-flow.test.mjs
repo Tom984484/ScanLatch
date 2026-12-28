@@ -714,3 +714,186 @@ test("logout is POST+same-origin, revokes session server-side, and GET logout is
   });
   assert.equal(after.status, 401);
 });
+
+test("admin purge: atomic site-wide revoke kills member and admin browser sessions, grants and pending requests", async () => {
+  const app = setup();
+  const pendingApplicant = await createKeyIdentity(null);
+
+  // Member gets approved and holds a live browser session.
+  const challenge = await createChallenge(app);
+  const apply = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, remark: "purge-test" },
+  });
+  const applyRes = await app.fetch(apply.request, app.env, app.ctx);
+  assert.equal(applyRes.status, 200);
+
+  // A second applicant stays in the pending queue.
+  const applyPending = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: pendingApplicant.deviceId,
+    privateKey: pendingApplicant.privateKey,
+    extraBody: { device_pubkey: pendingApplicant.spkiB64, remark: "still-pending" },
+  });
+  assert.equal((await app.fetch(applyPending.request, app.env, app.ctx)).status, 200);
+
+  const decide = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/decide",
+    action: "admin_decide",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: device.deviceId, decision: "approve" },
+    payloadFields: { targetDeviceId: device.deviceId, decision: "approve" },
+  });
+  assert.equal((await app.fetch(decide.request, app.env, app.ctx)).status, 200);
+
+  const approveMember = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, sid: challenge.data.sid, verify_code: challenge.data.verify_code },
+    payloadFields: { sid: challenge.data.sid, verifyCode: challenge.data.verify_code },
+  });
+  assert.equal((await app.fetch(approveMember.request, app.env, app.ctx)).status, 200);
+  const memberPoll = await poll(app, { sid: challenge.data.sid, cookies: challenge.cookies });
+  assert.equal(memberPoll.res.status, 200);
+  const memberCookie = `__Host-scanlatch_session=${memberPoll.session}`;
+  assert.equal((await getProtected(app, "/dashboard", { Cookie: memberCookie })).status, 200);
+
+  // Admin browser session is live too.
+  const adminChallenge = await createChallenge(app);
+  const approveAdmin = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { sid: adminChallenge.data.sid, verify_code: adminChallenge.data.verify_code },
+    payloadFields: { sid: adminChallenge.data.sid, verifyCode: adminChallenge.data.verify_code },
+  });
+  assert.equal((await app.fetch(approveAdmin.request, app.env, app.ctx)).status, 200);
+  const adminPoll = await poll(app, { sid: adminChallenge.data.sid, cookies: adminChallenge.cookies });
+  assert.equal(adminPoll.res.status, 200);
+  const adminCookie = `__Host-scanlatch_session=${adminPoll.session}`;
+  assert.equal((await getProtected(app, "/dashboard", { Cookie: adminCookie })).status, 200);
+
+  // A member-signed purge is rejected: only admin kids may purge.
+  const roguePurge = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/purge",
+    action: "admin_purge",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64 },
+  });
+  const rogueRes = await app.fetch(roguePurge.request, app.env, app.ctx);
+  assert.equal(rogueRes.status, 401);
+  assert.equal((await rogueRes.json()).error, "invalid_signature");
+
+  const beforePurge = app.db.sqlite
+    .prepare("SELECT status, grant_version FROM __scanlatch_grants WHERE origin = ? AND device_id = ?")
+    .get(ORIGIN, device.deviceId);
+  assert.equal(beforePurge.status, "active");
+  assert.equal(beforePurge.grant_version, 1);
+
+  const purge = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/purge",
+    action: "admin_purge",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+  });
+  const purgeRequest = purge.request.clone();
+  const purgeRes = await app.fetch(purge.request, app.env, app.ctx);
+  assert.equal(purgeRes.status, 200, JSON.stringify(await purgeRes.clone().json()));
+  const purgeData = await purgeRes.json();
+  assert.equal(purgeData.ok, true);
+  assert.equal(purgeData.action, "purge");
+  assert.equal(purgeData.origin, ORIGIN);
+
+  // Nonce replay is rejected after the atomic batch.
+  const replay = await app.fetch(purgeRequest, app.env, app.ctx);
+  assert.equal(replay.status, 401);
+  assert.equal((await replay.json()).error, "replay_detected");
+
+  // Grants: every row revoked, grant_version bumped.
+  const grant = app.db.sqlite
+    .prepare("SELECT status, grant_version FROM __scanlatch_grants WHERE origin = ? AND device_id = ?")
+    .get(ORIGIN, device.deviceId);
+  assert.equal(grant.status, "revoked");
+  assert.equal(grant.grant_version, beforePurge.grant_version + 1);
+
+  // Requests: pending and approved both become revoked.
+  const reqApproved = app.db.sqlite.prepare("SELECT status FROM __scanlatch_requests WHERE origin = ? AND device_id = ?").get(ORIGIN, device.deviceId);
+  const reqPending = app.db.sqlite.prepare("SELECT status FROM __scanlatch_requests WHERE origin = ? AND device_id = ?").get(ORIGIN, pendingApplicant.deviceId);
+  assert.equal(reqApproved.status, "revoked");
+  assert.equal(reqPending.status, "revoked");
+
+  // Every live session (member and admin) is revoked.
+  const sessions = app.db.sqlite.prepare("SELECT role, revoked_at FROM __scanlatch_sessions WHERE origin = ?").all(ORIGIN);
+  assert.ok(sessions.length >= 2);
+  assert.ok(sessions.every((row) => row.revoked_at !== null), "all browser sessions are kicked immediately");
+  const kickedMember = await getProtected(app, "/dashboard", { Cookie: memberCookie });
+  assert.equal(kickedMember.status, 401);
+  assert.equal((await kickedMember.json()).error, "auth_required");
+  const kickedAdmin = await getProtected(app, "/dashboard", { Cookie: adminCookie });
+  assert.equal(kickedAdmin.status, 401);
+
+  // The revoked member lost authorization: cannot approve a new login.
+  const fresh = await createChallenge(app);
+  const approveAfterPurge = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, sid: fresh.data.sid, verify_code: fresh.data.verify_code },
+    payloadFields: { sid: fresh.data.sid, verifyCode: fresh.data.verify_code },
+  });
+  const approveAfterPurgeRes = await app.fetch(approveAfterPurge.request, app.env, app.ctx);
+  assert.equal(approveAfterPurgeRes.status, 403);
+  assert.equal((await approveAfterPurgeRes.json()).error, "device_revoked");
+
+  // Audit row records the site purge.
+  const audit = app.db.sqlite.prepare("SELECT * FROM __scanlatch_audit WHERE origin = ? AND event_type = 'site_purged'").all(ORIGIN);
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].actor_id, admin.kid);
+  assert.equal(JSON.parse(audit[0].detail_json).reason, "admin_purge");
+});
+
+test("optional SCANLATCH_SITE_NAME is sanitized, capped at 40 chars and echoed by probe/admin_list/login page", async () => {
+  const rawName = "  Ops\u0007  Panel\n\t" + "x".repeat(60);
+  const expected = ("Ops Panel " + "x".repeat(60)).slice(0, 40);
+  const app = setup({ SCANLATCH_SITE_NAME: rawName });
+
+  const challenge = await createChallenge(app);
+  const probe = await postJson(app, "/__scanlatch/probe", { sid: challenge.data.sid });
+  assert.equal(probe.status, 200);
+  assert.equal((await probe.json()).site_name, expected);
+
+  const list = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/list",
+    action: "admin_list",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+  });
+  const listRes = await app.fetch(list.request, app.env, app.ctx);
+  assert.equal(listRes.status, 200);
+  assert.equal((await listRes.json()).site_name, expected);
+
+  const page = await app.fetch(
+    new Request(`${ORIGIN}/login`, { headers: requestHeaders({ Accept: "text/html" }) }),
+    app.env,
+    app.ctx,
+  );
+  const html = await page.text();
+  assert.ok(html.includes(`var SITE_NAME = ${JSON.stringify(expected)};`));
+  assert.ok(!html.includes("\u0007"), "control characters never reach the page");
+
+  // Unset => empty string, and no control characters leak from a non-string value.
+  const plain = setup();
+  const plainChallenge = await createChallenge(plain);
+  const plainProbe = await postJson(plain, "/__scanlatch/probe", { sid: plainChallenge.data.sid });
+  assert.equal((await plainProbe.json()).site_name, "");
+});

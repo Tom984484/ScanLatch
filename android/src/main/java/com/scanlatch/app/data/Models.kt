@@ -12,6 +12,10 @@ data class SiteRecord(
     val pending: Boolean = false,
     val pendingCount: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
+    /** User-defined name, or the server's SCANLATCH_SITE_NAME when [isCustomName] is false. */
+    val displayName: String = "",
+    /** True only when the user renamed this site locally (wins over server name). */
+    val isCustomName: Boolean = false,
 )
 
 /** One-time material shown after generating/resetting an admin key; the secret is never persisted. */
@@ -45,6 +49,7 @@ data class ProbeInfo(
     val challengeStatus: String,
     val expiresAt: Long,
     val serverNow: Long,
+    val siteName: String = "",
 )
 
 data class PendingRequest(
@@ -84,6 +89,7 @@ data class AdminListData(
     val audit: List<AuditEvent>,
     val pendingCount: Int,
     val serverNow: Long,
+    val siteName: String = "",
 )
 
 class ApiException(

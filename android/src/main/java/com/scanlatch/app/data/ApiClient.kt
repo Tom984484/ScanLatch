@@ -60,6 +60,7 @@ class ScanLatchApi {
             challengeStatus = json.optString("challenge_status", "pending"),
             expiresAt = json.optLong("expires_at", 0L),
             serverNow = json.optLong("serverNow", 0L),
+            siteName = json.optString("site_name", ""),
         )
     }
 
@@ -161,6 +162,17 @@ class ScanLatchApi {
             targetDeviceId = targetDeviceId,
             decision = "revoke",
             grantExpMs = null,
+        )
+
+    /** Site-wide purge: revokes every grant/request/session for this origin. */
+    suspend fun adminPurge(origin: String, signer: PayloadSigner, kid: String): JSONObject =
+        postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/purge",
+            action = "admin_purge",
+            actorId = kid,
+            signer = signer,
+            extra = emptyMap(),
         )
 
     suspend fun adminRenew(
@@ -359,6 +371,7 @@ class ScanLatchApi {
             audit = audits,
             pendingCount = json.optInt("pending_count", pending.size),
             serverNow = json.optLong("serverNow", 0L),
+            siteName = json.optString("site_name", ""),
         )
     }
 }

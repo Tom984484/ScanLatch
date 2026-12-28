@@ -110,9 +110,10 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 | `SCANLATCH_MODE` | 否 | `single`（默认，仅管理员）或 `multi`（成员申请审批） |
 | `SCANLATCH_PUBLIC_PATHS` | 否 | `METHOD:/exact/path` 逗号分隔白名单；放行后主站仍须自行验签 |
 | `SCANLATCH_SESSION_TTL` | 否 | 浏览器会话秒数，默认 `86400`，上限 `604800` |
+| `SCANLATCH_SITE_NAME` | 否 | 可选站点显示名（去控制字符、≤ 40 字符）；用于门禁页与 App 站点名，留空回退为主机名 |
 | `SCANLATCH_NOTIFY_WEBHOOK` | 否 | Secret；新申请纯文本通知，仅公网 HTTPS、禁重定向 |
 
-用 `wrangler secret put` 配置上述 Secret；`SCANLATCH_ORIGIN`、`SCANLATCH_MODE`、`SCANLATCH_PUBLIC_PATHS`、`SCANLATCH_SESSION_TTL` 可作为普通 vars。管理员首次配置：在 App「添加站点」生成，复制 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS` 与一次性 `SCANLATCH_SESSION_SECRET`。管理员丢手机处置 Runbook 见 SPEC §6.3。
+用 `wrangler secret put` 配置上述 Secret；`SCANLATCH_ORIGIN`、`SCANLATCH_MODE`、`SCANLATCH_PUBLIC_PATHS`、`SCANLATCH_SESSION_TTL`、`SCANLATCH_SITE_NAME` 可作为普通 vars。管理员首次配置：在 App「添加站点」生成，复制 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS` 与一次性 `SCANLATCH_SESSION_SECRET`。管理员丢手机处置 Runbook 见 SPEC §6.3。
 
 ## Android 构建与测试
 

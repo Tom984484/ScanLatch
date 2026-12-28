@@ -1,11 +1,12 @@
 package com.scanlatch.app.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -34,7 +35,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -54,7 +54,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.scanlatch.app.crypto.CryptoCodec
 import com.scanlatch.app.ui.theme.LocalScanLatchColors
 import com.scanlatch.app.ui.theme.MonoNumeric
@@ -68,12 +67,11 @@ fun ScanFlowScreen(
     onRescan: () -> Unit,
 ) {
     val colors = LocalScanLatchColors.current
-    val biometricEnabled by viewModel.biometricForApprove.collectAsStateWithLifecycle()
     // Approval and TOFU screens carry live challenge codes: block screenshots/recording.
     SecureScreenFlag(state is ScanUiState.Approval || state is ScanUiState.Tofu)
     val title = when (state) {
-        is ScanUiState.Approval -> "确认登录批准"
-        is ScanUiState.Tofu -> "首次信任确认"
+        is ScanUiState.Approval -> "批准登录"
+        is ScanUiState.Tofu -> "首次访问"
         is ScanUiState.Loading -> "正在核验"
         else -> "扫码结果"
     }
@@ -101,16 +99,15 @@ fun ScanFlowScreen(
                 is ScanUiState.Loading -> LoadingContent(state.origin)
                 is ScanUiState.Approval -> ApprovalContent(
                     state = state,
-                    biometricEnabled = biometricEnabled,
                     activity = activity,
                     viewModel = viewModel,
                 )
-                is ScanUiState.Tofu -> TofuContent(state = state, viewModel = viewModel)
+                is ScanUiState.Tofu -> TofuContent(state = state, activity = activity, viewModel = viewModel)
                 is ScanUiState.Pending -> ResultContent(
                     icon = Icons.Outlined.Lock,
                     iconTint = colors.accent,
                     iconBg = colors.accentSoft,
-                    title = "申请已提交",
+                    title = "已提交申请",
                     message = state.message,
                     origin = state.origin,
                     primaryLabel = "返回首页",
@@ -135,7 +132,7 @@ fun ScanFlowScreen(
                     iconTint = colors.accent,
                     iconBg = colors.accentSoft,
                     title = "已批准登录",
-                    message = "请回到浏览器，页面会自动完成放行。此二维码已消费，不能再次使用。",
+                    message = "请返回浏览器。",
                     origin = state.origin,
                     primaryLabel = "完成",
                     onPrimary = { viewModel.clearScan() },
@@ -171,7 +168,7 @@ private fun LoadingContent(origin: String?) {
     ) {
         CircularProgressIndicator(color = colors.accent)
         Spacer(Modifier.height(18.dp))
-        Text("正在向站点核验二维码…", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+        Text("正在核验…", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
         if (origin != null) {
             Spacer(Modifier.height(8.dp))
             Text(origin, style = MonoNumeric.copy(fontSize = 13.sp), color = colors.textSecondary, textAlign = TextAlign.Center)
@@ -179,17 +176,15 @@ private fun LoadingContent(origin: String?) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ApprovalContent(
     state: ScanUiState.Approval,
-    biometricEnabled: Boolean,
     activity: FragmentActivity,
     viewModel: MainViewModel,
 ) {
     val colors = LocalScanLatchColors.current
-    val biometricAvailable = BiometricGate.isAvailable(activity)
-    val hardwareBound = state.identity.requiresUserAuth
-    val willPrompt = hardwareBound || (biometricEnabled && biometricAvailable)
+    val siteName = resolveSiteName(state.origin, state.site, state.probe.siteName)
     val location = listOf(state.probe.clientIp, state.probe.clientGeo)
         .filter { it.isNotBlank() }
         .joinToString(" · ")
@@ -200,12 +195,27 @@ private fun ApprovalContent(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 12.dp),
     ) {
-        Text("批准本次浏览器登录", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-        Spacer(Modifier.height(6.dp))
         Text(
-            text = "请逐项核对下方信息与您当前浏览器完全一致。管理员与已获批成员批准后，浏览器将自动进入主站。",
-            style = MaterialTheme.typography.bodyMedium,
+            text = siteName,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.ExtraBold,
+            color = colors.textPrimary,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier
+                .fillMaxWidth()
+                .basicMarquee(),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = state.origin,
+            style = MonoNumeric.copy(fontSize = 12.sp),
             color = colors.textSecondary,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier
+                .fillMaxWidth()
+                .basicMarquee(),
         )
         Spacer(Modifier.height(16.dp))
 
@@ -218,20 +228,10 @@ private fun ApprovalContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 20.dp),
+                    .padding(horizontal = 18.dp, vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text("受保护站点（完整域名 / Punycode）", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = state.origin,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = colors.textPrimary,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(18.dp))
-                Text("4 位核对码 · 必须与网页一致", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
+                Text("核对码", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = state.qr.code,
@@ -240,6 +240,12 @@ private fun ApprovalContent(
                     fontSize = 44.sp,
                     letterSpacing = 5.sp,
                     color = colors.accent,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = formatScanRemaining(state.probe.expiresAt, viewModel.calibratedNow()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
                 )
             }
         }
@@ -253,100 +259,30 @@ private fun ApprovalContent(
         ) {
             Column(Modifier.padding(16.dp)) {
                 InfoRow(
-                    label = "批准身份",
+                    label = "身份",
                     value = if (state.role == "admin") {
                         "管理员 · ${state.identity.kid ?: state.site.kid ?: ""}"
                     } else {
-                        "已授权成员 · ${state.identity.deviceId}"
+                        "成员 · ${state.identity.deviceId}"
                     },
                 )
                 InfoDivider()
-                InfoRow(label = "请求方 IP 归属地", value = location)
+                InfoRow(label = "IP", value = location)
                 InfoDivider()
-                InfoRow(label = "浏览器 UA", value = state.probe.clientUa.ifBlank { "未知" })
-                InfoDivider()
-                InfoRow(label = "本机短指纹", value = state.identity.fingerprint, mono = true)
-                InfoDivider()
-                InfoRow(
-                    label = "二维码剩余有效期",
-                    value = formatScanRemaining(state.probe.expiresAt, viewModel.calibratedNow()),
-                )
+                InfoRow(label = "短指纹", value = state.identity.fingerprint, mono = true)
             }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Card(
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = colors.warning.copy(alpha = 0.10f)),
-            border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.30f)),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = "请警惕实时中继钓鱼（QRLJacking）：如果域名、核对码或浏览器 UA 与您当前操作不一致，请勿批准。",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.warning,
-                modifier = Modifier.padding(13.dp),
-            )
-        }
-
-        if (state.role == "member" && !hardwareBound && (!biometricAvailable || !biometricEnabled)) {
-            Spacer(Modifier.height(12.dp))
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = colors.dangerSoft),
-                border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "当前无生物识别保护：本机未设置锁屏/强生物识别，或已关闭批准前验证，本次批准不会进行身份验证。建议先设置指纹或面容并开启生物识别。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.danger,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(13.dp),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("批准前进行生物识别", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                Text(
-                    text = when {
-                        hardwareBound -> "该站点密钥已绑定硬件生物识别，每次签名都会强制验证"
-                        biometricAvailable -> "默认开启；可在本页临时关闭"
-                        else -> "本机未设置生物识别，将直接确认"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                )
-            }
-            Switch(
-                checked = if (hardwareBound) true else biometricEnabled,
-                onCheckedChange = { viewModel.setBiometricForApprove(it) },
-                enabled = biometricAvailable && !hardwareBound,
-            )
         }
 
         Spacer(Modifier.height(18.dp))
         Button(
             onClick = {
-                if (hardwareBound) {
-                    // Hardware layer gate: BiometricPrompt.CryptoObject unlocks the key while signing.
+                if (state.identity.requiresUserAuth) {
+                    // Legacy hardware-auth key: BiometricPrompt.CryptoObject unlocks it while signing.
                     viewModel.approveLogin()
-                } else if (willPrompt) {
-                    BiometricGate.authenticate(
-                        activity = activity,
-                        title = "批准浏览器登录",
-                        subtitle = "确认是您本人在 ${state.origin} 登录",
-                        onSuccess = { viewModel.approveLogin() },
-                        onError = { viewModel.setNotice(it) },
-                    )
                 } else {
-                    viewModel.approveLogin()
+                    withBiometric(activity, "批准登录", biometricSubtitle("批准登录", siteName), viewModel) {
+                        viewModel.approveLogin()
+                    }
                 }
             },
             modifier = Modifier
@@ -357,7 +293,7 @@ private fun ApprovalContent(
         ) {
             Icon(Icons.Outlined.Lock, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text(if (willPrompt) "生物识别并批准登录" else "直接批准登录", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("批准登录", fontWeight = FontWeight.Bold, fontSize = 16.sp)
         }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
@@ -368,74 +304,47 @@ private fun ApprovalContent(
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(1.dp, colors.border),
         ) {
-            Text("取消，不批准")
+            Text("取消")
         }
         Spacer(Modifier.height(10.dp))
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TofuContent(state: ScanUiState.Tofu, viewModel: MainViewModel) {
+private fun TofuContent(state: ScanUiState.Tofu, activity: FragmentActivity, viewModel: MainViewModel) {
     val colors = LocalScanLatchColors.current
     var remark by remember(state.origin, state.qr.sid) { mutableStateOf("") }
+    val siteName = resolveSiteName(state.origin, null, state.probe.siteName)
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 12.dp),
     ) {
-        Card(
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = colors.warning.copy(alpha = 0.11f)),
-            border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.32f)),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(15.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.Warning, contentDescription = null, tint = colors.warning)
-                    Spacer(Modifier.width(8.dp))
-                    Text("首次信任（TOFU）提醒", style = MaterialTheme.typography.titleMedium, color = colors.warning)
-                }
-                Spacer(Modifier.height(7.dp))
-                Text(
-                    text = "本机尚未绑定此站点。请逐字核对域名，警惕形近字母、Punycode 仿冒或二维码被替换；确认后将向该站点提交本机访问申请。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                )
-            }
-        }
+        Text(
+            text = siteName,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.ExtraBold,
+            color = colors.textPrimary,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier
+                .fillMaxWidth()
+                .basicMarquee(),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = state.origin,
+            style = MonoNumeric.copy(fontSize = 12.sp),
+            color = colors.textSecondary,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier
+                .fillMaxWidth()
+                .basicMarquee(),
+        )
         Spacer(Modifier.height(16.dp))
-
-        Card(
-            shape = RoundedCornerShape(22.dp),
-            colors = CardDefaults.cardColors(containerColor = colors.card),
-            border = BorderStroke(1.dp, colors.border),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text("您正在向以下站点申请访问", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = state.origin,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = colors.textPrimary,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "站点模式：${state.probe.mode}（多用户审批） · 核对码 ${state.qr.code}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                )
-            }
-        }
-        Spacer(Modifier.height(14.dp))
 
         Card(
             shape = RoundedCornerShape(20.dp),
@@ -449,16 +358,16 @@ private fun TofuContent(state: ScanUiState.Tofu, viewModel: MainViewModel) {
                     .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text("本机短指纹（请让管理员核对）", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                Spacer(Modifier.height(6.dp))
+                Text("短指纹", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
+                Spacer(Modifier.height(4.dp))
                 Text(
                     text = state.identity.fingerprint,
                     style = MonoNumeric.copy(fontSize = 30.sp, fontWeight = FontWeight.ExtraBold),
                     color = colors.accent,
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "设备 ID：${state.identity.deviceId}",
+                    text = "设备 ${state.identity.deviceId}",
                     style = MonoNumeric.copy(fontSize = 11.sp),
                     color = colors.textSecondary,
                 )
@@ -471,23 +380,31 @@ private fun TofuContent(state: ScanUiState.Tofu, viewModel: MainViewModel) {
             // Typing must keep literal spaces: only control chars/newlines are filtered here.
             // Trimming happens once, at submit time (CryptoCodec.sanitizeRemark).
             onValueChange = { remark = CryptoCodec.filterRemarkInput(it) },
-            label = { Text("申请备注（可选，≤ 100 字符）") },
+            label = { Text("备注（可选）") },
             placeholder = { Text("例如：我的备用手机") },
-            supportingText = { Text("${remark.length}/100 · 将纯文本展示给管理员") },
+            supportingText = { Text("${remark.length}/100") },
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
         Button(
-            onClick = { viewModel.submitTofu(remark) },
+            onClick = {
+                if (state.identity.requiresUserAuth) {
+                    viewModel.submitTofu(remark)
+                } else {
+                    withBiometric(activity, "提交访问申请", biometricSubtitle("提交访问申请", siteName), viewModel) {
+                        viewModel.submitTofu(remark)
+                    }
+                }
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp),
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
         ) {
-            Text("提交首次信任申请", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("提交申请", fontWeight = FontWeight.Bold, fontSize = 16.sp)
         }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
@@ -498,7 +415,7 @@ private fun TofuContent(state: ScanUiState.Tofu, viewModel: MainViewModel) {
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(1.dp, colors.border),
         ) {
-            Text("取消，不申请")
+            Text("取消")
         }
         Spacer(Modifier.height(10.dp))
     }

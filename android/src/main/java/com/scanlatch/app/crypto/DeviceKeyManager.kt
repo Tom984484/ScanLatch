@@ -50,7 +50,11 @@ class KeystorePayloadSigner(
  * StrongBox is attempted first (API 28+) and falls back to the TEE-backed
  * AndroidKeyStore provider. Private keys never leave the Keystore.
  *
- * Keys generated with [requireUserAuth] = true are per-use auth bound:
+ * Site keys are generated with [requireUserAuth] = false: they stay
+ * StrongBox/TEE hardware-backed, while the app-level lock and the per-write
+ * BiometricPrompt gate control use (no per-signature system prompt).
+ *
+ * Keys generated with [requireUserAuth] = true (legacy installs) are per-use auth bound:
  *   .setUserAuthenticationRequired(true)
  *   .setInvalidatedByBiometricEnrollment(true)
  * They can only sign after BiometricPrompt unlocks a CryptoObject(Signature).

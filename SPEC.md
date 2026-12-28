@@ -33,6 +33,7 @@
 | `SCANLATCH_PUBLIC_PATHS` | Env | 否 | 逗号分隔的公开白名单，格式 `METHOD:/exact/path`（如 `GET:/health,POST:/webhook/stripe`），默认空。放行后主站仍须自行验签 |
 | `SCANLATCH_SESSION_TTL` | Env | 否 | 默认浏览器会话有效期（秒），默认 `86400`（24 小时），上限 `604800`（7 天） |
 | `SCANLATCH_NOTIFY_WEBHOOK` | Secret | 否 | 可选通知 Webhook（仅允许 `https://`，禁内网/环回/重定向），新申请提交时异步推送纯文本提醒，不含敏感数据或一键审批链接 |
+| `SCANLATCH_SITE_NAME` | Env | 否 | 可选站点显示名（去控制字符、≤ 40 字符），由 `/probe`、`/admin/list` 返回并展示在门禁页与 App；留空回退为主机名 |
 
 ### 2.2 Fail-Closed 故障响应矩阵
 
@@ -100,6 +101,7 @@ scanlatch-v1
   - `admin_list`（管理员拉取待审/已授权/审计列表）
   - `admin_decide`（管理员批准/拒绝/拉黑待审申请）
   - `admin_revoke`（管理员吊销/续期已授权设备）
+  - `admin_purge`（管理员删除站点：全站授权、申请与在线会话一次性撤销）
 - **时效与重放**：`exp_ms` 距服务器当前时间不得超过 `60,000 ms`（允许 ±15s 时钟偏移，App 以接口响应的 `serverNow` 校准）。
   - `login_approve` 依赖 `sid` 在 D1 中原子一次性消费 + `nonce` 唯一性；
   - `access_apply` / `admin_*` 必须将 `(origin, nonce)` 写入 `__scanlatch_nonces` 原子防重放。
@@ -218,7 +220,7 @@ CREATE INDEX IF NOT EXISTS idx_sl_nonce_exp ON __scanlatch_nonces (origin, expir
 CREATE TABLE IF NOT EXISTS __scanlatch_audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   origin TEXT NOT NULL,
-  event_type TEXT NOT NULL,          -- challenge_issued | approval_submitted | access_applied | grant_decided | session_issued | session_revoked
+  event_type TEXT NOT NULL,          -- challenge_issued | approval_submitted | access_applied | grant_decided | session_issued | session_revoked | site_purged
   actor_id TEXT NOT NULL,
   target_id TEXT NOT NULL DEFAULT '',
   detail_json TEXT NOT NULL DEFAULT '{}',
@@ -281,6 +283,7 @@ CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created
 | `/__scanlatch/admin/list` | `POST` | Android App | 验证管理员 `kid` + `action=admin_list` + `nonce` → 返回待审列表、已授权列表与近期审计摘要 |
 | `/__scanlatch/admin/decide` | `POST` | Android App | 验证管理员 `kid` + `action=admin_decide`（绑定 `target_device_id`、`decision`、`grant_exp`）+ `nonce` → 单 `batch()` 条件更新待审状态、写/更新 `grants` 并记审计 |
 | `/__scanlatch/admin/revoke` | `POST` | Android App | 验证管理员 `kid` + `action=admin_revoke`（绑定 `target_device_id`）+ `nonce` → 单 `batch()` 吊销 `grant`、递增 `grant_version`、立刻吊销关联 `sessions` 并记审计 |
+| `/__scanlatch/admin/purge` | `POST` | Android App | 验证管理员 `kid` + `action=admin_purge` + `nonce` → 单 `batch()` 将该 `origin` 下所有 `grants` 置 `revoked` 并 `grant_version+1`、`pending`/`approved` 的 `requests` 置 `revoked`、全部未吊销 `sessions` 写 `revoked_at = now`，并记 `site_purged` 审计 |
 
 ---
 
@@ -290,16 +293,17 @@ CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created
 
 - **密钥存储**：所有私钥生成并锁死在 Android Keystore（`ECDSA P-256`、`setIsStrongBoxBacked` 优先回退 TEE、`allowBackup="false"` 禁止云备份）。
 - **Keystore 异常恢复分支**：所有签名操作强制捕获 `KeyPermanentlyInvalidatedException`（如系统新增/删除生物识别导致密钥失效）及密钥丢失异常，进入明确的 UI 恢复引导（重新生成密钥并提示管理员更新 `SCANLATCH_ADMIN_KEYS` 或成员重新申请），严禁静默崩溃或自动降级。
-- **高危操作生物识别**：批准登录（可选开关，建议默认开启）、批准永久授权、吊销/拉黑设备、生成/重置管理员密钥，均通过 `BiometricPrompt` 解锁 Keystore 私钥。
+- **App 级解锁锁屏 + 写操作强认证**：冷启动或 `onStop` 后回前台需 `BiometricPrompt` 解锁一次；站点密钥保留 StrongBox/TEE 硬件保护但不再启用 per-use `setUserAuthenticationRequired(true)`，解锁后的只读拉取（`/admin/list`、待审红点、Tab 切换）不弹窗；所有写操作（`/approve`、`/admin/decide`、`/admin/revoke`、`/admin/purge`、生成/重置管理员密钥、TOFU `/apply`）仍强制 `BiometricPrompt`。
 - **防备注注入**：申请人备注长度限制 `<= 100` 字符、剥离换行与控制字符，App 内一律纯文本渲染，并在显著位置并列展示 **设备短指纹**（如 `A3F9-8C21`）。
 
 ### 6.2 页面与交互闭环
 
 1. **首页（站点卡片墙）**：
-   - 列出已管理的站点（管理员角色）与已绑定站点（成员角色），显示域名、角色标签、待审红点角标（进入页面或下拉刷新时拉取各管理站点 `/admin/list` 计数，零 FCM 依赖）。
+   - 列出已管理的站点（管理员角色）与已绑定站点（成员角色），显示站点名（用户自定义名 > `SCANLATCH_SITE_NAME` > 主机名）与完整 `origin`（`maxLines = 1` + `basicMarquee`）、角色标签、待审红点角标（进入页面或下拉刷新时拉取各管理站点 `/admin/list` 计数，零 FCM 依赖）。
+   - 成员角色站点支持「移除站点」（确认后删除本机记录与该站密钥）。
    - 顶部常驻 **「扫一扫」** 主按钮与 **「＋ 添加站点」** 入口。
 2. **添加站点（管理员设防流）**：
-   - 输入站点地址 → 自动规范化 `origin` → 生成该站专属 P-256 密钥对 + `kid` → 展示一键复制面板：`SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、以及一次性生成的 `SCANLATCH_SESSION_SECRET`（复制后 App 本地不留存）。
+   - 输入站点地址 + 可选站点名称 → 自动规范化 `origin` → 生成该站专属 P-256 密钥对 + `kid` → 展示一键复制面板：`SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、以及一次性生成的 `SCANLATCH_SESSION_SECRET`（复制后 App 本地不留存）。
 3. **扫码智能分流**：
    - 解析二维码 JSON 并规范化 `origin`，调用 `/__scanlatch/probe` 获取上下文。
    - **已绑定管理员 / 已获批成员**：弹出审批确认页，大字显示 **完整域名（含 Punycode）、4 位核对码、请求方 IP 归属地与浏览器 UA**，确认后签名提交 `/approve`。
@@ -307,6 +311,7 @@ CREATE INDEX IF NOT EXISTS idx_sl_audit_ts ON __scanlatch_audit (origin, created
      - 若站点为 `single` 模式 → 直接提示“该站点仅限管理员访问，已拒绝”。
      - 若站点为 `multi` 模式 → 进入 **首次信任（TOFU）确认页**，醒目展示完整域名与形近字风险提示、展示本机短指纹，用户填写备注并确认后签名提交 `/apply`。
 4. **站点管理后台（管理员视图）**：
+   - 顶部显示站点名与完整 `origin`（横向跑马灯），支持「重命名站点」与危险红字「删除站点」：第一次确认弹窗 → 第二次生物识别 → `POST /__scanlatch/admin/purge` 成功后删除本机 Keystore 私钥与 `SiteStore` 记录；站点不可达时可选择「仅删除本机记录」。
    - **待审批 Tab**：查看申请人备注、短指纹、IP、申请时间 → 批准（选择 `1 小时` / `24 小时` / `7 天` / `30 天` / `永久`）、拒绝或拉黑。
    - **已授权 Tab**：查看成员列表、剩余有效期 → 支持续期或一键即时吊销。
    - **审计 Tab**：只读查看近期登录、审批与吊销记录。

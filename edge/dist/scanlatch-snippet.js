@@ -594,6 +594,7 @@ const __m2 = (() => {
 const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
 const DEFAULT_SESSION_TTL = 86400;
 const MAX_SESSION_TTL = 604800;
+const MAX_SITE_NAME_CHARS = 40;
 
 class ConfigError extends Error {
   constructor(code) {
@@ -628,6 +629,19 @@ function parseSessionTtl(raw) {
   return Math.min(parsed, MAX_SESSION_TTL);
 }
 
+/**
+ * SCANLATCH_SITE_NAME is optional and purely cosmetic: strip control chars,
+ * collapse whitespace and cap at 40 characters. Anything non-string is ignored.
+ */
+function parseSiteName(raw) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(cleaned).slice(0, MAX_SITE_NAME_CHARS).join("");
+}
+
 async function loadConfig(env) {
   const source = env && typeof env === "object" ? env : {};
 
@@ -660,6 +674,7 @@ async function loadConfig(env) {
   const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
   const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
 
   return Object.freeze({
     origin,
@@ -674,6 +689,7 @@ async function loadConfig(env) {
     sessionTtlSeconds: ttlSeconds,
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,
+    siteName,
   });
 }
 
@@ -1340,6 +1356,50 @@ function createRepository(rawDb, origin) {
       return batch([s1, s2, s3]);
     },
 
+    /**
+     * Site-wide purge: revoke every grant (version+1), close pending/approved
+     * requests, kill every live browser session and record a single audit row
+     * in one atomic batch together with the nonce consumption.
+     */
+    adminPurge(params) {
+      const sGrants = stmt(
+        db,
+        `UPDATE __scanlatch_grants
+         SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
+         WHERE origin = ?`,
+        params.now, origin,
+      );
+      const sRequests = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND status IN ('pending', 'approved')`,
+        params.now, origin,
+      );
+      const sSessions = stmt(
+        db,
+        `UPDATE __scanlatch_sessions
+         SET revoked_at = ?
+         WHERE origin = ? AND revoked_at IS NULL`,
+        params.now, origin,
+      );
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         VALUES (?, 'site_purged', ?, ?, ?, ?, ?)`,
+        origin, params.actorId, origin,
+        JSON.stringify({ reason: "admin_purge", grants: "all_revoked", sessions: "all_revoked" }),
+        params.clientIp, params.now,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sGrants, sRequests, sSessions, sAudit, sNonce]);
+    },
+
     /* ---------------------------- async cleanup ----------------------------- */
 
     cleanupExpired(now) {
@@ -1507,7 +1567,7 @@ body{margin:0;padding:28px 16px 40px;font-family:"Segoe UI",system-ui,-apple-sys
   radial-gradient(760px 420px at 100% 0%,rgba(0,190,254,.12),transparent 56%),
   linear-gradient(160deg,var(--bg),var(--bg2));display:flex;align-items:flex-start;justify-content:center}
 .shell{width:100%;max-width:472px}
-.brandline{display:flex;align-items:center;justify-content:space-between;margin:0 4px 14px;color:var(--muted);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
+.brandline{display:flex;align-items:center;justify-content:center;margin:0 4px 10px}
 .brandmark{display:inline-flex;align-items:center;gap:9px;font-weight:700;color:var(--text);letter-spacing:.04em;text-transform:none;font-size:14px}
 .brandlogo{display:block;width:30px;height:30px;flex:0 0 30px;filter:drop-shadow(0 5px 12px rgba(1,87,247,.28))}
 .sl-c1{fill:var(--accent-2)}
@@ -1518,12 +1578,7 @@ body{margin:0;padding:28px 16px 40px;font-family:"Segoe UI",system-ui,-apple-sys
 .card{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--border);border-radius:26px;
   padding:26px 24px 22px;box-shadow:var(--shadow);position:relative;overflow:hidden}
 .card:before{content:"";position:absolute;inset:0 0 auto;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);opacity:.8}
-.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--accent-strong);background:var(--soft);
-  border:1px solid var(--border);border-radius:999px;padding:6px 11px;font-weight:600;letter-spacing:.04em}
-.eyebrow .dot{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px var(--soft)}
-h1{font-size:27px;line-height:1.18;margin:16px 0 8px;letter-spacing:-.02em;font-weight:800}
-h1 small{display:block;font-size:13px;letter-spacing:.16em;color:var(--accent-strong);font-weight:700;margin-top:6px;text-transform:uppercase}
-.sub{margin:0 0 20px;color:var(--muted);font-size:14px;line-height:1.7}
+.sitename{font-size:17px;font-weight:800;color:var(--text);text-align:center;margin:0 4px 12px;line-height:1.35;overflow-wrap:anywhere}
 .panel{animation:rise .25s ease both}
 .hidden{display:none !important}
 @keyframes rise{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
@@ -1538,8 +1593,6 @@ h1 small{display:block;font-size:13px;letter-spacing:.16em;color:var(--accent-st
 .codewrap{text-align:center}
 .codelabel{font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);margin-bottom:3px}
 .code{font-family:"Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums;font-size:38px;line-height:1.05;font-weight:800;letter-spacing:.12em;color:var(--accent-strong)}
-.domain{margin-top:8px;font-size:13px;color:var(--muted);word-break:break-all}
-.domain b{color:var(--text);font-weight:700}
 .statusrow{display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px;color:var(--muted);margin-top:4px}
 .spinner{width:14px;height:14px;border-radius:50%;border:2px solid var(--border);border-top-color:var(--accent);animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -1558,42 +1611,32 @@ button:disabled{opacity:.55;cursor:default}
 .bigicon.warn{background:var(--danger-soft);color:var(--danger);border:1px solid rgba(255,143,163,.3)}
 .panel h2{font-size:20px;margin:0 0 7px}
 .panel p{margin:0;color:var(--muted);font-size:14px;line-height:1.7}
-.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:20px;padding-top:18px;border-top:1px dashed var(--border)}
-.step{background:var(--card2);border:1px solid var(--border);border-radius:14px;padding:10px 9px;font-size:11px;color:var(--muted);line-height:1.5}
-.step b{display:block;color:var(--text);font-size:12px;margin-bottom:3px}
-.foot{margin:14px 6px 0;color:var(--muted);font-size:11px;line-height:1.65;text-align:center}
 .errbox{background:var(--danger-soft);border:1px solid rgba(255,143,163,.32);color:var(--danger);border-radius:14px;padding:12px 14px;font-size:13px;line-height:1.6;margin-top:14px;word-break:break-word}
-.codehint{font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;opacity:.9}
-@media (max-width:400px){.card{padding:22px 17px 18px;border-radius:22px}.qrframe canvas{width:210px;height:210px}.code{font-size:34px}h1{font-size:24px}}
+@media (max-width:400px){.card{padding:22px 17px 18px;border-radius:22px}.qrframe canvas{width:210px;height:210px}.code{font-size:34px}}
 @media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important}}
 </style>
 </head>
 <body>
 <div class="shell">
-  <div class="brandline"><span class="brandmark">${MARK_SVG}扫闩 ScanLatch</span><span>Zero-password gate</span></div>
+  <div class="brandline"><span class="brandmark">${MARK_SVG}扫闩 ScanLatch</span></div>
+  <div id="site-name" class="sitename"></div>
   <main class="card">
-    <span class="eyebrow"><span class="dot"></span>一次性浏览器访问请求</span>
-    <h1>用手机扫一扫<small>One scan, one latch</small></h1>
-    <p class="sub">此浏览器尚未获得访问授权。请用已绑定的扫闩 App 扫描下方二维码，核对域名与 4 位代码后批准。</p>
-
     <section id="panel-loading" class="panel center">
       <div class="bigicon ok" aria-hidden="true"><span class="spinner" style="width:26px;height:26px;border-width:3px"></span></div>
       <h2>正在准备二维码</h2>
-      <p>正在为当前浏览器创建一次性绑定…</p>
     </section>
 
     <section id="panel-qr" class="panel hidden">
       <div class="qrstage">
-        <div class="qrframe" aria-label="扫码登录二维码">
+        <div class="qrframe" aria-label="扫码二维码">
           <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
-          <canvas id="qr-canvas" width="236" height="236" role="img" aria-label="包含本站一次性登录请求的二维码"></canvas>
+          <canvas id="qr-canvas" width="236" height="236" role="img" aria-label="扫码二维码"></canvas>
         </div>
         <div class="codewrap">
-          <div class="codelabel">核对代码 · 请与手机屏幕逐位比对</div>
+          <div class="codelabel">核对码</div>
           <div id="verify-code" class="code">--</div>
-          <div class="domain">受保护站点：<b id="origin-text">—</b></div>
         </div>
-        <div class="statusrow" aria-live="polite"><span class="spinner" id="wait-spinner"></span><span id="status-text">等待手机扫码批准</span><span>·</span><span id="timer" class="timer">02:00</span></div>
+        <div class="statusrow" aria-live="polite"><span class="spinner" id="wait-spinner"></span><span id="status-text">请使用扫闩 App 扫码</span><span>·</span><span id="timer" class="timer">02:00</span></div>
       </div>
       <div class="actions"><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
     </section>
@@ -1601,7 +1644,6 @@ button:disabled{opacity:.55;cursor:default}
     <section id="panel-success" class="panel center hidden" aria-live="assertive">
       <div class="bigicon ok" aria-hidden="true">✓</div>
       <h2>已放行，正在进入</h2>
-      <p>本次浏览器会话已与批准设备绑定，正在跳转到受保护页面…</p>
     </section>
 
     <section id="panel-error" class="panel center hidden" aria-live="assertive">
@@ -1611,14 +1653,7 @@ button:disabled{opacity:.55;cursor:default}
       <div id="error-extra" class="errbox hidden"></div>
       <div class="actions"><button id="btn-retry" class="btn-primary" type="button">重新获取二维码</button></div>
     </section>
-
-    <div class="steps">
-      <div class="step"><b>1 · 扫码</b>用扫闩 App 扫描二维码</div>
-      <div class="step"><b>2 · 核对</b>域名与 4 位代码必须一致</div>
-      <div class="step"><b>3 · 批准</b>手机确认后此浏览器自动放行</div>
-    </div>
   </main>
-  <p class="foot">二维码 120 秒内有效且仅能使用一次。扫闩不会向此页面索取密码、验证码或安装任何外部脚本。</p>
 </div>
 <script>
 /*
@@ -2465,6 +2500,7 @@ var qrcodegen;
   "use strict";
   var ORIGIN = __ORIGIN_JSON__;
   var NEXT = __NEXT_JSON__;
+  var SITE_NAME = __SITE_NAME_JSON__;
   var sid = "";
   var state = "idle";
   var expiresAt = 0;
@@ -2496,22 +2532,22 @@ var qrcodegen;
   function apiMessage(status, data){
     var code = (data && data.error) || "request_failed";
     if(code === "rate_limited"){
-      return ["请求过于频繁", "当前 IP 的登录请求过多，请稍候再试。"];
+      return ["请求过于频繁", "请稍候再试。"];
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
        code === "db_unavailable" || code === "invalid_mode_config"){
-      return ["站点门禁尚未就绪", "管理员需要检查 Cloudflare 环境变量与 D1 绑定（" + code + "）。"];
+      return ["站点门禁未就绪", "错误码：" + code];
     }
     if(code === "origin_mismatch"){
-      return ["域名不匹配", "请通过受保护站点的正式域名访问，不要使用预览域名或 workers.dev 地址。"];
+      return ["域名不匹配", "请使用正式域名访问。"];
     }
     if(code === "browser_binding_mismatch"){
-      return ["浏览器绑定失效", "请刷新二维码并使用同一浏览器重新扫码。"];
+      return ["浏览器绑定失效", "请刷新二维码。"];
     }
     if(code === "challenge_expired"){
-      return ["二维码已失效", "二维码仅能使用一次，请刷新后重新扫描。"];
+      return ["二维码已过期", "请点击刷新。"];
     }
-    return ["无法继续", "请求失败（" + code + "），请稍后重试。"];
+    return ["无法继续", "请求失败（" + code + "）"];
   }
   function showError(title, detail, extra, canRetry){
     state = "error";
@@ -2590,7 +2626,7 @@ var qrcodegen;
     if(left <= 0 && state === "waiting"){
       state = "expired";
       if(pollTimer){ clearTimeout(pollTimer); pollTimer = null; }
-      el("status-text").textContent = "二维码已过期，请刷新";
+      el("status-text").textContent = "二维码已过期，点击刷新";
       el("wait-spinner").classList.add("hidden");
       el("btn-refresh").classList.remove("hidden");
     }
@@ -2598,7 +2634,7 @@ var qrcodegen;
   function startWaiting(){
     state = "waiting";
     el("wait-spinner").classList.remove("hidden");
-    el("status-text").textContent = "等待手机扫码批准";
+    el("status-text").textContent = "请使用扫闩 App 扫码";
     el("btn-refresh").classList.add("hidden");
     updateCountdown();
     countdownTimer = setInterval(updateCountdown, 250);
@@ -2626,12 +2662,11 @@ var qrcodegen;
       expiresAt = data.exp;
       if(data.next){ NEXT = data.next; }
       el("verify-code").textContent = data.verify_code || "--";
-      el("origin-text").textContent = (data.qr && data.qr.origin) || ORIGIN;
       renderQr(JSON.stringify(data.qr));
       show("panel-qr");
       startWaiting();
     } catch(err){
-      showError("无法连接站点", "网络请求失败，请检查连接后重试。", "", true);
+      showError("无法连接站点", "请检查网络后重试。", "", true);
     }
   }
   async function poll(){
@@ -2662,7 +2697,7 @@ var qrcodegen;
         if(state === "waiting"){
           state = "expired";
           stopTimers();
-          el("status-text").textContent = res.status === 410 ? "二维码已过期，请刷新" : "浏览器绑定不一致，请刷新";
+          el("status-text").textContent = res.status === 410 ? "二维码已过期，点击刷新" : "浏览器绑定失效，请刷新";
           el("wait-spinner").classList.add("hidden");
           el("btn-refresh").classList.remove("hidden");
           if(res.status === 403){
@@ -2690,6 +2725,12 @@ var qrcodegen;
 
   el("btn-refresh").addEventListener("click", refreshQr);
   el("btn-retry").addEventListener("click", refreshQr);
+  // Site label: configured SCANLATCH_SITE_NAME, otherwise the bare host name.
+  var siteLabel = "";
+  if(typeof SITE_NAME === "string" && SITE_NAME.trim()){ siteLabel = SITE_NAME.trim(); }
+  else { try { siteLabel = new URL(ORIGIN).host; } catch(e){ siteLabel = ORIGIN; } }
+  el("site-name").textContent = siteLabel;
+  if(siteLabel){ document.title = siteLabel + " · 扫闩 ScanLatch"; }
   // The initial GET did not write D1; POST creates the bound challenge now.
   refreshQr();
 })();
@@ -2697,10 +2738,11 @@ var qrcodegen;
 </body>
 </html>`;
 
-function renderScannerPage({ origin, next = "/" }) {
+function renderScannerPage({ origin, next = "/", siteName = "" }) {
   return HTML_HEAD
     .replace("__ORIGIN_JSON__", scriptJson(origin))
-    .replace("__NEXT_JSON__", scriptJson(next));
+    .replace("__NEXT_JSON__", scriptJson(next))
+    .replace("__SITE_NAME_JSON__", scriptJson(typeof siteName === "string" ? siteName : ""));
 }
 return { renderScannerPage };
 })();
@@ -2883,6 +2925,7 @@ const __m7 = (() => {
  *   - admin_decide: target_device_id, decision (approve|reject|block), optional grant_exp_ms
  *   - admin_revoke: target_device_id, decision (revoke|renew; omitted = revoke),
  *                   grant_exp_ms (renew only)
+ *   - admin_purge: no extra fields (site-wide revoke: grants, requests, sessions)
  */
 
 
@@ -3106,7 +3149,12 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
 
   let key;
   let signer;
-  if (action === "admin_list" || action === "admin_decide" || action === "admin_revoke") {
+  if (
+    action === "admin_list" ||
+    action === "admin_decide" ||
+    action === "admin_revoke" ||
+    action === "admin_purge"
+  ) {
     const admin = config.adminKeysMap.get(actorId);
     if (!admin) throw new ApiError(401, "invalid_signature");
     key = admin.key;
@@ -3186,7 +3234,7 @@ async function handleLogin(request, config) {
   }
   const url = new URL(request.url);
   const safeNext = sanitizeNext(url.searchParams.get("next"), config.origin);
-  return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext }));
+  return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext, siteName: config.siteName }));
 }
 
 async function handleChallenge(request, config, ctx, repo) {
@@ -3404,6 +3452,7 @@ async function handleProbe(request, config, repo) {
   return jsonResponse({
     ok: true,
     origin: config.origin,
+    site_name: config.siteName,
     sid: challenge.sid,
     verify_code: challenge.verify_code,
     client_ip: challenge.client_ip,
@@ -3616,6 +3665,7 @@ async function handleAdminList(request, config, ctx, repo) {
   return jsonResponse({
     ok: true,
     origin: config.origin,
+    site_name: config.siteName,
     mode: config.mode,
     serverNow: now,
     pending: pendingRows.map((row) => ({
@@ -3790,6 +3840,43 @@ async function handleAdminRevoke(request, config, repo) {
   });
 }
 
+/**
+ * Site-wide purge: revoke all grants (+grant_version), close pending/approved
+ * requests, revoke every live browser session and write a `site_purged` audit
+ * row — all in one D1 batch() with the nonce consumption.
+ */
+async function handleAdminPurge(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: "admin_purge",
+    apiPath: "/__scanlatch/admin/purge",
+    fields: {},
+    now,
+  });
+
+  await runBatch(repo.adminPurge({
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+
+  return jsonResponse({
+    ok: true,
+    action: "purge",
+    origin: config.origin,
+    serverNow: now,
+  });
+}
+
 async function handleLogout(request, config, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
@@ -3838,6 +3925,8 @@ async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminDecide(request, config, repo);
       case "/__scanlatch/admin/revoke":
         return await handleAdminRevoke(request, config, repo);
+      case "/__scanlatch/admin/purge":
+        return await handleAdminPurge(request, config, repo);
       case "/__scanlatch/logout":
         return await handleLogout(request, config, repo);
       default:
@@ -4028,7 +4117,7 @@ async function dispatch(request, env, ctx, handler, next) {
       !request.headers.get("Upgrade")
     ) {
       const safeNext = sanitizeNext(`${rawPath}${url.search}`, config.origin);
-      return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext }));
+      return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext, siteName: config.siteName }));
     }
 
     return authRequiredResponse();

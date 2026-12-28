@@ -9,8 +9,10 @@ import android.os.PersistableBundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
@@ -69,6 +72,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,10 +86,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.scanlatch.app.R
 import com.scanlatch.app.data.AdminListData
@@ -124,6 +130,59 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
 
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     var scannerOpen by remember { mutableStateOf(false) }
+    // App-level lock: locked on cold start and after every ON_STOP; one
+    // BiometricPrompt unlocks the app. While unlocked, read calls (admin list,
+    // badge refresh, tab loads) never prompt — only write actions do.
+    var locked by rememberSaveable { mutableStateOf(true) }
+    var unlocking by remember { mutableStateOf(false) }
+    var autoPromptBlocked by remember { mutableStateOf(false) }
+
+    val requestUnlock: () -> Unit = {
+        if (!unlocking) {
+            if (!BiometricGate.isAvailable(activity)) {
+                locked = false
+                viewModel.setNotice("本机未设置锁屏或生物识别，未启用应用锁")
+            } else {
+                unlocking = true
+                BiometricGate.authenticate(
+                    activity = activity,
+                    title = "解锁扫闩",
+                    subtitle = "验证身份后进入应用",
+                    onSuccess = {
+                        unlocking = false
+                        autoPromptBlocked = false
+                        locked = false
+                    },
+                    onError = { message ->
+                        unlocking = false
+                        autoPromptBlocked = true
+                        if (message != "已取消身份验证") viewModel.setNotice(message)
+                    },
+                )
+            }
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    // BiometricPrompt's own system UI may fire ON_STOP while a prompt is in flight.
+                    if (!unlocking) {
+                        locked = true
+                        autoPromptBlocked = false
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (locked && !unlocking && !autoPromptBlocked) requestUnlock()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     DisposableEffect(activity) {
         viewModel.attachActivity(activity)
@@ -143,7 +202,12 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
             .fillMaxSize()
             .background(colors.background),
     ) {
-        when {
+        if (locked) {
+            AppLockScreen(onUnlock = {
+                autoPromptBlocked = false
+                requestUnlock()
+            })
+        } else when {
             setup != null -> SetupPanelScreen(
                 setup = setup!!,
                 onDone = {
@@ -195,11 +259,12 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                 onAddSite = { screen = Screen.AddSite },
                 onOpenAdmin = { origin -> screen = Screen.AdminDetail(origin) },
                 onRefresh = { viewModel.refreshAdminBadges() },
+                onRemoveMember = { viewModel.removeMemberSite(it) },
             )
         }
     }
 
-    if (scannerOpen) {
+    if (scannerOpen && !locked) {
         QrScannerDialog(
             title = "扫描扫闩二维码",
             onDecoded = { raw ->
@@ -215,6 +280,37 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
     }
 }
 
+@Composable
+private fun AppLockScreen(onUnlock: () -> Unit) {
+    val colors = LocalScanLatchColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_brand_mark),
+            contentDescription = null,
+            modifier = Modifier.size(56.dp),
+        )
+        Spacer(Modifier.height(18.dp))
+        Text("已锁定", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+        Spacer(Modifier.height(18.dp))
+        Button(
+            onClick = onUnlock,
+            modifier = Modifier.height(52.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+        ) {
+            Icon(Icons.Outlined.Lock, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("生物识别解锁", fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeScreen(
@@ -226,11 +322,11 @@ private fun HomeScreen(
     onAddSite: () -> Unit,
     onOpenAdmin: (String) -> Unit,
     onRefresh: () -> Unit,
+    onRemoveMember: (String) -> Unit,
 ) {
     val colors = LocalScanLatchColors.current
-    // No auto-refresh on composition: admin keys are per-use biometric-bound, so
-    // refreshing here would pop one fingerprint prompt per admin site on cold start.
-    // Refresh happens only on an explicit user gesture (pull-to-refresh).
+    var memberRemoveTarget by remember { mutableStateOf<SiteRecord?>(null) }
+    // No auto-refresh on composition: refresh happens only on explicit user gestures.
     Scaffold(
         containerColor = colors.background,
         topBar = {
@@ -243,18 +339,11 @@ private fun HomeScreen(
                             modifier = Modifier.size(30.dp),
                         )
                         Spacer(Modifier.width(9.dp))
-                        Column {
-                            Text(
-                                text = "扫闩 ScanLatch",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = colors.textPrimary,
-                            )
-                            Text(
-                                text = "硬件密钥 · 纯二维码边缘门禁",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.textSecondary,
-                            )
-                        }
+                        Text(
+                            text = "扫闩 ScanLatch",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = colors.textPrimary,
+                        )
                     }
                 },
                 actions = {
@@ -341,29 +430,42 @@ private fun HomeScreen(
                         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 28.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        item {
-                            Text(
-                                text = "我的站点",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.textSecondary,
-                                modifier = Modifier.padding(bottom = 2.dp),
-                            )
-                        }
                         items(sites, key = { it.origin }) { site ->
-                            SiteCard(site = site, onOpenAdmin = onOpenAdmin)
-                        }
-                        item {
-                            Text(
-                                text = "下拉或点右上角刷新，才会逐个验证身份并重新拉取各管理站点的待审红点（冷启动不自动刷新，避免连环弹出生物识别）；站点元数据仅保存在本机 AES-GCM 加密存储中。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary,
-                                modifier = Modifier.padding(top = 6.dp),
+                            SiteCard(
+                                site = site,
+                                onOpenAdmin = onOpenAdmin,
+                                onAskRemove = { memberRemoveTarget = site },
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    memberRemoveTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { memberRemoveTarget = null },
+            title = { Text("移除站点") },
+            text = {
+                Text(
+                    "${resolveSiteName(target.origin, target)}\n${target.origin}\n将删除本机记录与该站密钥。",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        memberRemoveTarget = null
+                        onRemoveMember(target.origin)
+                    },
+                ) {
+                    Text("移除", color = colors.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { memberRemoveTarget = null }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -377,37 +479,27 @@ private fun EmptyHome() {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            modifier = Modifier
-                .size(76.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(colors.accentSoft),
-            contentAlignment = Alignment.Center,
-        ) {
-            Image(
-                painter = painterResource(R.drawable.ic_brand_mark),
-                contentDescription = null,
-                modifier = Modifier.size(44.dp),
-            )
-        }
-        Spacer(Modifier.height(18.dp))
-        Text("还没有站点", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "首次使用请点「添加站点」生成管理员密钥；若管理员已把本机设为成员，直接点「扫一扫」扫描网页二维码即可。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.textSecondary,
+        Image(
+            painter = painterResource(R.drawable.ic_brand_mark),
+            contentDescription = null,
+            modifier = Modifier.size(56.dp),
         )
+        Spacer(Modifier.height(14.dp))
+        Text("暂无站点，点右上角添加", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit) {
+private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit, onAskRemove: () -> Unit) {
     val colors = LocalScanLatchColors.current
+    val displayName = resolveSiteName(site.origin, site)
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = site.role == SiteRole.ADMIN) { onOpenAdmin(site.origin) },
+            .clickable {
+                if (site.role == SiteRole.ADMIN) onOpenAdmin(site.origin) else onAskRemove()
+            },
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = colors.card),
         border = BorderStroke(1.dp, colors.border),
@@ -416,11 +508,24 @@ private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit) {
             Row(verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = site.origin,
+                        text = displayName,
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                         color = colors.textPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .basicMarquee(),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = site.origin,
+                        style = MonoNumeric.copy(fontSize = 12.sp),
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .basicMarquee(),
                     )
                     Spacer(Modifier.height(5.dp))
                     Text(
@@ -452,7 +557,7 @@ private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit) {
                 if (site.role == SiteRole.MEMBER && site.pending) {
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "待管理员审批",
+                        text = "待审批",
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.warning,
                     )
@@ -463,6 +568,13 @@ private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit) {
                         imageVector = Icons.Outlined.ChevronRight,
                         contentDescription = "进入管理后台",
                         tint = colors.textSecondary,
+                    )
+                } else {
+                    Text(
+                        text = "移除",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.danger,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
@@ -495,6 +607,7 @@ private fun RoleBadge(role: SiteRole) {
 private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, onBack: () -> Unit) {
     val colors = LocalScanLatchColors.current
     var input by remember { mutableStateOf("") }
+    var nameInput by remember { mutableStateOf("") }
     val normalized = remember(input) { OriginNormalizer.normalize(input) }
     Scaffold(
         containerColor = colors.background,
@@ -517,47 +630,45 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 14.dp),
         ) {
-            Text("管理员设防", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "输入站点地址后，App 会在 Android Keystore 中生成该站专属的 ECDSA P-256 密钥对与 kid；私钥永不出设备。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.textSecondary,
-            )
-            Spacer(Modifier.height(22.dp))
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                label = { Text("站点地址（Origin）") },
+                label = { Text("站点地址") },
                 placeholder = { Text("https://panel.example.com") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = if (normalized != null) {
-                    "规范化结果：$normalized"
-                } else {
-                    "仅允许 https://；本地开发仅允许 http://127.0.0.1 与 http://localhost。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (normalized != null) colors.accent else colors.textSecondary,
+            if (input.isNotBlank() && normalized == null) {
+                Spacer(Modifier.height(6.dp))
+                Text("仅支持 https:// 站点地址", style = MaterialTheme.typography.bodySmall, color = colors.danger)
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = nameInput,
+                onValueChange = { nameInput = sanitizeSiteNameInput(it) },
+                label = { Text("站点名称（可选）") },
+                placeholder = { Text("例如：生产后台") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(22.dp))
             Button(
                 onClick = {
                     val origin = normalized ?: return@Button
-                    if (!BiometricGate.isBiometricAvailable(activity)) {
-                        viewModel.setNotice("本机未设置锁屏或强生物识别（指纹/面部），无法生成受生物识别保护的管理员密钥")
+                    if (!BiometricGate.isAvailable(activity)) {
+                        viewModel.setNotice("本机未设置锁屏或生物识别，无法生成管理员密钥")
                         return@Button
                     }
+                    val siteLabel = nameInput.ifBlank { originHost(origin) }
                     BiometricGate.authenticate(
                         activity = activity,
                         title = "生成管理员密钥",
-                        subtitle = "验证身份后将在安全硬件中生成新的 P-256 密钥",
-                        onSuccess = { viewModel.addAdminSite(origin) },
+                        subtitle = biometricSubtitle("生成管理员密钥", siteLabel),
+                        onSuccess = { viewModel.addAdminSite(origin, nameInput) },
                         onError = { viewModel.setNotice(it) },
                     )
                 },
@@ -573,7 +684,7 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
             ) {
                 Icon(Icons.Outlined.Lock, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("验证身份并生成密钥", fontWeight = FontWeight.Bold)
+                Text("生成管理员密钥", fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(12.dp))
             OutlinedButton(
@@ -584,12 +695,6 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
             ) {
                 Text("取消")
             }
-            Spacer(Modifier.height(18.dp))
-            Text(
-                text = "提示：生成后请立即复制 SCANLATCH_ADMIN_KEYS、SCANLATCH_SESSION_SECRET 到 Cloudflare；会话密钥只显示一次。",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary,
-            )
         }
     }
 }
@@ -625,17 +730,11 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
             Text("一次性配置材料", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "请逐项复制到 Cloudflare 的环境变量与 Secrets。SCANLATCH_SESSION_SECRET 由本机一次性生成，显示后不落盘；离开此页将无法再次查看。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.textSecondary,
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "站点：${setup.origin}\n短指纹：${setup.fingerprint}\nkid：${setup.kid}",
+                text = "复制到 Cloudflare。SCANLATCH_SESSION_SECRET 仅显示一次。",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
             CopyBlock("SCANLATCH_ORIGIN", setup.origin)
             CopyBlock("SCANLATCH_ADMIN_KEYS", setup.adminKeysLine)
             CopyBlock("SCANLATCH_SESSION_SECRET（仅显示一次）", setup.sessionSecret)
@@ -646,7 +745,7 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
                 border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.3f)),
             ) {
                 Text(
-                    text = "安全提醒：不要把 SCANLATCH_SESSION_SECRET 或管理员私钥发给任何人。Cloudflare 绑定 D1 时请勿开启读副本。",
+                    text = "请勿泄露 SESSION_SECRET；D1 请勿开启读副本。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.danger,
                     modifier = Modifier.padding(14.dp),
@@ -661,16 +760,16 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
             ) {
-                Text("我已妥善保存，完成", fontWeight = FontWeight.Bold)
+                Text("已保存，完成", fontWeight = FontWeight.Bold)
             }
         }
     }
     if (confirmExit) {
         AlertDialog(
             onDismissRequest = { confirmExit = false },
-            title = { Text("确认关闭配置面板？") },
+            title = { Text("关闭配置面板？") },
             text = {
-                Text("SCANLATCH_SESSION_SECRET 是仅显示一次的一次性密钥，关闭后无法在本机再次查看。请确认已把 SCANLATCH_ORIGIN、SCANLATCH_ADMIN_KEYS 与该密钥保存到 Cloudflare。")
+                Text("SCANLATCH_SESSION_SECRET 仅显示一次，关闭后无法再次查看。")
             },
             confirmButton = {
                 TextButton(
@@ -785,21 +884,25 @@ private fun RecoveryScreen(
             Spacer(Modifier.height(20.dp))
 
             if (recovery.role == SiteRole.ADMIN) {
-                RecoveryStep("1", "点下方按钮重新生成该站点的 P-256 管理员密钥（新 kid）。")
-                RecoveryStep("2", "在 Cloudflare 用新公钥替换 SCANLATCH_ADMIN_KEYS。")
-                RecoveryStep("3", "同时轮换 SCANLATCH_SESSION_SECRET，立即作废旧手机签发的全部浏览器会话。")
-                RecoveryStep("4", "返回管理后台，核查已授权成员并吊销可疑设备。")
+                Text(
+                    text = "重置后请更新 SCANLATCH_ADMIN_KEYS 并轮换 SCANLATCH_SESSION_SECRET。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = {
-                        if (!BiometricGate.isBiometricAvailable(activity)) {
-                            viewModel.setNotice("本机未设置锁屏或强生物识别（指纹/面部），无法重置受生物识别保护的管理员密钥")
+                        if (!BiometricGate.isAvailable(activity)) {
+                            viewModel.setNotice("本机未设置锁屏或生物识别，无法重置管理员密钥")
                             return@Button
                         }
                         BiometricGate.authenticate(
                             activity = activity,
                             title = "重置管理员密钥",
-                            subtitle = "验证身份后生成新的硬件密钥；旧公钥将立即失效",
+                            subtitle = biometricSubtitle(
+                                "重置管理员密钥",
+                                resolveSiteName(recovery.origin, viewModel.sites.value.firstOrNull { it.origin == recovery.origin }),
+                            ),
                             onSuccess = { viewModel.resetAdminKey(recovery.origin) },
                             onError = { viewModel.setNotice(it) },
                         )
@@ -815,9 +918,11 @@ private fun RecoveryScreen(
                     Text("重新生成管理员密钥", fontWeight = FontWeight.Bold)
                 }
             } else {
-                RecoveryStep("1", "移除本机已失效的成员站点绑定。")
-                RecoveryStep("2", "重新扫描站点网页二维码，走首次信任（TOFU）流程提交新申请。")
-                RecoveryStep("3", "管理员核对新的设备短指纹后批准，即可继续使用。")
+                Text(
+                    text = "移除后重新扫码提交申请。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = {
@@ -830,7 +935,7 @@ private fun RecoveryScreen(
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                 ) {
-                    Text("移除失效站点并重新扫码", fontWeight = FontWeight.Bold)
+                    Text("移除站点", fontWeight = FontWeight.Bold)
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -846,28 +951,7 @@ private fun RecoveryScreen(
     }
 }
 
-@Composable
-private fun RecoveryStep(number: String, text: String) {
-    val colors = LocalScanLatchColors.current
-    Row(
-        modifier = Modifier.padding(vertical = 5.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(24.dp)
-                .clip(CircleShape)
-                .background(colors.accentSoft),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(number, style = MaterialTheme.typography.labelMedium, color = colors.accent, fontWeight = FontWeight.Bold)
-        }
-        Spacer(Modifier.width(10.dp))
-        Text(text, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun AdminSiteScreen(
     origin: String,
@@ -881,12 +965,39 @@ private fun AdminSiteScreen(
     val loading by viewModel.adminLoading.collectAsStateWithLifecycle()
     val error by viewModel.adminError.collectAsStateWithLifecycle()
     val site = sites.firstOrNull { it.origin == origin }
+    val siteName = resolveSiteName(origin, site, data?.siteName ?: "")
     var tab by remember(origin) { mutableStateOf(0) }
     var approveTarget by remember { mutableStateOf<PendingRequest?>(null) }
     var renewTarget by remember { mutableStateOf<GrantInfo?>(null) }
     var revokeTarget by remember { mutableStateOf<GrantInfo?>(null) }
+    var renameOpen by remember { mutableStateOf(false) }
+    var confirmPurge by remember { mutableStateOf(false) }
+    var unreachableReason by remember { mutableStateOf<String?>(null) }
+    var purging by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(origin) { viewModel.loadAdminData(origin) }
+
+    fun runPurge() {
+        if (purging) return
+        purging = true
+        scope.launch {
+            when (val result = viewModel.purgeAdminSite(origin)) {
+                is PurgeResult.Purged -> {
+                    purging = false
+                    onBack()
+                }
+                is PurgeResult.Unreachable -> {
+                    purging = false
+                    unreachableReason = result.message
+                }
+                is PurgeResult.Failed -> {
+                    purging = false
+                    viewModel.setNotice(result.message)
+                }
+            }
+        }
+    }
 
     Scaffold(
         containerColor = colors.background,
@@ -895,18 +1006,22 @@ private fun AdminSiteScreen(
                 title = {
                     Column {
                         Text(
-                            text = origin,
+                            text = siteName,
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.textPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .basicMarquee(),
                         )
                         Text(
-                            text = "管理员后台 · ${site?.kid ?: ""}",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = origin,
+                            style = MonoNumeric.copy(fontSize = 11.sp),
                             color = colors.textSecondary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .basicMarquee(),
                         )
                     }
                 },
@@ -916,6 +1031,9 @@ private fun AdminSiteScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { renameOpen = true }) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "重命名站点", tint = colors.textPrimary)
+                    }
                     IconButton(onClick = { viewModel.loadAdminData(origin) }) {
                         Icon(Icons.Outlined.Refresh, contentDescription = "刷新", tint = colors.textPrimary)
                     }
@@ -966,63 +1084,83 @@ private fun AdminSiteScreen(
                 }
             }
 
-            when {
-                data == null && loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = colors.accent)
-                }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when {
+                    data == null && loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = colors.accent)
+                    }
 
-                data == null -> Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(28.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text("暂时无法读取后台数据", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = error ?: "请检查网络后重试。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textSecondary,
+                    data == null -> Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(28.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text("无法读取后台数据", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = error ?: "请检查网络。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textSecondary,
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Button(onClick = { viewModel.loadAdminData(origin) }) { Text("重试") }
+                    }
+
+                    tab == 0 -> PendingTab(
+                        data = data,
+                        onApprove = { approveTarget = it },
+                        onReject = { target ->
+                            gatedAdminAction(activity, viewModel, origin, "拒绝申请") {
+                                viewModel.decide(origin, target.deviceId, "reject", null)
+                            }
+                        },
+                        onBlock = { target ->
+                            gatedAdminAction(activity, viewModel, origin, "拉黑设备") {
+                                viewModel.decide(origin, target.deviceId, "block", null)
+                            }
+                        },
                     )
-                    Spacer(Modifier.height(16.dp))
-                    Button(onClick = { viewModel.loadAdminData(origin) }) { Text("重试") }
+
+                    tab == 1 -> GrantsTab(
+                        data = data,
+                        now = viewModel.calibratedNow(),
+                        onRenew = { renewTarget = it },
+                        onRevoke = { revokeTarget = it },
+                    )
+
+                    else -> AuditTab(data)
                 }
+            }
 
-                tab == 0 -> PendingTab(
-                    data = data,
-                    onApprove = { approveTarget = it },
-                    onReject = { target ->
-                        gatedAdminAction(activity, viewModel, origin, "拒绝访问申请", "确认拒绝短指纹 ${target.fingerprint} 的申请") {
-                            viewModel.decide(origin, target.deviceId, "reject", null)
-                        }
-                    },
-                    onBlock = { target ->
-                        gatedAdminAction(activity, viewModel, origin, "拉黑访问申请", "确认拉黑短指纹 ${target.fingerprint}，并吊销其现有会话") {
-                            viewModel.decide(origin, target.deviceId, "block", null)
-                        }
-                    },
+            TextButton(
+                onClick = { confirmPurge = true },
+                enabled = !purging,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = if (purging) "删除中…" else "删除站点",
+                    color = colors.danger,
+                    fontWeight = FontWeight.Bold,
                 )
-
-                tab == 1 -> GrantsTab(
-                    data = data,
-                    now = viewModel.calibratedNow(),
-                    onRenew = { renewTarget = it },
-                    onRevoke = { revokeTarget = it },
-                )
-
-                else -> AuditTab(data)
             }
         }
     }
 
     approveTarget?.let { target ->
         DurationPickerDialog(
-            title = "批准访问 · 选择有效期",
+            title = "选择有效期",
             onDismiss = { approveTarget = null },
-            onSelect = { label, durationMs ->
+            onSelect = { _, durationMs ->
                 approveTarget = null
-                gatedAdminAction(activity, viewModel, origin, "批准访问申请", "确认批准 ${target.fingerprint}（$label）") {
+                gatedAdminAction(activity, viewModel, origin, "批准申请") {
                     viewModel.decide(origin, target.deviceId, "approve", durationMs)
                 }
             },
@@ -1031,11 +1169,11 @@ private fun AdminSiteScreen(
 
     renewTarget?.let { grant ->
         DurationPickerDialog(
-            title = "续期 · 选择新的有效期",
+            title = "选择新的有效期",
             onDismiss = { renewTarget = null },
-            onSelect = { label, durationMs ->
+            onSelect = { _, durationMs ->
                 renewTarget = null
-                gatedAdminAction(activity, viewModel, origin, "续期设备授权", "确认将 ${grant.fingerprint} 的授权续期为 $label") {
+                gatedAdminAction(activity, viewModel, origin, "续期授权") {
                     viewModel.renew(origin, grant.deviceId, durationMs)
                 }
             },
@@ -1045,15 +1183,15 @@ private fun AdminSiteScreen(
     revokeTarget?.let { grant ->
         AlertDialog(
             onDismissRequest = { revokeTarget = null },
-            title = { Text("即时吊销设备") },
+            title = { Text("吊销设备") },
             text = {
-                Text("将立刻吊销 ${grant.fingerprint} 的授权、递增 grant_version，并踢出该设备的全部浏览器会话。此操作不可撤销，是否继续？")
+                Text("立即吊销 ${grant.fingerprint} 的授权并踢出其浏览器会话。")
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         revokeTarget = null
-                        gatedAdminAction(activity, viewModel, origin, "吊销设备授权", "确认立即吊销 ${grant.fingerprint}") {
+                        gatedAdminAction(activity, viewModel, origin, "吊销授权") {
                             viewModel.revoke(origin, grant.deviceId)
                         }
                     },
@@ -1066,29 +1204,115 @@ private fun AdminSiteScreen(
             },
         )
     }
+
+    if (renameOpen) {
+        var nameText by remember { mutableStateOf(siteName) }
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            title = { Text("重命名站点") },
+            text = {
+                Column {
+                    Text(origin, style = MonoNumeric.copy(fontSize = 11.sp), color = colors.textSecondary)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = nameText,
+                        onValueChange = { nameText = sanitizeSiteNameInput(it) },
+                        label = { Text("站点名称") },
+                        placeholder = { Text("留空恢复默认") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        renameOpen = false
+                        viewModel.renameSite(origin, nameText)
+                    },
+                ) { Text("保存", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameOpen = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (confirmPurge) {
+        AlertDialog(
+            onDismissRequest = { confirmPurge = false },
+            title = { Text("删除站点") },
+            text = {
+                Text(
+                    "${siteName}\n${origin}\n\n将立即撤销所有已批准用户权限；重新添加需重新配置 Cloudflare 的 SCANLATCH_ADMIN_KEYS 和 SCANLATCH_SESSION_SECRET。",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmPurge = false
+                        if (viewModel.isHardwareBiometricBound(origin)) {
+                            runPurge()
+                        } else {
+                            withBiometric(activity, "删除站点", biometricSubtitle("删除站点", siteName), viewModel) {
+                                runPurge()
+                            }
+                        }
+                    },
+                ) {
+                    Text("删除", color = colors.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPurge = false }) { Text("取消") }
+            },
+        )
+    }
+
+    unreachableReason?.let { reason ->
+        AlertDialog(
+            onDismissRequest = { unreachableReason = null },
+            title = { Text("无法连接站点") },
+            text = { Text("无法连接站点，是否仅删除本机记录？\n（$reason）") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        unreachableReason = null
+                        viewModel.deleteLocalSiteOnly(origin)
+                        onBack()
+                    },
+                ) {
+                    Text("仅删除本机记录", color = colors.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { unreachableReason = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 /**
- * Admin keys are generated with setUserAuthenticationRequired(true), so the
- * signature itself is gated by BiometricPrompt.CryptoObject inside the API call.
- * Legacy keys created before that binding still get a UI confirmation prompt.
+ * Every write action is gated by a BiometricPrompt. Legacy hardware-auth keys
+ * (setUserAuthenticationRequired(true)) are additionally unlocked by
+ * BiometricPrompt.CryptoObject inside the signature call.
  */
 private fun gatedAdminAction(
     activity: FragmentActivity,
     viewModel: MainViewModel,
     origin: String,
     title: String,
-    subtitle: String,
     onConfirmed: () -> Unit,
 ) {
     if (viewModel.isHardwareBiometricBound(origin)) {
         onConfirmed()
         return
     }
-    withBiometric(activity, title, subtitle, viewModel, onConfirmed)
+    withBiometric(activity, title, biometricSubtitle(title, viewModel.siteNameOf(origin)), viewModel, onConfirmed)
 }
 
-private fun withBiometric(
+internal fun withBiometric(
     activity: FragmentActivity,
     title: String,
     subtitle: String,
@@ -1096,7 +1320,7 @@ private fun withBiometric(
     onConfirmed: () -> Unit,
 ) {
     if (!BiometricGate.isAvailable(activity)) {
-        viewModel.setNotice("本机未设置强生物识别或设备凭据，无法执行此高危操作")
+        viewModel.setNotice("本机未设置锁屏或生物识别，无法执行此操作")
         return
     }
     BiometricGate.authenticate(
@@ -1117,7 +1341,7 @@ private fun PendingTab(
 ) {
     val colors = LocalScanLatchColors.current
     if (data.pending.isEmpty()) {
-        EmptyTab("暂无待审批申请", "新成员在 multi 模式下扫码提交申请后，会出现在这里。")
+        EmptyTab("暂无待审批申请")
         return
     }
     LazyColumn(
@@ -1154,7 +1378,7 @@ private fun PendingTab(
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "申请 IP：${item.clientIp.ifBlank { "未知" }} · 设备 ${item.deviceId.take(10)}…",
+                        text = "IP ${item.clientIp.ifBlank { "—" }} · ${item.deviceId.take(10)}…",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
@@ -1204,7 +1428,7 @@ private fun GrantsTab(
 ) {
     val colors = LocalScanLatchColors.current
     if (data.grants.isEmpty()) {
-        EmptyTab("暂无已授权成员", "批准一个成员申请后，其授权状态、有效期与吊销操作会显示在这里。")
+        EmptyTab("暂无已授权成员")
         return
     }
     LazyColumn(
@@ -1304,7 +1528,7 @@ private fun StatusPill(status: String, expired: Boolean) {
 private fun AuditTab(data: AdminListData) {
     val colors = LocalScanLatchColors.current
     if (data.audit.isEmpty()) {
-        EmptyTab("暂无审计事件", "登录、申请、审批与吊销都会以只追加方式记录在这里。")
+        EmptyTab("暂无审计事件")
         return
     }
     LazyColumn(
@@ -1368,7 +1592,7 @@ private fun AuditTab(data: AdminListData) {
 }
 
 @Composable
-private fun EmptyTab(title: String, subtitle: String) {
+private fun EmptyTab(title: String) {
     val colors = LocalScanLatchColors.current
     Column(
         modifier = Modifier
@@ -1378,8 +1602,6 @@ private fun EmptyTab(title: String, subtitle: String) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-        Spacer(Modifier.height(8.dp))
-        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
     }
 }
 
@@ -1414,14 +1636,7 @@ private fun DurationPickerDialog(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    if (duration == null) {
-                        Text(
-                            text = "永久授权不会自动过期，仅建议对高度可信设备使用。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-                        )
-                    }
+                    Unit
                 }
             }
         },
@@ -1438,6 +1653,7 @@ private fun auditLabel(eventType: String): String = when (eventType) {
     "grant_decided" -> "授权决策"
     "session_issued" -> "会话签发"
     "session_revoked" -> "会话吊销"
+    "site_purged" -> "删除站点"
     else -> eventType
 }
 

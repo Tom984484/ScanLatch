@@ -642,6 +642,50 @@ export function createRepository(rawDb, origin) {
       return batch([s1, s2, s3]);
     },
 
+    /**
+     * Site-wide purge: revoke every grant (version+1), close pending/approved
+     * requests, kill every live browser session and record a single audit row
+     * in one atomic batch together with the nonce consumption.
+     */
+    adminPurge(params) {
+      const sGrants = stmt(
+        db,
+        `UPDATE __scanlatch_grants
+         SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
+         WHERE origin = ?`,
+        params.now, origin,
+      );
+      const sRequests = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND status IN ('pending', 'approved')`,
+        params.now, origin,
+      );
+      const sSessions = stmt(
+        db,
+        `UPDATE __scanlatch_sessions
+         SET revoked_at = ?
+         WHERE origin = ? AND revoked_at IS NULL`,
+        params.now, origin,
+      );
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         VALUES (?, 'site_purged', ?, ?, ?, ?, ?)`,
+        origin, params.actorId, origin,
+        JSON.stringify({ reason: "admin_purge", grants: "all_revoked", sessions: "all_revoked" }),
+        params.clientIp, params.now,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sGrants, sRequests, sSessions, sAudit, sNonce]);
+    },
+
     /* ---------------------------- async cleanup ----------------------------- */
 
     cleanupExpired(now) {

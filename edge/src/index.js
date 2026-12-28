@@ -171,7 +171,7 @@ async function dispatch(request, env, ctx, handler, next) {
       !request.headers.get("Upgrade")
     ) {
       const safeNext = sanitizeNext(`${rawPath}${url.search}`, config.origin);
-      return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext }));
+      return htmlResponse(renderScannerPage({ origin: config.origin, next: safeNext, siteName: config.siteName }));
     }
 
     return authRequiredResponse();
