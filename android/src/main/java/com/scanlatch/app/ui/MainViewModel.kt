@@ -1092,7 +1092,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun handleScan(raw: String, fromDeepLink: Boolean = false) {
-        scanSeq.incrementAndGet()
+        val mySeq = scanSeq.incrementAndGet()
         scanJob?.cancel()
         scanJob = null
         val qr = parseQrPayload(raw)
@@ -1102,7 +1102,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         scanState.value = ScanUiState.Loading(qr.origin)
         scanJob = viewModelScope.launch(Dispatchers.IO) {
-            val mySeq = scanSeq.incrementAndGet()
             val local = sites.value.firstOrNull { it.origin == qr.origin }
             try {
                 val identity = if (local != null) {

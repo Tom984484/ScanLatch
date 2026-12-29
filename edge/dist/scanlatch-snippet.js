@@ -675,8 +675,8 @@ async function deriveDeviceIdentity(spkiB64url) {
 }
 
 async function fingerprintFromSpki(spkiB64url) {
-  const { spkiBytes } = await importSpkiPublicKey(spkiB64url);
-  const digest = await sha256(spkiBytes);
+  const { bytes } = await importSpkiPublicKey(spkiB64url);
+  const digest = await sha256(bytes);
   return `${bytesToHex(digest.slice(0, 2)).toUpperCase()}-${bytesToHex(digest.slice(2, 4)).toUpperCase()}`;
 }
 
@@ -1512,8 +1512,8 @@ function createRepository(rawDb, origin) {
            SELECT 1 FROM __scanlatch_audit
            WHERE origin = ? AND event_type = 'session_issued' AND target_id = ?
          )`,
-        origin, params.actorId, params.sessionId, JSON.stringify({ role: params.role }),
-        params.clientIp, params.now, origin, params.sessionId, origin, params.sessionId,
+        origin, params.actorId, params.sessionHandle, JSON.stringify({ role: params.role }),
+        params.clientIp, params.now, origin, params.sessionId, origin, params.sessionHandle,
       );
       return batch([s1, s2, s3]);
     },
@@ -1538,7 +1538,7 @@ function createRepository(rawDb, origin) {
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
          WHERE changes() = 1`,
-        origin, params.actorId, params.sessionId, JSON.stringify({ reason: "logout" }),
+        origin, params.actorId, params.sessionHandle, JSON.stringify({ reason: "logout" }),
         params.clientIp, params.now,
       );
       return batch([s1, s2]);
@@ -2022,11 +2022,6 @@ function createRepository(rawDb, origin) {
     /* --------------------------- admin write side --------------------------- */
 
     adminDecide(params) {
-      const winnerSql = `EXISTS (
-        SELECT 1 FROM __scanlatch_requests
-        WHERE origin = ? AND device_id = ? AND status = ? AND decided_by_kid = ? AND updated_at = ?
-      )`;
-      const winnerArgs = [origin, params.targetDeviceId, params.decidedStatus, params.actorId, params.now];
       const statements = [];
       const hasPolicy = params.policyApply === true && params.policyId !== null && params.policyId !== undefined && params.policyId !== "";
       const policyGuardSql = hasPolicy
@@ -2042,6 +2037,18 @@ function createRepository(rawDb, origin) {
         params.decidedStatus, params.actorId, params.now, origin, params.targetDeviceId, ...policyGuardArgs,
       ));
 
+      // The request UPDATE is the only gate. Every following write is chained
+      // to its row count through changes(): a losing same-millisecond decision
+      // (UPDATE matched 0 rows) must not write a second audit or touch grants.
+      const audit = () => stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
+
       if (params.decision === "approve") {
         // policy_id is only touched when the caller explicitly sent it
         // (params.policyApply === true). v1.0.0 clients omit the field, so an
@@ -2055,6 +2062,7 @@ function createRepository(rawDb, origin) {
            FROM __scanlatch_requests
            WHERE origin = ? AND device_id = ? AND status = 'approved'
              AND decided_by_kid = ? AND updated_at = ?${policyGuardSql}
+             AND changes() = 1
            ON CONFLICT(origin, device_id) DO UPDATE SET
              device_pubkey = excluded.device_pubkey,
              fingerprint = excluded.fingerprint,
@@ -2070,32 +2078,29 @@ function createRepository(rawDb, origin) {
           ...policyGuardArgs,
           params.policyApply === true ? 1 : 0,
         ));
+        statements.push(audit());
       } else if (params.decision === "block") {
+        // Insert the audit first (gated on the request UPDATE), then chain the
+        // linked grant/session updates off that insert's one changed row.
+        statements.push(audit());
         statements.push(stmt(
           db,
           `UPDATE __scanlatch_grants
            SET status = 'blocked', grant_version = grant_version + 1, updated_at = ?
-           WHERE origin = ? AND device_id = ? AND ${winnerSql}`,
-          params.now, origin, params.targetDeviceId, ...winnerArgs,
+           WHERE origin = ? AND device_id = ? AND changes() = 1`,
+          params.now, origin, params.targetDeviceId,
         ));
         statements.push(stmt(
           db,
           `UPDATE __scanlatch_sessions SET revoked_at = ?
            WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-             AND ${winnerSql}`,
-          params.now, origin, params.targetDeviceId, ...winnerArgs,
+             AND changes() = 1`,
+          params.now, origin, params.targetDeviceId,
         ));
+      } else {
+        statements.push(audit());
       }
 
-      statements.push(stmt(
-        db,
-        `INSERT INTO __scanlatch_audit
-          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
-         WHERE ${winnerSql}`,
-        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        ...winnerArgs,
-      ));
       statements.push(stmt(
         db,
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
@@ -2112,6 +2117,16 @@ function createRepository(rawDb, origin) {
          WHERE origin = ? AND device_id = ? AND status = 'active'`,
         params.now, origin, params.targetDeviceId,
       );
+      // Directly after s1: one changed grant row authorizes exactly one audit,
+      // then the request/session follow-ups chain off that insert.
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
       // Keep the request row in sync so a revoked member can re-apply and
       // re-enter the pending queue (status = 'revoked' -> 'pending').
       const sRequest = stmt(
@@ -2119,40 +2134,22 @@ function createRepository(rawDb, origin) {
         `UPDATE __scanlatch_requests
          SET status = 'revoked', updated_at = ?
          WHERE origin = ? AND device_id = ?
-           AND EXISTS (
-             SELECT 1 FROM __scanlatch_grants
-             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-           )`,
-        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
+           AND changes() = 1`,
+        params.now, origin, params.targetDeviceId,
       );
       const s2 = stmt(
         db,
         `UPDATE __scanlatch_sessions SET revoked_at = ?
          WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-           AND EXISTS (
-             SELECT 1 FROM __scanlatch_grants
-             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-           )`,
-        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
-      );
-      const s3 = stmt(
-        db,
-        `INSERT INTO __scanlatch_audit
-          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_grants
-           WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-         )`,
-        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        origin, params.targetDeviceId, params.now,
+           AND changes() = 1`,
+        params.now, origin, params.targetDeviceId,
       );
       const s4 = stmt(
         db,
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([s1, sRequest, s2, s3, s4]);
+      return batch([s1, sAudit, sRequest, s2, s4]);
     },
 
     adminRenew(params) {
@@ -3425,6 +3422,7 @@ var qrcodegen;
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
        code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths" ||
+       code === "invalid_admin_only_paths" || code === "conflicting_path_config" || code === "schema_migration_failed" ||
        code === "invalid_session_ttl" || code === "invalid_audit_retention_days"){
       return ["站点门禁未就绪", "错误码：" + code];
     }
@@ -4315,6 +4313,7 @@ async function handlePoll(request, config, repo) {
   }
 
   const sessionId = await deriveSessionId(config.sessionSecretBytes, config.origin, sid);
+  const sessionHandle = await sessionHandleOf(config.origin, sessionId);
   const cookieValue = await signSessionCookie(sessionId, config.sessionSecretBytes, config.origin);
   const ttlSeconds = Math.max(1, Math.floor((sessionExpiresAt - now) / 1000));
   const currentIp = clientIpOf(request) || challenge.client_ip;
@@ -4325,6 +4324,7 @@ async function handlePoll(request, config, repo) {
     bindHash,
     now,
     sessionId,
+    sessionHandle,
     role,
     actorId,
     grantVersion,
@@ -4726,11 +4726,6 @@ async function handleAdminDecide(request, config, repo) {
   });
   if (policyApply && config.mode !== "multi") throw new ApiError(403, "single_mode_only");
 
-  if (policyApply && policyId) {
-    const policy = await repo.getPolicy(policyId);
-    if (!policy) throw new ApiError(404, "policy_not_found");
-  }
-
   const detail = { decision, grant_exp_ms: grantExpRaw };
   if (policyApply) detail.policy_id = policyId;
 
@@ -5033,8 +5028,10 @@ async function handleLogout(request, config, repo) {
   if (sessionId) {
     const session = await repo.getSession(sessionId);
     if (session && session.revoked_at === null) {
+      const sessionHandle = await sessionHandleOf(config.origin, sessionId);
       await runBatch(repo.revokeSession({
         sessionId,
+        sessionHandle,
         actorId: session.actor_id,
         now,
         clientIp: clientIpOf(request),
@@ -5207,10 +5204,6 @@ async function handleAdminPolicyDelete(request, config, repo) {
     now,
   });
   if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
-  const existing = await repo.getPolicy(policyId);
-  if (!existing) throw new ApiError(404, "policy_not_found");
-  const active = await repo.countActiveGrantsForPolicy(policyId);
-  if (active > 0) throw new ApiError(409, "policy_in_use", { extra: { active_grants: active } });
 
   const results = await runBatch(repo.adminPolicyDelete({
     policyId,
@@ -5257,13 +5250,6 @@ async function handleAdminGrantPolicy(request, config, repo) {
     now,
   });
   if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
-  if (policyId) {
-    const policy = await repo.getPolicy(policyId);
-    if (!policy) throw new ApiError(404, "policy_not_found");
-  }
-  const grant = await repo.getGrant(body.target_device_id);
-  if (!grant) throw new ApiError(404, "grant_not_found");
-  if (grant.status !== "active") throw new ApiError(409, "grant_not_active");
 
   const results = await runBatch(repo.adminGrantPolicy({
     targetDeviceId: body.target_device_id,
@@ -5280,6 +5266,8 @@ async function handleAdminGrantPolicy(request, config, repo) {
       const still = await repo.getPolicy(policyId);
       if (!still) throw new ApiError(404, "policy_not_found");
     }
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
     throw new ApiError(409, "grant_not_active");
   }
   return jsonResponse({
@@ -5388,7 +5376,12 @@ async function handleAdminSessionRevoke(request, config, repo) {
       if (rows.length < pageSize) done = true;
       else cursor = rows[rows.length - 1].session_id;
     }
-    if (!sessionId) throw new ApiError(404, "session_not_found");
+    if (!sessionId) {
+      // The signed request is authentic: burn its nonce even though the
+      // session lookup failed, so a 404 cannot be replayed.
+      await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+      throw new ApiError(404, "session_not_found");
+    }
   }
 
   const results = await runBatch(repo.adminSessionRevoke({

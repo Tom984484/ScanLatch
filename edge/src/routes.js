@@ -529,6 +529,7 @@ async function handlePoll(request, config, repo) {
   }
 
   const sessionId = await deriveSessionId(config.sessionSecretBytes, config.origin, sid);
+  const sessionHandle = await sessionHandleOf(config.origin, sessionId);
   const cookieValue = await signSessionCookie(sessionId, config.sessionSecretBytes, config.origin);
   const ttlSeconds = Math.max(1, Math.floor((sessionExpiresAt - now) / 1000));
   const currentIp = clientIpOf(request) || challenge.client_ip;
@@ -539,6 +540,7 @@ async function handlePoll(request, config, repo) {
     bindHash,
     now,
     sessionId,
+    sessionHandle,
     role,
     actorId,
     grantVersion,
@@ -940,11 +942,6 @@ async function handleAdminDecide(request, config, repo) {
   });
   if (policyApply && config.mode !== "multi") throw new ApiError(403, "single_mode_only");
 
-  if (policyApply && policyId) {
-    const policy = await repo.getPolicy(policyId);
-    if (!policy) throw new ApiError(404, "policy_not_found");
-  }
-
   const detail = { decision, grant_exp_ms: grantExpRaw };
   if (policyApply) detail.policy_id = policyId;
 
@@ -1247,8 +1244,10 @@ async function handleLogout(request, config, repo) {
   if (sessionId) {
     const session = await repo.getSession(sessionId);
     if (session && session.revoked_at === null) {
+      const sessionHandle = await sessionHandleOf(config.origin, sessionId);
       await runBatch(repo.revokeSession({
         sessionId,
+        sessionHandle,
         actorId: session.actor_id,
         now,
         clientIp: clientIpOf(request),
@@ -1421,10 +1420,6 @@ async function handleAdminPolicyDelete(request, config, repo) {
     now,
   });
   if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
-  const existing = await repo.getPolicy(policyId);
-  if (!existing) throw new ApiError(404, "policy_not_found");
-  const active = await repo.countActiveGrantsForPolicy(policyId);
-  if (active > 0) throw new ApiError(409, "policy_in_use", { extra: { active_grants: active } });
 
   const results = await runBatch(repo.adminPolicyDelete({
     policyId,
@@ -1471,13 +1466,6 @@ async function handleAdminGrantPolicy(request, config, repo) {
     now,
   });
   if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
-  if (policyId) {
-    const policy = await repo.getPolicy(policyId);
-    if (!policy) throw new ApiError(404, "policy_not_found");
-  }
-  const grant = await repo.getGrant(body.target_device_id);
-  if (!grant) throw new ApiError(404, "grant_not_found");
-  if (grant.status !== "active") throw new ApiError(409, "grant_not_active");
 
   const results = await runBatch(repo.adminGrantPolicy({
     targetDeviceId: body.target_device_id,
@@ -1494,6 +1482,8 @@ async function handleAdminGrantPolicy(request, config, repo) {
       const still = await repo.getPolicy(policyId);
       if (!still) throw new ApiError(404, "policy_not_found");
     }
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
     throw new ApiError(409, "grant_not_active");
   }
   return jsonResponse({
@@ -1602,7 +1592,12 @@ async function handleAdminSessionRevoke(request, config, repo) {
       if (rows.length < pageSize) done = true;
       else cursor = rows[rows.length - 1].session_id;
     }
-    if (!sessionId) throw new ApiError(404, "session_not_found");
+    if (!sessionId) {
+      // The signed request is authentic: burn its nonce even though the
+      // session lookup failed, so a 404 cannot be replayed.
+      await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+      throw new ApiError(404, "session_not_found");
+    }
   }
 
   const results = await runBatch(repo.adminSessionRevoke({

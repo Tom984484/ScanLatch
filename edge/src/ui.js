@@ -1020,6 +1020,7 @@ var qrcodegen;
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
        code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths" ||
+       code === "invalid_admin_only_paths" || code === "conflicting_path_config" || code === "schema_migration_failed" ||
        code === "invalid_session_ttl" || code === "invalid_audit_retention_days"){
       return ["站点门禁未就绪", "错误码：" + code];
     }

@@ -34,6 +34,7 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   const health = await healthRes.json();
   assert.equal(health.ok, true);
   assert.equal(health.public, true);
+  assert.equal(health.version, "2.0.0");
   assert.equal(health.d1.ok, true);
   assert.equal(db.batchCalls, 2, "schema bootstrap (DDL + post-alter index) runs once per isolate");
 
@@ -104,6 +105,8 @@ test("demo worker bundle: authenticated status page exposes trusted headers, /ap
   assert.ok(page.includes("X-ScanLatch-Role"));
   assert.ok(page.includes("X-ScanLatch-Actor-Id"));
   assert.ok(page.includes("X-ScanLatch-Grant-Exp"));
+  assert.ok(page.includes("X-ScanLatch-Policy"));
+  assert.ok(page.includes("ScanLatch v2.0.0"));
   assert.ok(page.includes(admin.kid), "actor id rendered from the trusted header");
   assert.ok(page.includes("/api/me"), "protected API test button present");
   assert.ok(page.includes("/__scanlatch/logout"), "logout button present");
@@ -118,6 +121,7 @@ test("demo worker bundle: authenticated status page exposes trusted headers, /ap
   assert.equal(me.authenticated, true);
   assert.equal(me.role, "admin");
   assert.equal(me.actor_id, admin.kid);
+  assert.equal(me.policy, "admin");
   assert.equal(me.d1.ok, true);
 
   // Logout revokes the session server-side; the very next request is gated again.

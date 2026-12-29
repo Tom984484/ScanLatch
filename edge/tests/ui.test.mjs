@@ -48,6 +48,9 @@ test("scanner page is self-contained and the embedded QR encoder produces a real
   assert.equal(scripts.length, 2);
   // QR hardening: error correction forced to H, centre logo footprint kept at 18%-22%.
   assert.match(scripts[1], /var QR_ECC = qrcodegen\.QrCode\.Ecc\.HIGH;/);
+  assert.ok(scripts[1].includes('code === "invalid_admin_only_paths"'));
+  assert.ok(scripts[1].includes('code === "conflicting_path_config"'));
+  assert.ok(scripts[1].includes('code === "schema_migration_failed"'));
   assert.match(scripts[1], /encodeText\(text, QR_ECC\)/);
   const ratioMatch = /var QR_LOGO_RATIO = ([0-9.]+);/.exec(scripts[1]);
   assert.ok(ratioMatch, "QR_LOGO_RATIO must be a literal in the page script");

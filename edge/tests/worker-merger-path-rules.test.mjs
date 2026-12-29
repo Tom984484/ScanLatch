@@ -52,6 +52,11 @@ test("merger path helper: per-list validation mirrors the Worker fail-closed rul
   assert.equal(validateRulePathList("/a\\b").errors[0].reason, "invalid_path");
   assert.equal(validateRulePathList("/a\u0000b").errors[0].reason, "control_char");
   assert.equal(validateRulePathList("  ").empty, true);
+  assert.equal(validateRulePathList(null).empty, true);
+  assert.equal(validateRulePathList(undefined).empty, true);
+  assert.equal(validateRulePathList(42).errors[0].reason, "not_text");
+  assert.equal(validateRulePublicList(null).empty, true);
+  assert.equal(validateRulePublicList(42).errors[0].reason, "not_text");
 
   const pub = validateRulePublicList("GET:/health, post:/x, FETCH:/x, GET:/a?b=1, /x, GET:relative, GET:/%2f");
   assert.equal(pub.ok, false);

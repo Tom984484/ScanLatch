@@ -1192,6 +1192,40 @@ test("403 page logout form uses same-origin Referrer-Policy; HTML POST logout is
   assert.equal((await getApp(app, "/x", cookie)).status, 401, "the logged-out session is revoked");
 });
 
+test("login/logout audit rows target the 16-hex session_handle, never the raw session_id", async () => {
+  const app = setup();
+  const member = await createKeyIdentity(null);
+  const cookie = sessionCookie(await enrollMember(app, member));
+  const sessionId = decodeURIComponent(cookie.Cookie.split("=")[1]).split(".")[0];
+  const handle = await expectedHandle(sessionId);
+  assert.match(handle, /^[0-9a-f]{16}$/);
+
+  const issued = app.db.sqlite.prepare(
+    "SELECT target_id FROM __scanlatch_audit WHERE origin = ? AND event_type = 'session_issued'",
+  ).all(ORIGIN);
+  assert.equal(issued.length, 1);
+  assert.equal(issued[0].target_id, handle);
+  assert.notEqual(issued[0].target_id, sessionId);
+
+  const logout = await app.fetch(new Request(`${ORIGIN}/__scanlatch/logout`, {
+    method: "POST",
+    headers: requestHeaders({
+      Origin: ORIGIN,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Cookie: cookie.Cookie,
+    }),
+    body: "{}",
+  }), app.env, app.ctx);
+  assert.equal(logout.status, 200);
+  const revoked = app.db.sqlite.prepare(
+    "SELECT target_id FROM __scanlatch_audit WHERE origin = ? AND event_type = 'session_revoked'",
+  ).all(ORIGIN);
+  assert.equal(revoked.length, 1);
+  assert.equal(revoked[0].target_id, handle);
+  assert.notEqual(revoked[0].target_id, sessionId);
+});
+
 test("ensureSchema cold-start fast path avoids DDL on schema_version=2 and tolerates duplicate-column races", async () => {
   const v2 = new MockD1();
   v2.exec(loadSchema());
@@ -1219,38 +1253,25 @@ test("ensureSchema cold-start fast path avoids DDL on schema_version=2 and toler
   assert.equal(race.batchCalls, 2);
 });
 
-function armPolicyDeleteAfterFirstRead(app, policyId) {
-  const originalPrepare = app.db.prepare.bind(app.db);
+function armPolicyDeleteBeforeBatch(app, policyId) {
+  const originalBatch = app.db.batch.bind(app.db);
   let armed = true;
-  app.db.prepare = (sql) => {
-    const stmt = originalPrepare(sql);
-    if (armed && /FROM __scanlatch_policies\s+WHERE origin = \? AND policy_id = \?/.test(sql)) {
+  app.db.batch = async (statements) => {
+    if (armed) {
       armed = false;
-      const originalBind = stmt.bind.bind(stmt);
-      stmt.bind = (...params) => {
-        const bound = originalBind(...params);
-        const originalFirst = bound.first.bind(bound);
-        bound.first = async (...args) => {
-          const row = await originalFirst(...args);
-          if (row) {
-            app.db.sqlite.prepare("DELETE FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?").run(ORIGIN, policyId);
-          }
-          return row;
-        };
-        return bound;
-      };
+      app.db.sqlite.prepare("DELETE FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?").run(ORIGIN, policyId);
     }
-    return stmt;
+    return originalBatch(statements);
   };
-  return () => { app.db.prepare = originalPrepare; };
+  return () => { app.db.batch = originalBatch; };
 }
 
-test("adminDecide TOCTOU: template deleted after precheck -> 404 policy_not_found, request stays pending", async () => {
+test("adminDecide TOCTOU: template deleted after signature, before the guarded write -> 404 policy_not_found, request stays pending", async () => {
   const app = setup();
   await upsertPolicy(app, { policy_id: "p-race", name: "race", allow_paths: ["/a"], deny_paths: [], methods: ["*"] });
   const member = await createKeyIdentity(null);
   assert.equal((await applyMember(app, member)).status, 200);
-  armPolicyDeleteAfterFirstRead(app, "p-race");
+  armPolicyDeleteBeforeBatch(app, "p-race");
   const res = await decide(app, member.deviceId, "approve", "p-race");
   assert.equal(res.status, 404);
   assert.equal((await res.json()).error, "policy_not_found");
@@ -1259,14 +1280,14 @@ test("adminDecide TOCTOU: template deleted after precheck -> 404 policy_not_foun
   assert.equal(app.db.sqlite.prepare("SELECT 1 AS x FROM __scanlatch_grants WHERE origin = ? AND device_id = ?").get(ORIGIN, member.deviceId), undefined);
 });
 
-test("adminGrantPolicy TOCTOU: template deleted after precheck -> 404 policy_not_found, old template kept", async () => {
+test("adminGrantPolicy TOCTOU: template deleted after signature, before the guarded write -> 404 policy_not_found, old template kept", async () => {
   const app = setup();
   await upsertPolicy(app, { policy_id: "p1", name: "P1", allow_paths: ["/a"], deny_paths: [], methods: ["*"] });
   await upsertPolicy(app, { policy_id: "p-race", name: "race", allow_paths: ["/b"], deny_paths: [], methods: ["*"] });
   const member = await createKeyIdentity(null);
   const cookie = sessionCookie(await enrollMember(app, member, "p1"));
   void cookie;
-  armPolicyDeleteAfterFirstRead(app, "p-race");
+  armPolicyDeleteBeforeBatch(app, "p-race");
   const res = await adminAction(app, {
     apiPath: "/__scanlatch/admin/grant/policy",
     action: "admin_grant_policy",
@@ -1307,10 +1328,13 @@ test("adminSessionRevoke ignores expired sessions and does not duplicate audit o
   assert.equal((await getApp(app, "/x", adminCookie)).status, 401);
 });
 
-test("same-millisecond writes: changes()=1 records one session_revoked and no false grant_decided audit", async () => {
+test("same-millisecond writes: changes()=1 records one session_revoked and no false grant_decided audit", async (t) => {
   const app = setup();
   void sessionCookie(await loginAdmin(app));
   const fixed = Date.now() + 1_000;
+  const realNow = Date.now;
+  Date.now = () => fixed;
+  t.after(() => { Date.now = realNow; });
   __setNowProviderForTests(() => fixed);
 
   const [a, b] = await Promise.all([
@@ -1339,9 +1363,9 @@ test("same-millisecond writes: changes()=1 records one session_revoked and no fa
   const afterSuccess = countAudit("grant_decided", member.deviceId);
   assert.equal(afterSuccess, 2, "approve + template switch each audit once");
 
-  // p1 is deleted right after the existence precheck passes: the guarded
-  // UPDATE writes 0 rows although the grant's updated_at still equals `fixed`.
-  armPolicyDeleteAfterFirstRead(app, "p1");
+  // p1 is deleted just before the guarded batch executes: the UPDATE writes
+  // 0 rows although the grant's updated_at still equals `fixed`.
+  armPolicyDeleteBeforeBatch(app, "p1");
   const zero = await grantPolicy("p1");
   assert.equal(zero.status, 404);
   assert.equal(
@@ -1351,6 +1375,110 @@ test("same-millisecond writes: changes()=1 records one session_revoked and no fa
   );
 
   __setNowProviderForTests(null);
+});
+
+test("same-millisecond concurrent admin_decide/adminRevoke: the losing 409 has no grant, audit or session side effects", async (t) => {
+  const app = setup();
+  const member = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, member)).status, 200);
+
+  const fixed = Date.now() + 5_000;
+  const realNow = Date.now;
+  Date.now = () => fixed;
+  t.after(() => { Date.now = realNow; });
+
+  const [da, db] = await Promise.all([
+    decide(app, member.deviceId, "approve"),
+    decide(app, member.deviceId, "approve"),
+  ]);
+  assert.deepEqual([da.status, db.status].sort((x, y) => x - y), [200, 409], "exactly one same-ms approve wins");
+  const grant = app.db.sqlite.prepare(
+    "SELECT status, grant_version FROM __scanlatch_grants WHERE origin = ? AND device_id = ?",
+  ).get(ORIGIN, member.deviceId);
+  assert.equal(grant.status, "active");
+  assert.equal(Number(grant.grant_version), 1, "the losing approve does not bump grant_version again");
+  assert.equal(
+    Number(app.db.sqlite.prepare(
+      "SELECT COUNT(*) AS c FROM __scanlatch_audit WHERE origin = ? AND event_type = 'grant_decided' AND target_id = ?",
+    ).get(ORIGIN, member.deviceId).c),
+    1,
+    "the losing approve adds no grant_decided audit",
+  );
+
+  const revoke = () => adminAction(app, {
+    apiPath: "/__scanlatch/admin/revoke",
+    action: "admin_revoke",
+    extraBody: { target_device_id: member.deviceId, decision: "revoke" },
+    payloadFields: { targetDeviceId: member.deviceId, decision: "revoke", grantExpMs: "" },
+  });
+  const [ra, rb] = await Promise.all([revoke(), revoke()]);
+  assert.deepEqual([ra.status, rb.status].sort((x, y) => x - y), [200, 409], "exactly one same-ms revoke wins");
+  const revoked = app.db.sqlite.prepare(
+    "SELECT status, grant_version FROM __scanlatch_grants WHERE origin = ? AND device_id = ?",
+  ).get(ORIGIN, member.deviceId);
+  assert.equal(revoked.status, "revoked");
+  assert.equal(Number(revoked.grant_version), 2, "the losing revoke does not bump grant_version again");
+  assert.equal(
+    Number(app.db.sqlite.prepare(
+      "SELECT COUNT(*) AS c FROM __scanlatch_audit WHERE origin = ? AND event_type = 'session_revoked' AND target_id = ?",
+    ).get(ORIGIN, member.deviceId).c),
+    1,
+    "the losing revoke adds no session_revoked audit",
+  );
+});
+
+test("verified admin 404 paths consume the nonce: retry of the same signed request is replay_detected", async () => {
+  const app = setup();
+  const cases = [
+    {
+      name: "policy delete missing",
+      apiPath: "/__scanlatch/admin/policy/delete",
+      action: "admin_policy_delete",
+      extraBody: { policy_id: "ghost-policy" },
+      payloadFields: { targetDeviceId: "ghost-policy" },
+      expected: "policy_not_found",
+    },
+    {
+      name: "grant policy missing grant",
+      apiPath: "/__scanlatch/admin/grant/policy",
+      action: "admin_grant_policy",
+      extraBody: { target_device_id: "ghost-device-1" },
+      payloadFields: { targetDeviceId: "ghost-device-1", decision: "policy" },
+      expected: "grant_not_found",
+    },
+    {
+      name: "admin decide missing template",
+      apiPath: "/__scanlatch/admin/decide",
+      action: "admin_decide",
+      extraBody: { target_device_id: "ghost-device-1", decision: "approve", policy_id: "ghost-policy" },
+      payloadFields: { targetDeviceId: "ghost-device-1", decision: "approve", grantExpMs: "" },
+      expected: "policy_not_found",
+    },
+    {
+      name: "session revoke unknown handle",
+      apiPath: "/__scanlatch/admin/session/revoke",
+      action: "admin_session_revoke",
+      extraBody: { session_handle: "0123456789abcdef" },
+      payloadFields: { targetDeviceId: "0123456789abcdef", decision: "session" },
+      expected: "session_not_found",
+    },
+  ];
+  for (const c of cases) {
+    const built = await buildSignedRequest({
+      apiPath: c.apiPath,
+      action: c.action,
+      actorId: admin.kid,
+      privateKey: admin.privateKey,
+      extraBody: c.extraBody,
+      payloadFields: c.payloadFields,
+    });
+    const first = await app.fetch(built.request.clone(), app.env, app.ctx);
+    assert.equal(first.status, 404, c.name);
+    assert.equal((await first.json()).error, c.expected, c.name);
+    const replay = await app.fetch(built.request, app.env, app.ctx);
+    assert.equal(replay.status, 401, `${c.name}: nonce must be consumed by the 404`);
+    assert.equal((await replay.json()).error, "replay_detected", c.name);
+  }
 });
 
 test("acceptsHtml honours q weights: text/html must be acceptable and not rank below application/json", () => {

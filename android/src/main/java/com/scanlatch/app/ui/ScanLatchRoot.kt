@@ -191,6 +191,7 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
     val pendingDeepLink by viewModel.pendingDeepLink.collectAsStateWithLifecycle()
     LaunchedEffect(pendingDeepLink, locked) {
         if (!locked && pendingDeepLink != null) {
+            scannerOpen = false
             val link = viewModel.consumePendingDeepLink() ?: return@LaunchedEffect
             viewModel.handleDeepLink(link.v, link.origin, link.sid, link.code, link.exp)
         }
@@ -1256,18 +1257,25 @@ private fun AdminSiteScreen(
         }
     }
     val refreshCurrentTab: () -> Unit = {
-        val tabHasOwnApi = tabKey == "权限模板" || tabKey == "在线会话" || tabKey == "审计"
-        // Hardware-bound admin keys pop a BiometricPrompt per signed call, so a
-        // self-refreshing tab only reloads its own endpoint. Legacy keys keep
-        // the original both-endpoints refresh.
-        if (!tabHasOwnApi || !viewModel.isHardwareBiometricBound(origin)) {
-            viewModel.loadAdminData(origin)
-        }
+        val hardwareBound = viewModel.isHardwareBiometricBound(origin)
         when (tabKey) {
-            "权限模板" -> viewModel.loadPolicies(origin)
-            "在线会话" -> viewModel.loadSessions(origin)
-            "审计" -> viewModel.loadAudit(origin)
-            else -> Unit
+            "权限模板", "在线会话" -> {
+                if (hardwareBound) {
+                    // One signed call per prompt: hardware-bound keys refresh
+                    // only the tab's own endpoint.
+                    if (tabKey == "权限模板") viewModel.loadPolicies(origin) else viewModel.loadSessions(origin)
+                } else {
+                    // loadAdminData flips adminLoading, so the tab LaunchedEffect
+                    // reloads this tab's list once when it returns to false.
+                    // Calling the tab loader here as well would fetch twice.
+                    viewModel.loadAdminData(origin)
+                }
+            }
+            "审计" -> {
+                if (!hardwareBound) viewModel.loadAdminData(origin)
+                viewModel.loadAudit(origin)
+            }
+            else -> viewModel.loadAdminData(origin)
         }
     }
 

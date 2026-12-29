@@ -8,6 +8,7 @@ import {
   buildPayload,
   bytesToHex,
   deriveDeviceIdentity,
+  fingerprintFromSpki,
   importSpkiPublicKey,
   sha256B64url,
   utf8,
@@ -60,6 +61,7 @@ test("vector keys: SPKI import, device_id and short fingerprint match SPEC §3.1
     assert.match(identity.deviceId, /^[A-Za-z0-9_-]{22}$/);
     assert.equal(identity.fingerprint, key.fingerprint, `${name} fingerprint`);
     assert.match(identity.fingerprint, /^[0-9A-F]{4}-[0-9A-F]{4}$/);
+    assert.equal(await fingerprintFromSpki(key.spki_b64url), key.fingerprint, `${name} fingerprintFromSpki`);
   }
 });
 

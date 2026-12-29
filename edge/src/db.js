@@ -357,8 +357,8 @@ export function createRepository(rawDb, origin) {
            SELECT 1 FROM __scanlatch_audit
            WHERE origin = ? AND event_type = 'session_issued' AND target_id = ?
          )`,
-        origin, params.actorId, params.sessionId, JSON.stringify({ role: params.role }),
-        params.clientIp, params.now, origin, params.sessionId, origin, params.sessionId,
+        origin, params.actorId, params.sessionHandle, JSON.stringify({ role: params.role }),
+        params.clientIp, params.now, origin, params.sessionId, origin, params.sessionHandle,
       );
       return batch([s1, s2, s3]);
     },
@@ -383,7 +383,7 @@ export function createRepository(rawDb, origin) {
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
          WHERE changes() = 1`,
-        origin, params.actorId, params.sessionId, JSON.stringify({ reason: "logout" }),
+        origin, params.actorId, params.sessionHandle, JSON.stringify({ reason: "logout" }),
         params.clientIp, params.now,
       );
       return batch([s1, s2]);
@@ -867,11 +867,6 @@ export function createRepository(rawDb, origin) {
     /* --------------------------- admin write side --------------------------- */
 
     adminDecide(params) {
-      const winnerSql = `EXISTS (
-        SELECT 1 FROM __scanlatch_requests
-        WHERE origin = ? AND device_id = ? AND status = ? AND decided_by_kid = ? AND updated_at = ?
-      )`;
-      const winnerArgs = [origin, params.targetDeviceId, params.decidedStatus, params.actorId, params.now];
       const statements = [];
       const hasPolicy = params.policyApply === true && params.policyId !== null && params.policyId !== undefined && params.policyId !== "";
       const policyGuardSql = hasPolicy
@@ -887,6 +882,18 @@ export function createRepository(rawDb, origin) {
         params.decidedStatus, params.actorId, params.now, origin, params.targetDeviceId, ...policyGuardArgs,
       ));
 
+      // The request UPDATE is the only gate. Every following write is chained
+      // to its row count through changes(): a losing same-millisecond decision
+      // (UPDATE matched 0 rows) must not write a second audit or touch grants.
+      const audit = () => stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
+
       if (params.decision === "approve") {
         // policy_id is only touched when the caller explicitly sent it
         // (params.policyApply === true). v1.0.0 clients omit the field, so an
@@ -900,6 +907,7 @@ export function createRepository(rawDb, origin) {
            FROM __scanlatch_requests
            WHERE origin = ? AND device_id = ? AND status = 'approved'
              AND decided_by_kid = ? AND updated_at = ?${policyGuardSql}
+             AND changes() = 1
            ON CONFLICT(origin, device_id) DO UPDATE SET
              device_pubkey = excluded.device_pubkey,
              fingerprint = excluded.fingerprint,
@@ -915,32 +923,29 @@ export function createRepository(rawDb, origin) {
           ...policyGuardArgs,
           params.policyApply === true ? 1 : 0,
         ));
+        statements.push(audit());
       } else if (params.decision === "block") {
+        // Insert the audit first (gated on the request UPDATE), then chain the
+        // linked grant/session updates off that insert's one changed row.
+        statements.push(audit());
         statements.push(stmt(
           db,
           `UPDATE __scanlatch_grants
            SET status = 'blocked', grant_version = grant_version + 1, updated_at = ?
-           WHERE origin = ? AND device_id = ? AND ${winnerSql}`,
-          params.now, origin, params.targetDeviceId, ...winnerArgs,
+           WHERE origin = ? AND device_id = ? AND changes() = 1`,
+          params.now, origin, params.targetDeviceId,
         ));
         statements.push(stmt(
           db,
           `UPDATE __scanlatch_sessions SET revoked_at = ?
            WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-             AND ${winnerSql}`,
-          params.now, origin, params.targetDeviceId, ...winnerArgs,
+             AND changes() = 1`,
+          params.now, origin, params.targetDeviceId,
         ));
+      } else {
+        statements.push(audit());
       }
 
-      statements.push(stmt(
-        db,
-        `INSERT INTO __scanlatch_audit
-          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
-         WHERE ${winnerSql}`,
-        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        ...winnerArgs,
-      ));
       statements.push(stmt(
         db,
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
@@ -957,6 +962,16 @@ export function createRepository(rawDb, origin) {
          WHERE origin = ? AND device_id = ? AND status = 'active'`,
         params.now, origin, params.targetDeviceId,
       );
+      // Directly after s1: one changed grant row authorizes exactly one audit,
+      // then the request/session follow-ups chain off that insert.
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
       // Keep the request row in sync so a revoked member can re-apply and
       // re-enter the pending queue (status = 'revoked' -> 'pending').
       const sRequest = stmt(
@@ -964,40 +979,22 @@ export function createRepository(rawDb, origin) {
         `UPDATE __scanlatch_requests
          SET status = 'revoked', updated_at = ?
          WHERE origin = ? AND device_id = ?
-           AND EXISTS (
-             SELECT 1 FROM __scanlatch_grants
-             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-           )`,
-        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
+           AND changes() = 1`,
+        params.now, origin, params.targetDeviceId,
       );
       const s2 = stmt(
         db,
         `UPDATE __scanlatch_sessions SET revoked_at = ?
          WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-           AND EXISTS (
-             SELECT 1 FROM __scanlatch_grants
-             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-           )`,
-        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
-      );
-      const s3 = stmt(
-        db,
-        `INSERT INTO __scanlatch_audit
-          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_grants
-           WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-         )`,
-        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        origin, params.targetDeviceId, params.now,
+           AND changes() = 1`,
+        params.now, origin, params.targetDeviceId,
       );
       const s4 = stmt(
         db,
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([s1, sRequest, s2, s3, s4]);
+      return batch([s1, sAudit, sRequest, s2, s4]);
     },
 
     adminRenew(params) {

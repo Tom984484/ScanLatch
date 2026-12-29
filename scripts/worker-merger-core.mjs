@@ -1114,11 +1114,12 @@ export function validateRulePath(rawPath) {
 export function validateRulePathList(raw) {
   const errors = [];
   const paths = [];
-  const text = typeof raw === "string" ? raw.trim() : "";
-  if (text === "") return { ok: true, paths, errors, empty: true };
+  if (raw === undefined || raw === null) return { ok: true, paths, errors, empty: true };
   if (typeof raw !== "string") {
     return { ok: false, paths, errors: [{ index: 0, value: String(raw), reason: "not_text" }], empty: false };
   }
+  const text = raw.trim();
+  if (text === "") return { ok: true, paths, errors, empty: true };
   const pieces = text.split(",");
   for (let i = 0; i < pieces.length; i += 1) {
     const value = pieces[i].trim();
@@ -1167,11 +1168,12 @@ export function validateRulePathList(raw) {
 export function validateRulePublicList(raw) {
   const errors = [];
   const entries = [];
-  const text = typeof raw === "string" ? raw.trim() : "";
-  if (text === "") return { ok: true, entries, errors, empty: true };
+  if (raw === undefined || raw === null) return { ok: true, entries, errors, empty: true };
   if (typeof raw !== "string") {
     return { ok: false, entries, errors: [{ index: 0, value: String(raw), reason: "not_text" }], empty: false };
   }
+  const text = raw.trim();
+  if (text === "") return { ok: true, entries, errors, empty: true };
   const pieces = text.split(",");
   for (let i = 0; i < pieces.length; i += 1) {
     const value = pieces[i].trim();
