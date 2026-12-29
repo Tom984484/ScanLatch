@@ -1,5 +1,6 @@
 package com.scanlatch.app
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -27,6 +28,10 @@ class ScanLatchTileService : TileService() {
         }
     }
 
+    // The lint detector flags the Intent overload even though it is only reached
+    // below API 34 (on 34+ the app targets UPSIDE_DOWN_CAKE and that overload
+    // throws, so the PendingIntent branch above is the one that runs).
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val intent = Intent(this, MainActivity::class.java).apply {
