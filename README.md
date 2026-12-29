@@ -28,7 +28,7 @@ ScanLatch 为 Cloudflare Workers / Pages 站点提供统一的访问门禁：未
 1. 打开在线拼接页 <https://tom984484.github.io/ScanLatch/>，或下载 [tools/scanlatch-worker-merger.html](tools/scanlatch-worker-merger.html) 后双击离线打开。
 2. 把现有 Worker 的 `worker.js` 全文粘贴进去，点击「拼接 Worker」，复制生成后的完整代码（也可以下载 `worker.js`）。
 3. 回到 Cloudflare 控制台 → Workers & Pages → 你的 Worker → Edit code，用合并后的代码替换并 Deploy。
-4. 在 Worker 的 Settings → Bindings 添加 D1 数据库，变量名填 `SCANLATCH_DB`；首次使用请在 D1 数据库的 Console 中执行一次 [edge/migrations/0001_init.sql](edge/migrations/0001_init.sql) 建表。
+4. 在 Worker 的 Settings → Bindings 添加 D1 数据库，变量名填 `SCANLATCH_DB`。合并后的代码会在首次请求时自动在 D1 中建表，无需手动执行 SQL。
 5. 在 Settings → Variables and Secrets 按下方[环境变量](#环境变量)填写必填项。
 
 > 拼接页全程在浏览器本地解析与合并，代码不会上传到任何服务器，也不会发出外部请求。再次粘贴已合并的文件，可以升级到新版片段或一键还原。
@@ -39,20 +39,22 @@ ScanLatch 为 Cloudflare Workers / Pages 站点提供统一的访问门禁：未
 2. 打开 Edit code，把 [edge/dist/demo-worker.js](edge/dist/demo-worker.js) 的全文粘贴进去并 Deploy。
 3. 在 Settings → Bindings 添加 D1 数据库绑定，变量名 `SCANLATCH_DB`（演示站首次请求会自动建表，无需手动迁移）。
 4. 在 Settings → Variables and Secrets 填写 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、`SCANLATCH_SESSION_SECRET` 等必填项。
-5. 用与 `SCANLATCH_ORIGIN` 一致的自定义域名访问，即可看到演示首页与内置门禁。
+5. 用与 `SCANLATCH_ORIGIN` 一致的域名访问，即可看到演示首页与内置门禁。
 
 ### 方式三：Pages / Wrangler 工程化集成
 
 - **Workers（Wrangler）**：参考 [edge/examples/worker](edge/examples/worker)。在 `index.js` 中 `import { withScanLatch } from "./edge/src/index.js"` 并包住你的 `fetch` 处理器；在 `wrangler.toml` 里绑定 D1、填写变量，并务必设置 `[assets] run_worker_first = true`（否则静态资源可能绕过门禁）。
 - **Cloudflare Pages**：参考 [edge/examples/pages](edge/examples/pages)。把 `edge/src/` 放进 Pages 项目，在 `functions/_middleware.js` 导出 `onRequest`，并在项目根目录提供 `_routes.json`（`include` 必须包含 `/*`，`exclude` 不要放行任何业务页面、API 或私有静态资源）。
 
-两种方式都只接受与 `SCANLATCH_ORIGIN` 完全一致的自定义域名访问；`*.workers.dev` 与 `*.pages.dev` 默认域名会返回 `403 origin_mismatch`。
+直接 import `edge/src/index.js` 不会自动建表，首次使用请在 D1 数据库的 Console 中执行一次 [edge/migrations/0001_init.sql](edge/migrations/0001_init.sql)。
+
+访问域名必须与 `SCANLATCH_ORIGIN` 完全一致，只有不一致时才会返回 `403 origin_mismatch`。没有绑定自定义域名时，把 `SCANLATCH_ORIGIN` 设成自己的 `https://xxx.workers.dev`（Pages 为 `https://xxx.pages.dev`）同样可以正常使用。
 
 ## 3 步完成配对
 
 1. **安装 App**：到 [Releases](https://github.com/Tom984484/ScanLatch/releases) 页面下载 `ScanLatch-v1.0.0-release.apk`，安装到 Android 8.0 及以上版本的手机。
 2. **在 App 里「添加站点」**：输入站点地址（例如 `https://panel.example.com`），App 会在这台手机上生成管理员密钥，并给出三行配置：`SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、`SCANLATCH_SESSION_SECRET`。
-3. **在 Cloudflare 绑定并填入配置**：Settings → Bindings 添加 D1 数据库，变量名 `SCANLATCH_DB`（演示站会自动建表；其他部署方式请在 D1 Console 执行一次 `edge/migrations/0001_init.sql`）；再到 Settings → Variables and Secrets 填入第 2 步的三行配置（两把密钥都选 Secret 类型）。然后用浏览器打开站点，用 App 扫码并在手机上核对确认，即可放行。
+3. **在 Cloudflare 绑定并填入配置**：Settings → Bindings 添加 D1 数据库，变量名 `SCANLATCH_DB`（方式一、方式二首次请求会自动建表；只有 Wrangler / Pages 直接 import `edge/src/index.js` 时，才需要在 D1 Console 执行一次 `edge/migrations/0001_init.sql`）；再到 Settings → Variables and Secrets 填入第 2 步的三行配置（两把密钥都选 Secret 类型）。然后用浏览器打开站点，用 App 扫码并在手机上核对确认，即可放行。
 
 ## 环境变量
 
