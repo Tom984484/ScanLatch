@@ -9,6 +9,9 @@ import androidx.biometric.BiometricManager.Authenticators
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -18,16 +21,26 @@ import java.util.concurrent.atomic.AtomicInteger
  * CryptoObject signer), the camera permission dialog, and the keyguard
  * credential confirmation. MainActivity/Lifecycle ON_STOP must not lock the app
  * while one of these is still in flight — the prompt itself fires ON_STOP.
+ *
+ * Every acquisition returns an idempotent [Handle]: releasing twice is a no-op,
+ * so callbacks, lifecycle observers and onDispose can all defensively release.
  */
 object ActiveSystemPrompt {
     private val active = AtomicInteger(0)
 
-    fun begin() {
-        active.incrementAndGet()
+    class Handle internal constructor() {
+        private val released = AtomicBoolean(false)
+
+        fun release() {
+            if (released.compareAndSet(false, true)) {
+                active.updateAndGet { if (it > 0) it - 1 else 0 }
+            }
+        }
     }
 
-    fun end() {
-        active.updateAndGet { if (it > 0) it - 1 else 0 }
+    fun acquire(): Handle {
+        active.incrementAndGet()
+        return Handle()
     }
 
     val isActive: Boolean
@@ -47,10 +60,17 @@ object ActiveSystemPrompt {
 object BiometricGate {
     private const val CREDENTIAL_REQUEST_CODE = 0x5CA7
 
+    /** An in-flight Keyguard credential confirmation (API 26-29 fallback). */
     private class PendingCredential(
+        activity: FragmentActivity,
+        val handle: ActiveSystemPrompt.Handle,
         val onSuccess: () -> Unit,
         val onError: (String) -> Unit,
-    )
+    ) {
+        private val activityRef = WeakReference(activity)
+        val activity: FragmentActivity? get() = activityRef.get()
+        var observer: LifecycleEventObserver? = null
+    }
 
     private var pendingCredential: PendingCredential? = null
 
@@ -132,8 +152,21 @@ object BiometricGate {
             }
             return
         }
+        val handle = ActiveSystemPrompt.acquire()
         val settled = AtomicBoolean(false)
-        val settle: () -> Unit = { if (settled.compareAndSet(false, true)) ActiveSystemPrompt.end() }
+        val destroyObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                // Host destroyed while the prompt is still up: release the count.
+                if (settled.compareAndSet(false, true)) handle.release()
+            }
+        }
+        activity.lifecycle.addObserver(destroyObserver)
+        val settle: () -> Unit = {
+            if (settled.compareAndSet(false, true)) {
+                handle.release()
+                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+            }
+        }
         val prompt = BiometricPrompt(
             activity,
             ContextCompat.getMainExecutor(activity),
@@ -168,13 +201,22 @@ object BiometricGate {
                 }
             }
             .build()
-        ActiveSystemPrompt.begin()
         try {
             prompt.authenticate(info)
         } catch (_: Exception) {
             settle()
             onError("无法启动生物识别验证")
         }
+    }
+
+    /** Release an in-flight Keyguard confirmation without invoking its callback. */
+    private fun dropPendingCredential(pending: PendingCredential) {
+        if (pendingCredential === pending) pendingCredential = null
+        pending.observer?.let { observer ->
+            runCatching { pending.activity?.lifecycle?.removeObserver(observer) }
+        }
+        pending.observer = null
+        pending.handle.release()
     }
 
     /**
@@ -188,29 +230,42 @@ object BiometricGate {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ): Boolean {
-        var begun = false
+        // Never overwrite an in-flight confirmation: release its handle and tell
+        // the previous caller it was cancelled.
+        pendingCredential?.let { old ->
+            dropPendingCredential(old)
+            old.onError("已取消身份验证")
+        }
         return try {
-            val km = keyguardManager(activity) ?: return false
-            if (!km.isDeviceSecure) return false
+            val km = keyguardManager(activity)
+            if (km == null || !km.isDeviceSecure) return false
             val intent = km.createConfirmDeviceCredentialIntent(title, subtitle) ?: return false
-            pendingCredential = PendingCredential(onSuccess, onError)
-            ActiveSystemPrompt.begin()
-            begun = true
+            val handle = ActiveSystemPrompt.acquire()
+            val pending = PendingCredential(activity, handle, onSuccess, onError)
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_DESTROY) {
+                    // Host destroyed with the Keyguard screen still pending.
+                    dropPendingCredential(pending)
+                }
+            }
+            pending.observer = observer
+            activity.lifecycle.addObserver(observer)
+            pendingCredential = pending
             activity.startActivityForResult(intent, CREDENTIAL_REQUEST_CODE)
             true
         } catch (_: Exception) {
-            pendingCredential = null
-            if (begun) ActiveSystemPrompt.end()
+            pendingCredential?.let { dropPendingCredential(it) }
             false
         }
     }
 
     /** Called from FragmentActivity.onActivityResult after super. */
-    fun onActivityResult(requestCode: Int, resultCode: Int) {
+    fun onActivityResult(activity: FragmentActivity, requestCode: Int, resultCode: Int) {
         if (requestCode != CREDENTIAL_REQUEST_CODE) return
         val pending = pendingCredential ?: return
-        pendingCredential = null
-        ActiveSystemPrompt.end()
+        if (pending.activity !== activity) return
+        dropPendingCredential(pending)
+        if (activity.isFinishing || activity.isDestroyed) return
         if (resultCode == Activity.RESULT_OK) pending.onSuccess() else pending.onError("已取消身份验证")
     }
 
@@ -239,8 +294,20 @@ object BiometricGate {
             onError("页面已关闭，请重试")
             return
         }
+        val handle = ActiveSystemPrompt.acquire()
         val settled = AtomicBoolean(false)
-        val settle: () -> Unit = { if (settled.compareAndSet(false, true)) ActiveSystemPrompt.end() }
+        val destroyObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                if (settled.compareAndSet(false, true)) handle.release()
+            }
+        }
+        activity.lifecycle.addObserver(destroyObserver)
+        val settle: () -> Unit = {
+            if (settled.compareAndSet(false, true)) {
+                handle.release()
+                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+            }
+        }
         val prompt = BiometricPrompt(
             activity,
             ContextCompat.getMainExecutor(activity),
@@ -273,7 +340,6 @@ object BiometricGate {
             .setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText("取消")
             .build()
-        ActiveSystemPrompt.begin()
         try {
             prompt.authenticate(info, cryptoObject)
         } catch (_: Exception) {

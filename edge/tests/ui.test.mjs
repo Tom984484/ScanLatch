@@ -99,6 +99,19 @@ test("renderScannerPage: $-sequences in the payload are inserted literally (no S
   new Function(scripts[1]);
 });
 
+test("renderScannerPage: a payload that contains another placeholder token is not re-substituted", () => {
+  const next = "/docs?q=__SITE_NAME_JSON__";
+  const html = renderScannerPage({ origin: ORIGIN, next, siteName: "Ops" });
+  assert.ok(html.includes(`var NEXT = ${JSON.stringify(next)};`), "next keeps the literal placeholder text");
+  assert.ok(html.includes('var SITE_NAME = "Ops";'), "site name placeholder is still filled from its own value");
+  assert.equal(html.split("__SITE_NAME_JSON__").length - 1, 1, "the token survives only inside NEXT");
+  // The inline page script must still be valid JavaScript after substitution.
+  const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
+  assert.equal(scripts.length, 2);
+  new Function(scripts[1]);
+  assert.ok(scripts[1].includes(JSON.stringify(next)), "script carries the exact next literal");
+});
+
 test("scanner page countdown is calibrated against serverNow (clockOffset)", () => {
   const html = renderScannerPage({ origin: ORIGIN });
   const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);

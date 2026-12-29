@@ -98,23 +98,30 @@ fun QrScannerDialog(
         )
     }
     var permissionDenied by remember { mutableStateOf(false) }
+    // The in-flight camera-permission dialog; null when none is pending.
+    var permissionHandle by remember { mutableStateOf<ActiveSystemPrompt.Handle?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         // The permission dialog pauses the activity; it is no longer in flight.
-        ActiveSystemPrompt.end()
+        permissionHandle?.release()
+        permissionHandle = null
         hasPermission = granted
         permissionDenied = !granted
     }
 
     fun requestCameraPermission() {
+        // Re-entrancy guard: one permission dialog at a time.
+        if (permissionHandle != null) return
         // A system dialog is about to cover the activity (fires ON_STOP): count it
         // so the app lock does not trigger and re-prompt when the dialog closes.
-        ActiveSystemPrompt.begin()
+        val handle = ActiveSystemPrompt.acquire()
+        permissionHandle = handle
         try {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         } catch (_: Exception) {
-            ActiveSystemPrompt.end()
+            handle.release()
+            permissionHandle = null
         }
     }
 
@@ -123,7 +130,12 @@ fun QrScannerDialog(
     }
 
     DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
+        onDispose {
+            // Dialog leaves composition with a permission request still in flight.
+            permissionHandle?.release()
+            permissionHandle = null
+            analysisExecutor.shutdown()
+        }
     }
 
     DisposableEffect(hasPermission, lifecycleOwner) {

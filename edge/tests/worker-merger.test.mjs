@@ -348,6 +348,36 @@ test("Windows CRLF files: merge, re-merge, strip and analyze stay byte-exact and
   assert.equal(merger.strip(upgraded.code).code, source);
 });
 
+test("a fresh merger instance re-analyzes and re-merges every merged form (no stale restored AST)", () => {
+  const cases = {
+    expression: "export default { async fetch() { return new Response(\"e\"); } };",
+    "named function": "export default async function foo(request) { return new Response(\"f\"); }",
+    "anonymous function": "export default async function (request) { return new Response(\"a\"); }",
+    "export { x as default }": "const x = { fetch() { return new Response(\"x\"); } };\nexport { x as default };",
+    crlf: "export default {\r\n  async fetch() { return new Response(\"c\"); },\r\n};\r\n",
+  };
+  for (const [name, source] of Object.entries(cases)) {
+    const first = merger.merge(source, { snippet: STUB_V1 });
+    assert.equal(first.ok, true, `${name}: initial merge failed: ${first.error?.message}`);
+    // A brand-new instance has an empty AST cache, so stripInternal() must hand
+    // back the AST of the RESTORED source (not the pre-restore rewrite).
+    const fresh = createWorkerMerger(acorn);
+    const analysis = fresh.analyze(first.code);
+    assert.equal(analysis.status, "merged", `${name}: fresh analyze returned ${analysis.code}`);
+    assert.equal(analysis.code, "merged");
+    assert.equal(analysis.form, first.form);
+    const again = fresh.merge(first.code, { snippet: STUB_V1 });
+    assert.equal(again.ok, true, `${name}: fresh merge failed: ${again.error?.code} ${again.error?.message}`);
+    assert.equal(again.code, first.code, `${name}: fresh re-merge must be byte-identical`);
+    assert.equal(fresh.strip(first.code).code, source, `${name}: strip restores the source`);
+
+    // merge() first on a fresh instance (no preceding analyze) too.
+    const freshMergeOnly = createWorkerMerger(acorn).merge(first.code, { snippet: STUB_V1 });
+    assert.equal(freshMergeOnly.ok, true, `${name}: merge-only fresh instance failed: ${freshMergeOnly.error?.code}`);
+    assert.equal(freshMergeOnly.code, first.code);
+  }
+});
+
 test("re-pasting a merged file is idempotent, upgrades in place and never nests withScanLatch", () => {
   const source = "const worker = { fetch() { return new Response(\"ok\"); } };\nexport default worker;";
   const once = merger.merge(source, { snippet: STUB_V1 });

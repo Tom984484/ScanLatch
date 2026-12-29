@@ -774,7 +774,7 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = nameInput,
-                onValueChange = { nameInput = sanitizeSiteNameInput(it) },
+                onValueChange = { nameInput = filterSiteNameInput(it) },
                 label = { Text("站点名称（可选）") },
                 placeholder = { Text("例如：生产后台") },
                 singleLine = true,
@@ -1359,7 +1359,7 @@ private fun AdminSiteScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = nameText,
-                        onValueChange = { nameText = sanitizeSiteNameInput(it) },
+                        onValueChange = { nameText = filterSiteNameInput(it) },
                         label = { Text("站点名称") },
                         placeholder = { Text("留空恢复默认") },
                         singleLine = true,

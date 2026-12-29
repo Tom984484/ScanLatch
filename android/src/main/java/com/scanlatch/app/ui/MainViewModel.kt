@@ -377,7 +377,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PurgeResult.Failed(e.message ?: "签名失败")
         } catch (e: ApiException) {
             val unreachable = e.statusCode == 0 || e.code == "network_error" || e.code == "not_found" ||
-                e.code == "invalid_response" || e.code == "invalid_url" || e.code.startsWith("http_")
+                e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
+                e.code.startsWith("http_")
             if (unreachable) PurgeResult.Unreachable(mapApiError(e)) else PurgeResult.Failed(mapApiError(e))
         } catch (_: Exception) {
             PurgeResult.Unreachable("网络异常")
@@ -949,6 +950,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "queue_full" -> "待审批队列已满。"
         "origin_mismatch" -> "站点域名校验失败。"
         "verify_code_mismatch" -> "核对码不一致，请重扫。"
+        "response_too_large" -> "站点响应过大。"
         else -> "请求失败（${e.code}）"
     }
 

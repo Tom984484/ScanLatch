@@ -123,18 +123,19 @@ async function dispatch(request, env, ctx, handler, next) {
     const configUrl = new URL(config.origin);
     const expectedHost = configUrl.host;
     const defaultPort = configUrl.protocol === "https:" ? "443" : "80";
-    let hostHeader = request.headers.get("Host");
-    if (hostHeader) {
-      hostHeader = hostHeader.trim().toLowerCase();
-      // A Host header may spell out the protocol's default port (:443 / :80)
-      // even though URL.host omits it; both forms are the same origin.
-      if (hostHeader.endsWith(`:${defaultPort}`)) {
-        hostHeader = hostHeader.slice(0, -(defaultPort.length + 1));
-      }
+    // Only when the configured origin has no explicit port may the Host header
+    // spell out that protocol's default port. Compare whole strings exactly —
+    // no suffix stripping, so ":443", whitespace-only Host or ":8443:443" fail.
+    const expectedHostWithDefaultPort =
+      configUrl.port === "" ? `${expectedHost}:${defaultPort}` : null;
+    const hostHeader = request.headers.get("Host");
+    if (hostHeader !== null) {
+      const normalizedHost = hostHeader.trim().toLowerCase();
+      const hostOk = normalizedHost === expectedHost ||
+        (expectedHostWithDefaultPort !== null && normalizedHost === expectedHostWithDefaultPort);
+      if (!hostOk) return originMismatch();
     }
-    if (url.origin !== config.origin || (hostHeader && hostHeader.toLowerCase() !== expectedHost)) {
-      return originMismatch();
-    }
+    if (url.origin !== config.origin) return originMismatch();
     const originHeader = request.headers.get("Origin");
     if (originHeader !== null && originHeader !== config.origin) {
       return originMismatch();

@@ -165,6 +165,13 @@ test("Host header may spell out the origin's default port; other hosts or ports 
     "panel.example.com:8443",
     "panel.example.com.evil.example:443",
     "evil.example:443",
+    // Boundary cases: no suffix-stripping is allowed any more.
+    ":443",
+    "   ",
+    "",
+    "panel.example.com:8443:443",
+    "panel.example.com:443:443",
+    ":443panel.example.com",
   ]) {
     const res = await call(env, "/", {
       headers: requestHeaders({ Accept: "text/html", Host: host }),

@@ -603,7 +603,16 @@ export function createWorkerMerger(acorn) {
       else snippetPosition = topIndex >= 0 && snippetBaseOffset <= topIndex ? "top" : "bottom";
     }
 
+    const beforeRestore = code;
     code = restoreLocalEdit(code, meta, warnings, baseAst);
+    if (code !== beforeRestore) {
+      // restoreLocalEdit rewrote the source (e.g. `const x = …` back to
+      // `export default …`), so the AST parsed from before the edit is stale and
+      // must never be handed back to inspectProgram(). Reuse a fresh cache hit
+      // only when it is for the restored text; otherwise force a re-parse.
+      if (cacheHint && cacheHint.source === code && cacheHint.ast) baseAst = cacheHint.ast;
+      else baseAst = null;
+    }
 
     return {
       ok: true,

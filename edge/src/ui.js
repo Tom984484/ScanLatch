@@ -1221,10 +1221,12 @@ var qrcodegen;
 </html>`;
 
 export function renderScannerPage({ origin, next = "/", siteName = "" }) {
-  // Callback replacers: a JSON payload containing "$'" / "$`" / "$$" must be
-  // inserted literally, never interpreted as a String.replace() pattern.
-  return HTML_HEAD
-    .replace("__ORIGIN_JSON__", () => scriptJson(origin))
-    .replace("__NEXT_JSON__", () => scriptJson(next))
-    .replace("__SITE_NAME_JSON__", () => scriptJson(typeof siteName === "string" ? siteName : ""));
+  // Single-pass replacement: a value such as next="/docs?q=__SITE_NAME_JSON__"
+  // must never be re-matched by a later placeholder in a chained replace().
+  const values = {
+    __ORIGIN_JSON__: scriptJson(origin),
+    __NEXT_JSON__: scriptJson(next),
+    __SITE_NAME_JSON__: scriptJson(typeof siteName === "string" ? siteName : ""),
+  };
+  return HTML_HEAD.replace(/__(?:ORIGIN|NEXT|SITE_NAME)_JSON__/g, (token) => values[token]);
 }

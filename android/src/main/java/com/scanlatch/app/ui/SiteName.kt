@@ -17,6 +17,17 @@ fun sanitizeSiteNameInput(raw: String): String {
     return if (cleaned.length > SITE_NAME_MAX) cleaned.take(SITE_NAME_MAX) else cleaned
 }
 
+/**
+ * Live text-field filter for the add-site / rename inputs: drops control
+ * characters and newlines and caps the length, but never trims. Trimming here
+ * would swallow a space the moment it is typed. Final trimming / whitespace
+ * collapsing stays in [sanitizeSiteNameInput] at save time.
+ */
+fun filterSiteNameInput(raw: String): String {
+    val cleaned = raw.replace(Regex("[\\u0000-\\u001F\\u007F-\\u009F]"), "")
+    return if (cleaned.length > SITE_NAME_MAX) cleaned.take(SITE_NAME_MAX) else cleaned
+}
+
 /** Bare host name of an origin (fallback label when neither custom nor server name exists). */
 fun originHost(origin: String): String =
     origin.removePrefix("https://").removePrefix("http://").trimEnd('/')

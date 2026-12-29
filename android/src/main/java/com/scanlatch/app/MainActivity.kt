@@ -29,7 +29,7 @@ class MainActivity : FragmentActivity() {
     // Routes the API 26-29 Keyguard credential confirmation result back to BiometricGate.
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        BiometricGate.onActivityResult(requestCode, resultCode)
+        BiometricGate.onActivityResult(this, requestCode, resultCode)
     }
 }
 
