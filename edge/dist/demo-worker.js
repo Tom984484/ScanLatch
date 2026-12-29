@@ -170,7 +170,12 @@ function validatePath(rawPath) {
     lower.includes("%5c") ||
     lower.includes("%00") ||
     lower.includes("%3f") ||
-    lower.includes("%23")
+    lower.includes("%23") ||
+    // Any "%25" is an encoded "%", i.e. a second round of percent-encoding
+    // (e.g. /admin%252fusers -> /admin%2fusers -> /admin/users). Rejecting it
+    // outright stops upstream double-decoding from turning a bypassed path
+    // into a protected one (400 invalid_path).
+    lower.includes("%25")
   ) {
     return null;
   }
@@ -258,19 +263,41 @@ function parseProtectPaths(raw) {
 }
 
 /**
- * Segment-exact prefix match against the canonical request path.
+ * Segment-exact prefix match against the request path.
  *   null/undefined -> true  (variable unset: protect the whole site)
  *   "/"            -> true  (every path)
  *   "/admin"       -> matches "/admin" and "/admin/..." but NEVER "/administrator"
+ *
+ * Hardened against encoding/case bypasses:
+ *   - matches BOTH the raw path and its single decodeURIComponent() form
+ *     (either one hitting a protected prefix marks the request protected), so
+ *     "/%61dmin" and "/%61dmin/users" can never slip past "/admin";
+ *   - comparisons are case-insensitive (".toLowerCase()"), so "/ADMIN" and
+ *     "/Admin/panel" are protected too.
+ * Double-encoded input (containing "%25") never reaches this function: it is
+ * rejected earlier by validatePath() as 400 invalid_path.
  */
-function matchesProtectPath(canonicalPath, protectPaths) {
-  if (typeof canonicalPath !== "string" || !canonicalPath.startsWith("/")) return false;
+function matchesProtectPath(rawPath, protectPaths) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
   if (protectPaths === null || protectPaths === undefined) return true;
   if (!Array.isArray(protectPaths)) return false;
-  for (const prefix of protectPaths) {
-    if (prefix === "/") return true;
-    if (canonicalPath === prefix) return true;
-    if (canonicalPath.startsWith(prefix) && canonicalPath.charAt(prefix.length) === "/") return true;
+
+  const candidates = [rawPath.toLowerCase()];
+  try {
+    const decoded = decodeURIComponent(rawPath);
+    if (typeof decoded === "string" && decoded !== rawPath) candidates.push(decoded.toLowerCase());
+  } catch {
+    // Malformed percent-encoding: only the raw form is compared.
+  }
+
+  for (const candidate of candidates) {
+    for (const prefix of protectPaths) {
+      if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
+      const lowered = prefix.toLowerCase();
+      if (lowered === "/") return true;
+      if (candidate === lowered) return true;
+      if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
+    }
   }
   return false;
 }
@@ -2787,7 +2814,8 @@ var qrcodegen;
       return ["请求过于频繁", "请稍候再试。"];
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
-       code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths"){
+       code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths" ||
+       code === "invalid_session_ttl" || code === "invalid_audit_retention_days"){
       return ["站点门禁未就绪", "错误码：" + code];
     }
     if(code === "origin_mismatch"){

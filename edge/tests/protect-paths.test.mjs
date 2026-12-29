@@ -11,7 +11,7 @@ import {
   resetTestState,
 } from "./helpers/test-helpers.mjs";
 import { withScanLatch } from "../src/index.js";
-import { matchesProtectPath, parseProtectPaths, ProtectPathsError } from "../src/origin.js";
+import { matchesProtectPath, parseProtectPaths, ProtectPathsError, validatePath } from "../src/origin.js";
 
 const admin = await createKeyIdentity("admin-protect");
 const schema = loadSchema();
@@ -74,6 +74,27 @@ test("matchesProtectPath: segment-exact prefixes, root matches all, null = whole
 
   assert.equal(matchesProtectPath("/admin", []), false, "an empty list protects nothing");
   assert.equal(matchesProtectPath("admin", ["/admin"]), false, "non-canonical paths never match");
+});
+
+test("matchesProtectPath: percent-encoded and upper-cased paths are still protected", () => {
+  // Raw OR single-decoded form hitting a prefix marks the request protected.
+  assert.equal(matchesProtectPath("/%61dmin", ["/admin"]), true);
+  assert.equal(matchesProtectPath("/%61dmin/users", ["/admin"]), true);
+  assert.equal(matchesProtectPath("/%61%64%6d%69%6e", ["/admin"]), true);
+  assert.equal(matchesProtectPath("/ADMIN", ["/admin"]), true);
+  assert.equal(matchesProtectPath("/Admin/panel", ["/admin"]), true);
+  assert.equal(matchesProtectPath("/ADMIN/users", ["/Admin"]), true, "prefix casing is normalised too");
+
+  // Still segment-exact after decoding: these must NOT become protected.
+  assert.equal(matchesProtectPath("/%61dministrator", ["/admin"]), false);
+  assert.equal(matchesProtectPath("/ADMINISTRATOR", ["/admin"]), false);
+  assert.equal(matchesProtectPath("/%61dmin-panel", ["/admin"]), false);
+
+  // Double encoding never reaches the matcher: validatePath rejects "%25".
+  assert.equal(validatePath("/admin%252fusers"), null);
+  assert.equal(validatePath("/%2561dmin"), null);
+  assert.equal(validatePath("/a%25b"), null);
+  assert.equal(validatePath("/%61dmin"), "/%61dmin", "single-encoded paths stay valid (and are matched above)");
 });
 
 test("parseProtectPaths: null when unset, trims trailing slashes, strict Fail-Closed on bad entries", () => {
@@ -231,6 +252,37 @@ test("protected paths keep the SCANLATCH_PUBLIC_PATHS whitelist and session gati
   const gated = await request(app, "/admin/other");
   assert.equal(gated.status, 200);
   assert.ok((await gated.text()).includes("/__scanlatch/challenge"));
+});
+
+test("SCANLATCH_PROTECT_PATHS=/admin is not bypassable via percent-encoding or letter case", async () => {
+  const app = setup({ SCANLATCH_PROTECT_PATHS: "/admin" });
+
+  for (const path of ["/%61dmin", "/%61dmin/users", "/ADMIN", "/Admin/panel"]) {
+    // HTML navigation still gets the scanner page (gated).
+    const page = await request(app, path);
+    assert.equal(page.status, 200, `${path} must be gated by the scanner page`);
+    assert.ok((await page.text()).includes("/__scanlatch/challenge"), `${path} must reach the scanner page`);
+
+    // Non-HTML callers get auth_required instead of the upstream handler.
+    const api = await request(app, path, { headers: { Accept: "application/json" } });
+    assert.equal(api.status, 401, `${path} must be gated`);
+    assert.equal((await api.json()).error, "auth_required");
+  }
+  assert.equal(app.captured.length, 0, "no encoded/cased variant may reach the upstream handler");
+
+  // Double-encoded separators are rejected outright before any gating decision.
+  for (const path of ["/admin%252fusers", "/%2561dmin", "/admin%252f%252e%252e%252fsecret"]) {
+    const res = await request(app, path);
+    assert.equal(res.status, 400, path);
+    assert.equal((await res.json()).error, "invalid_path");
+  }
+  assert.equal(app.captured.length, 0);
+
+  // The segment-exact rule still holds for the lookalike path.
+  const lookalike = await request(app, "/administrator");
+  assert.equal(lookalike.status, 200);
+  assert.equal(await lookalike.text(), "UPSTREAM_OK");
+  assert.equal(app.captured.length, 1);
 });
 
 test("invalid SCANLATCH_PROTECT_PATHS fails closed with 503 invalid_protect_paths", async () => {

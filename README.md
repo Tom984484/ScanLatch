@@ -124,7 +124,7 @@ export default { fetch: withScanLatch(async (request, env, ctx) => {
 | `SCANLATCH_AUDIT_RETENTION_DAYS` | 否 | 审计日志保留天数，默认 `7`，合法范围 `1`–`365`（非正整数/超范围 Fail-Closed）；随 `waitUntil` 节流清理自动删除超期记录 |
 | `SCANLATCH_NOTIFY_WEBHOOK` | 否 | Secret；新申请纯文本通知，仅公网 HTTPS、禁重定向 |
 
-用 `wrangler secret put` 配置上述 Secret；`SCANLATCH_ORIGIN`、`SCANLATCH_MODE`、`SCANLATCH_PUBLIC_PATHS`、`SCANLATCH_SESSION_TTL`、`SCANLATCH_SITE_NAME` 可作为普通 vars。管理员首次配置：在 App「添加站点」生成，复制 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS` 与一次性 `SCANLATCH_SESSION_SECRET`。管理员丢手机处置 Runbook 见 SPEC §6.3。
+用 `wrangler secret put` 配置上述 Secret；`SCANLATCH_ORIGIN`、`SCANLATCH_MODE`、`SCANLATCH_PUBLIC_PATHS`、`SCANLATCH_PROTECT_PATHS`、`SCANLATCH_SESSION_TTL`、`SCANLATCH_SITE_NAME`、`SCANLATCH_AUDIT_RETENTION_DAYS` 可作为普通 vars。管理员首次配置：在 App「添加站点」生成，复制 `SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS` 与一次性 `SCANLATCH_SESSION_SECRET`。管理员丢手机处置 Runbook 见 SPEC §6.3。
 
 ## Android 构建与测试
 
