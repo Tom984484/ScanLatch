@@ -1097,6 +1097,16 @@ const SESSION_LIST_PATH = "/__scanlatch/admin/session/list";
 const SESSION_REVOKE_PATH = "/__scanlatch/admin/session/revoke";
 const GRANT_POLICY_PATH = "/__scanlatch/admin/grant/policy";
 
+/* ---------------------- v2: granted-member list maintenance ---------------- */
+
+/** Admin edits the remark of a grant (mirrored to its request row). */
+const GRANT_REMARK_ACTION = "admin_grant_remark";
+/** Admin deletes one REVOKED grant row (active -> 409, blocked -> 409). */
+const GRANT_DELETE_ACTION = "admin_grant_delete";
+
+const GRANT_REMARK_PATH = "/__scanlatch/admin/grant/remark";
+const GRANT_DELETE_PATH = "/__scanlatch/admin/grant/delete";
+
 /* ------------------------- v2: member self-service ------------------------ */
 
 /**
@@ -1115,6 +1125,8 @@ const POLICY_DELETED_EVENT = "policy_deleted";
 const SESSION_REVOKED_EVENT = "session_revoked";
 const MEMBER_LEFT_EVENT = "member_left";
 const MEMBER_APPLY_WITHDRAWN_EVENT = "member_apply_withdrawn";
+const GRANT_REMARK_UPDATED_EVENT = "grant_remark_updated";
+const GRANT_DELETED_EVENT = "grant_deleted";
 
 const AUDIT_CATEGORIES = Object.freeze(["all", "login", "access", "admin", "security"]);
 
@@ -1129,7 +1141,13 @@ const AUDIT_DELETE_MAX_IDS = 100;
 const CATEGORY_EVENT_TYPES = Object.freeze({
   login: Object.freeze(["challenge_issued", "approval_submitted", "session_issued"]),
   access: Object.freeze(["access_applied", "grant_decided", MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT]),
-  admin: Object.freeze(["site_purged", "policy_upserted", "policy_deleted"]),
+  admin: Object.freeze([
+    "site_purged",
+    "policy_upserted",
+    "policy_deleted",
+    GRANT_REMARK_UPDATED_EVENT,
+    GRANT_DELETED_EVENT,
+  ]),
   // session_revoked is an explicit security event (admin single-session kick,
   // member revoke, logout). Unknown event types also fall into `security`.
   security: Object.freeze(["session_revoked"]),
@@ -1164,7 +1182,7 @@ function auditCategoryPredicate(category) {
   if (!list) return { sql: "1 = 0", params: [] };
   return { sql: `event_type IN (${list.map(() => "?").join(", ")})`, params: [...list] };
 }
-return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, POLICY_LIST_ACTION, POLICY_UPSERT_ACTION, POLICY_DELETE_ACTION, SESSION_LIST_ACTION, SESSION_REVOKE_ACTION, GRANT_POLICY_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_PATH, POLICY_DELETE_PATH, SESSION_LIST_PATH, SESSION_REVOKE_PATH, GRANT_POLICY_PATH, MEMBER_STATUS_ACTION, MEMBER_LEAVE_ACTION, MEMBER_STATUS_PATH, MEMBER_LEAVE_PATH, POLICY_UPSERTED_EVENT, POLICY_DELETED_EVENT, SESSION_REVOKED_EVENT, MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
+return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, POLICY_LIST_ACTION, POLICY_UPSERT_ACTION, POLICY_DELETE_ACTION, SESSION_LIST_ACTION, SESSION_REVOKE_ACTION, GRANT_POLICY_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_PATH, POLICY_DELETE_PATH, SESSION_LIST_PATH, SESSION_REVOKE_PATH, GRANT_POLICY_PATH, GRANT_REMARK_ACTION, GRANT_DELETE_ACTION, GRANT_REMARK_PATH, GRANT_DELETE_PATH, MEMBER_STATUS_ACTION, MEMBER_LEAVE_ACTION, MEMBER_STATUS_PATH, MEMBER_LEAVE_PATH, POLICY_UPSERTED_EVENT, POLICY_DELETED_EVENT, SESSION_REVOKED_EVENT, MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT, GRANT_REMARK_UPDATED_EVENT, GRANT_DELETED_EVENT, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
 })();
 
 /* ======================= edge/src/db.js ======================= */
@@ -1984,6 +2002,90 @@ function createRepository(rawDb, origin) {
         origin, params.nonce, params.nonceExpiresAt,
       );
       return batch([s1, s2, s3]);
+    },
+
+    /**
+     * Admin edit of a grant remark, one D1 batch. The audit row is written
+     * first (it captures the prior remark from the live row); the grant UPDATE
+     * is chained to that insert's one changed row, the request-row mirror is
+     * chained to the grant UPDATE, and the nonce is consumed in the same batch.
+     * An unknown device leaves every row untouched (route returns 404).
+     */
+    adminGrantRemark(params) {
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_remark_updated', ?, ?,
+                json_object('decision', 'grant_remark', 'remark', ?, 'prior_remark', COALESCE(g.remark, '')),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ?`,
+        origin, params.actorId, params.targetDeviceId, params.remark, params.clientIp, params.now,
+        origin, params.targetDeviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `UPDATE __scanlatch_grants SET remark = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND changes() = 1`,
+        params.remark, params.now, origin, params.targetDeviceId,
+      );
+      // Mirror into the request row when one exists (any status) so the
+      // pending list and later approvals never show a stale remark.
+      const sRequest = stmt(
+        db,
+        `UPDATE __scanlatch_requests SET remark = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND changes() = 1`,
+        params.remark, params.now, origin, params.targetDeviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAudit, sGrant, sRequest, sNonce]);
+    },
+
+    /**
+     * Admin deletes ONE revoked grant row, gated in SQL: the audit INSERT only
+     * fires for a status='revoked' row, the grant DELETE only fires when that
+     * insert changed a row, and the revoked request row (if any) is deleted
+     * only after the grant DELETE succeeded. Active and blocked rows are never
+     * touched — the route classifies the 409 from the live grant row.
+     */
+    adminGrantDelete(params) {
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_deleted', ?, ?,
+                json_object('decision', 'grant_delete', 'fingerprint', g.fingerprint,
+                            'remark', COALESCE(g.remark, ''), 'prior_status', g.status,
+                            'grant_version', g.grant_version),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'revoked'`,
+        origin, params.actorId, params.targetDeviceId, params.clientIp, params.now,
+        origin, params.targetDeviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `DELETE FROM __scanlatch_grants
+         WHERE origin = ? AND device_id = ? AND status = 'revoked' AND changes() = 1`,
+        origin, params.targetDeviceId,
+      );
+      const sRequest = stmt(
+        db,
+        `DELETE FROM __scanlatch_requests
+         WHERE origin = ? AND device_id = ? AND status = 'revoked' AND changes() = 1`,
+        origin, params.targetDeviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAudit, sGrant, sRequest, sNonce]);
     },
 
     /* -------------------------- v2: online sessions ------------------------- */
@@ -3966,7 +4068,7 @@ const __m9 = (() => {
   const { acceptsHtml, sanitizeNext } = __m1;
   const { validPolicyId, validatePolicyMethods, validatePolicyPaths } = __m0;
   const { changesOf, scheduleCleanup, UniqueConstraintError } = __m5;
-  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, GRANT_POLICY_ACTION, GRANT_POLICY_PATH, MEMBER_LEAVE_ACTION, MEMBER_LEAVE_PATH, MEMBER_STATUS_ACTION, MEMBER_STATUS_PATH, POLICY_DELETE_ACTION, POLICY_DELETE_PATH, POLICY_LIST_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_ACTION, POLICY_UPSERT_PATH, SESSION_LIST_ACTION, SESSION_LIST_PATH, SESSION_REVOKE_ACTION, SESSION_REVOKE_PATH, isAuditCategory } = __m4;
+  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, GRANT_DELETE_ACTION, GRANT_DELETE_PATH, GRANT_POLICY_ACTION, GRANT_POLICY_PATH, GRANT_REMARK_ACTION, GRANT_REMARK_PATH, MEMBER_LEAVE_ACTION, MEMBER_LEAVE_PATH, MEMBER_STATUS_ACTION, MEMBER_STATUS_PATH, POLICY_DELETE_ACTION, POLICY_DELETE_PATH, POLICY_LIST_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_ACTION, POLICY_UPSERT_PATH, SESSION_LIST_ACTION, SESSION_LIST_PATH, SESSION_REVOKE_ACTION, SESSION_REVOKE_PATH, isAuditCategory } = __m4;
   const { renderScannerPage } = __m7;
   const { buildApplyNotification, buildMemberLeaveNotification, buildMemberLogoutNotification, sendWebhook } = __m8;
 /**
@@ -3991,6 +4093,10 @@ const __m9 = (() => {
  *                          deny_paths[], methods[] (default ["*"])
  *   - admin_policy_delete: policy_id (409 policy_in_use while active grants exist)
  *   - admin_grant_policy: target_device_id, policy_id (null = clear)
+ *   - admin_grant_remark: target_device_id, remark ("" clears; control chars or
+ *                         > 100 chars are 400 invalid_remark)
+ *   - admin_grant_delete: target_device_id (only status='revoked'; active ->
+ *                         409 grant_not_active, blocked -> 409 grant_blocked)
  *   - admin_session_list: no extra fields (masked session_handle, never session_id)
  *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
  *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
@@ -4037,6 +4143,8 @@ const ADMIN_SIGNED_ACTIONS = new Set([
   SESSION_LIST_ACTION,
   SESSION_REVOKE_ACTION,
   GRANT_POLICY_ACTION,
+  GRANT_REMARK_ACTION,
+  GRANT_DELETE_ACTION,
 ]);
 
 const LOGIN_CSP =
@@ -4209,6 +4317,24 @@ function requireString(value, code = "invalid_request") {
 
 function validTargetId(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(value);
+}
+
+/** Same 100-char cap and whitespace normalisation as sanitizeRemark(). */
+const MAX_REMARK_CHARS = 100;
+
+/**
+ * Explicit admin remark edit. Unlike access_apply (where a member's free text
+ * is silently cleaned) an admin edit must never be silently truncated or have
+ * control characters stripped: both are rejected with 400 invalid_remark.
+ * Normalisation / length are the same as the stored v1 remark; "" clears it.
+ */
+function parseAdminRemark(raw) {
+  if (typeof raw !== "string") throw new ApiError(400, "invalid_remark");
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new ApiError(400, "invalid_remark");
+  if (raw.replace(/\s+/g, " ").trim().length > MAX_REMARK_CHARS) {
+    throw new ApiError(400, "invalid_remark");
+  }
+  return sanitizeRemark(raw);
 }
 
 function expireWindowValid(expMs, now) {
@@ -5593,6 +5719,92 @@ async function handleAdminGrantPolicy(request, config, repo) {
   });
 }
 
+/**
+ * Edit a grant's remark (any grant status) in one batch: grants.remark, the
+ * request-row mirror when present, one audit row and the consumed nonce.
+ */
+async function handleAdminGrantRemark(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const remark = parseAdminRemark(body.remark);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_REMARK_ACTION,
+    apiPath: GRANT_REMARK_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "remark" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantRemark({
+    targetDeviceId: body.target_device_id,
+    remark,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant UPDATE, chained to the audit INSERT.
+  if (changesOf(results[1]) === 0) throw new ApiError(404, "grant_not_found");
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    remark,
+    serverNow: now,
+  });
+}
+
+/**
+ * Delete ONE revoked grant row (plus its revoked request row, if any). Active
+ * and blocked grants are refusals: an active grant must be revoked first and
+ * a blocked device must never launder its block through a delete.
+ */
+async function handleAdminGrantDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_DELETE_ACTION,
+    apiPath: GRANT_DELETE_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "delete" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantDelete({
+    targetDeviceId: body.target_device_id,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant DELETE, chained to the status='revoked' audit INSERT.
+  if (changesOf(results[1]) === 0) {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    if (grant.status === "blocked") throw new ApiError(409, "grant_blocked");
+    throw new ApiError(409, "grant_not_active");
+  }
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    deleted: 1,
+    serverNow: now,
+  });
+}
+
 async function handleAdminSessionList(request, config, ctx, repo) {
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
@@ -5753,6 +5965,10 @@ async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminPolicyDelete(request, config, repo);
       case GRANT_POLICY_PATH:
         return await handleAdminGrantPolicy(request, config, repo);
+      case GRANT_REMARK_PATH:
+        return await handleAdminGrantRemark(request, config, repo);
+      case GRANT_DELETE_PATH:
+        return await handleAdminGrantDelete(request, config, repo);
       case SESSION_LIST_PATH:
         return await handleAdminSessionList(request, config, ctx, repo);
       case SESSION_REVOKE_PATH:

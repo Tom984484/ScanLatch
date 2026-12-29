@@ -813,6 +813,90 @@ export function createRepository(rawDb, origin) {
       return batch([s1, s2, s3]);
     },
 
+    /**
+     * Admin edit of a grant remark, one D1 batch. The audit row is written
+     * first (it captures the prior remark from the live row); the grant UPDATE
+     * is chained to that insert's one changed row, the request-row mirror is
+     * chained to the grant UPDATE, and the nonce is consumed in the same batch.
+     * An unknown device leaves every row untouched (route returns 404).
+     */
+    adminGrantRemark(params) {
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_remark_updated', ?, ?,
+                json_object('decision', 'grant_remark', 'remark', ?, 'prior_remark', COALESCE(g.remark, '')),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ?`,
+        origin, params.actorId, params.targetDeviceId, params.remark, params.clientIp, params.now,
+        origin, params.targetDeviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `UPDATE __scanlatch_grants SET remark = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND changes() = 1`,
+        params.remark, params.now, origin, params.targetDeviceId,
+      );
+      // Mirror into the request row when one exists (any status) so the
+      // pending list and later approvals never show a stale remark.
+      const sRequest = stmt(
+        db,
+        `UPDATE __scanlatch_requests SET remark = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND changes() = 1`,
+        params.remark, params.now, origin, params.targetDeviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAudit, sGrant, sRequest, sNonce]);
+    },
+
+    /**
+     * Admin deletes ONE revoked grant row, gated in SQL: the audit INSERT only
+     * fires for a status='revoked' row, the grant DELETE only fires when that
+     * insert changed a row, and the revoked request row (if any) is deleted
+     * only after the grant DELETE succeeded. Active and blocked rows are never
+     * touched — the route classifies the 409 from the live grant row.
+     */
+    adminGrantDelete(params) {
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_deleted', ?, ?,
+                json_object('decision', 'grant_delete', 'fingerprint', g.fingerprint,
+                            'remark', COALESCE(g.remark, ''), 'prior_status', g.status,
+                            'grant_version', g.grant_version),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'revoked'`,
+        origin, params.actorId, params.targetDeviceId, params.clientIp, params.now,
+        origin, params.targetDeviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `DELETE FROM __scanlatch_grants
+         WHERE origin = ? AND device_id = ? AND status = 'revoked' AND changes() = 1`,
+        origin, params.targetDeviceId,
+      );
+      const sRequest = stmt(
+        db,
+        `DELETE FROM __scanlatch_requests
+         WHERE origin = ? AND device_id = ? AND status = 'revoked' AND changes() = 1`,
+        origin, params.targetDeviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAudit, sGrant, sRequest, sNonce]);
+    },
+
     /* -------------------------- v2: online sessions ------------------------- */
 
     /**

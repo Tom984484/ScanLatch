@@ -20,6 +20,10 @@
  *                          deny_paths[], methods[] (default ["*"])
  *   - admin_policy_delete: policy_id (409 policy_in_use while active grants exist)
  *   - admin_grant_policy: target_device_id, policy_id (null = clear)
+ *   - admin_grant_remark: target_device_id, remark ("" clears; control chars or
+ *                         > 100 chars are 400 invalid_remark)
+ *   - admin_grant_delete: target_device_id (only status='revoked'; active ->
+ *                         409 grant_not_active, blocked -> 409 grant_blocked)
  *   - admin_session_list: no extra fields (masked session_handle, never session_id)
  *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
  *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
@@ -61,8 +65,12 @@ import {
   AUDIT_LIST_PATH,
   AUDIT_PAGE_DEFAULT_LIMIT,
   AUDIT_PAGE_MAX_LIMIT,
+  GRANT_DELETE_ACTION,
+  GRANT_DELETE_PATH,
   GRANT_POLICY_ACTION,
   GRANT_POLICY_PATH,
+  GRANT_REMARK_ACTION,
+  GRANT_REMARK_PATH,
   MEMBER_LEAVE_ACTION,
   MEMBER_LEAVE_PATH,
   MEMBER_STATUS_ACTION,
@@ -118,6 +126,8 @@ const ADMIN_SIGNED_ACTIONS = new Set([
   SESSION_LIST_ACTION,
   SESSION_REVOKE_ACTION,
   GRANT_POLICY_ACTION,
+  GRANT_REMARK_ACTION,
+  GRANT_DELETE_ACTION,
 ]);
 
 const LOGIN_CSP =
@@ -290,6 +300,24 @@ function requireString(value, code = "invalid_request") {
 
 function validTargetId(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(value);
+}
+
+/** Same 100-char cap and whitespace normalisation as sanitizeRemark(). */
+const MAX_REMARK_CHARS = 100;
+
+/**
+ * Explicit admin remark edit. Unlike access_apply (where a member's free text
+ * is silently cleaned) an admin edit must never be silently truncated or have
+ * control characters stripped: both are rejected with 400 invalid_remark.
+ * Normalisation / length are the same as the stored v1 remark; "" clears it.
+ */
+function parseAdminRemark(raw) {
+  if (typeof raw !== "string") throw new ApiError(400, "invalid_remark");
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new ApiError(400, "invalid_remark");
+  if (raw.replace(/\s+/g, " ").trim().length > MAX_REMARK_CHARS) {
+    throw new ApiError(400, "invalid_remark");
+  }
+  return sanitizeRemark(raw);
 }
 
 function expireWindowValid(expMs, now) {
@@ -1674,6 +1702,92 @@ async function handleAdminGrantPolicy(request, config, repo) {
   });
 }
 
+/**
+ * Edit a grant's remark (any grant status) in one batch: grants.remark, the
+ * request-row mirror when present, one audit row and the consumed nonce.
+ */
+async function handleAdminGrantRemark(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const remark = parseAdminRemark(body.remark);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_REMARK_ACTION,
+    apiPath: GRANT_REMARK_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "remark" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantRemark({
+    targetDeviceId: body.target_device_id,
+    remark,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant UPDATE, chained to the audit INSERT.
+  if (changesOf(results[1]) === 0) throw new ApiError(404, "grant_not_found");
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    remark,
+    serverNow: now,
+  });
+}
+
+/**
+ * Delete ONE revoked grant row (plus its revoked request row, if any). Active
+ * and blocked grants are refusals: an active grant must be revoked first and
+ * a blocked device must never launder its block through a delete.
+ */
+async function handleAdminGrantDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_DELETE_ACTION,
+    apiPath: GRANT_DELETE_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "delete" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantDelete({
+    targetDeviceId: body.target_device_id,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant DELETE, chained to the status='revoked' audit INSERT.
+  if (changesOf(results[1]) === 0) {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    if (grant.status === "blocked") throw new ApiError(409, "grant_blocked");
+    throw new ApiError(409, "grant_not_active");
+  }
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    deleted: 1,
+    serverNow: now,
+  });
+}
+
 async function handleAdminSessionList(request, config, ctx, repo) {
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
@@ -1834,6 +1948,10 @@ export async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminPolicyDelete(request, config, repo);
       case GRANT_POLICY_PATH:
         return await handleAdminGrantPolicy(request, config, repo);
+      case GRANT_REMARK_PATH:
+        return await handleAdminGrantRemark(request, config, repo);
+      case GRANT_DELETE_PATH:
+        return await handleAdminGrantDelete(request, config, repo);
       case SESSION_LIST_PATH:
         return await handleAdminSessionList(request, config, ctx, repo);
       case SESSION_REVOKE_PATH:

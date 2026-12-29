@@ -903,6 +903,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Edit a granted member's remark ("" clears it); updates the list in place. */
+    fun setGrantRemark(origin: String, targetDeviceId: String, remarkInput: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        // Same hygiene as the server-side sanitizeRemark(): control chars become
+        // spaces, whitespace collapses and the result is capped at 100 chars.
+        val remark = CryptoCodec.sanitizeRemark(remarkInput)
+        runAdminAction(origin, "修改成员备注") { signer ->
+            api.adminGrantRemark(origin, signer, kid, targetDeviceId, remark)
+            markGrantRemarkLocally(origin, targetDeviceId, remark)
+            notice.value = if (remark.isEmpty()) "已清空备注" else "已更新备注"
+        }
+    }
+
+    private fun markGrantRemarkLocally(origin: String, targetDeviceId: String, remark: String) {
+        val current = adminData.value[origin] ?: return
+        val grants = current.grants.map {
+            if (it.deviceId == targetDeviceId) {
+                it.copy(remark = remark, updatedAt = api.calibratedNow(origin))
+            } else {
+                it
+            }
+        }
+        adminData.value = adminData.value + (origin to current.copy(grants = grants))
+    }
+
+    /** Delete one revoked grant record from the admin list (server rejects active/blocked). */
+    fun deleteRevokedGrant(origin: String, targetDeviceId: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "删除授权记录") { signer ->
+            api.adminGrantDelete(origin, signer, kid, targetDeviceId)
+            val current = adminData.value[origin]
+            if (current != null) {
+                adminData.value = adminData.value + (
+                    origin to current.copy(grants = current.grants.filterNot { it.deviceId == targetDeviceId })
+                    )
+            }
+            notice.value = "已删除授权记录"
+        }
+    }
+
     /* ----------------------- v2: templates & sessions --------------------- */
 
     fun loadPolicies(origin: String) {
@@ -1491,6 +1533,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "already_decided" -> "该申请已被处理。"
         "grant_not_found" -> "未找到授权记录。"
         "grant_not_active" -> "授权当前不可操作。"
+        "grant_blocked" -> "该设备已被拉黑，不能通过删除绕过拉黑；请继续保留该记录。"
+        "invalid_remark" -> "备注无效：不能包含控制字符，且最长 100 个字符。"
         "policy_in_use" -> "该权限模板仍被有效授权引用，请先切换或吊销相关成员。"
         "invalid_policy_id" -> "权限模板 ID 无效或使用了保留名称。"
         "policy_not_found" -> "未找到该权限模板。"

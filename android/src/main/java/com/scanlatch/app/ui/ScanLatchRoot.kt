@@ -96,6 +96,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
@@ -454,6 +455,10 @@ private fun HomeScreen(
                                     text = "搜索站点名称 / 地址 / 指纹",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Clip,
+                                    modifier = Modifier.basicMarquee(),
                                 )
                             },
                             leadingIcon = {
@@ -1353,6 +1358,8 @@ private fun AdminSiteScreen(
     var revokeActorTarget by remember { mutableStateOf<String?>(null) }
     var renewTarget by remember { mutableStateOf<GrantInfo?>(null) }
     var revokeTarget by remember { mutableStateOf<GrantInfo?>(null) }
+    var grantRemarkTarget by remember { mutableStateOf<GrantInfo?>(null) }
+    var grantDeleteTarget by remember { mutableStateOf<GrantInfo?>(null) }
     var renameOpen by remember { mutableStateOf(false) }
     var confirmPurge by remember { mutableStateOf(false) }
     var unreachableReason by remember { mutableStateOf<String?>(null) }
@@ -1373,12 +1380,15 @@ private fun AdminSiteScreen(
     // BackHandler then handles the next press by returning to Screen.Home).
     val dialogOpen = approveTarget != null || pendingPolicyTarget != null || renewTarget != null || revokeTarget != null ||
         renameOpen || confirmPurge || unreachableReason != null || policyEditorOpen ||
-        policyDeleteTarget != null || grantPolicyTarget != null || revokeSessionTarget != null || revokeActorTarget != null
+        policyDeleteTarget != null || grantPolicyTarget != null || revokeSessionTarget != null || revokeActorTarget != null ||
+        grantRemarkTarget != null || grantDeleteTarget != null
     BackHandler(enabled = dialogOpen) {
         approveTarget = null
         pendingPolicyTarget = null
         renewTarget = null
         revokeTarget = null
+        grantRemarkTarget = null
+        grantDeleteTarget = null
         renameOpen = false
         confirmPurge = false
         unreachableReason = null
@@ -1610,6 +1620,8 @@ private fun AdminSiteScreen(
                             ensurePolicyTemplatesLoaded()
                             grantPolicyTarget = it
                         },
+                        onEditRemark = { grantRemarkTarget = it },
+                        onDeleteRevoked = { grantDeleteTarget = it },
                     )
 
                     tabKey == "权限模板" -> {
@@ -1825,6 +1837,86 @@ private fun AdminSiteScreen(
             },
             dismissButton = {
                 DialogSecondaryButton(text = "取消", onClick = { revokeTarget = null })
+            },
+        )
+    }
+
+    grantRemarkTarget?.let { grant ->
+        var remarkText by remember(grant.deviceId) { mutableStateOf(grant.remark) }
+        val tooLong = remarkText.length > 100
+        val hasControl = remarkText.any { it.isISOControl() }
+        val invalid = tooLong || hasControl
+        AlertDialog(
+            onDismissRequest = { grantRemarkTarget = null },
+            title = { DialogTitle("修改成员备注") },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    DialogHintText("短指纹 ${grant.fingerprint} · 仅管理员可见，留空保存即清空备注。")
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = remarkText,
+                        onValueChange = { remarkText = it.take(120) },
+                        label = { Text("备注") },
+                        placeholder = { Text("例如：张三的办公手机") },
+                        singleLine = true,
+                        isError = invalid,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    DialogHintText(
+                        text = if (invalid) {
+                            "不能包含控制字符，且最长 100 个字符（当前 ${remarkText.length}）。"
+                        } else {
+                            "${remarkText.length}/100"
+                        },
+                        color = if (invalid) colors.danger else null,
+                    )
+                }
+            },
+            confirmButton = {
+                DialogPrimaryButton(
+                    text = "保存",
+                    onClick = {
+                        val target = grant.deviceId
+                        val text = remarkText
+                        grantRemarkTarget = null
+                        gatedAdminAction(activity, viewModel, origin, "修改成员备注") {
+                            viewModel.setGrantRemark(origin, target, text)
+                        }
+                    },
+                    enabled = !invalid,
+                )
+            },
+            dismissButton = {
+                DialogSecondaryButton(text = "取消", onClick = { grantRemarkTarget = null })
+            },
+        )
+    }
+
+    grantDeleteTarget?.let { grant ->
+        AlertDialog(
+            onDismissRequest = { grantDeleteTarget = null },
+            title = { DialogTitle("删除授权记录") },
+            text = {
+                DialogBodyText(
+                    "将永久删除已吊销成员「${grant.remark.ifBlank { grant.fingerprint }}」的授权记录（短指纹 ${grant.fingerprint}）。\n\n此操作不可恢复；该成员之后仍可重新扫码申请。",
+                )
+            },
+            confirmButton = {
+                DialogDangerButton(
+                    text = "删除记录",
+                    onClick = {
+                        val target = grant.deviceId
+                        grantDeleteTarget = null
+                        gatedAdminAction(activity, viewModel, origin, "删除授权记录") {
+                            viewModel.deleteRevokedGrant(origin, target)
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                DialogSecondaryButton(text = "取消", onClick = { grantDeleteTarget = null })
             },
         )
     }
@@ -2065,6 +2157,8 @@ private fun GrantsTab(
     onRenew: (GrantInfo) -> Unit,
     onRevoke: (GrantInfo) -> Unit,
     onPolicy: (GrantInfo) -> Unit = {},
+    onEditRemark: (GrantInfo) -> Unit = {},
+    onDeleteRevoked: (GrantInfo) -> Unit = {},
 ) {
     val colors = LocalScanLatchColors.current
     if (data.grants.isEmpty()) {
@@ -2087,11 +2181,27 @@ private fun GrantsTab(
                 Column(Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.Top) {
                         Column(Modifier.weight(1f)) {
-                            Text(
-                                text = grant.remark.ifBlank { "（无备注）" },
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.textPrimary,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = grant.remark.ifBlank { "（无备注）" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                // Explicit edit affordance right next to the remark text.
+                                IconButton(
+                                    onClick = { onEditRemark(grant) },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Edit,
+                                        contentDescription = "修改成员备注",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
                             Spacer(Modifier.height(5.dp))
                             Text(
                                 text = "短指纹 ${grant.fingerprint}",
@@ -2146,6 +2256,18 @@ private fun GrantsTab(
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, colors.border),
                         ) { Text("切换权限模板") }
+                    }
+                    if (grant.status == "revoked") {
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = { onDeleteRevoked(grant) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.5f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.danger),
+                        ) { Text("删除记录", fontWeight = FontWeight.SemiBold) }
                     }
                 }
             }
@@ -2517,6 +2639,8 @@ private fun auditLabel(eventType: String): String = when (eventType) {
     "site_purged" -> "删除站点"
     "member_left" -> "成员主动退出"
     "member_apply_withdrawn" -> "成员撤回申请"
+    "grant_remark_updated" -> "修改成员备注"
+    "grant_deleted" -> "删除授权记录"
     else -> eventType
 }
 

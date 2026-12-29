@@ -303,6 +303,41 @@ class ScanLatchApi {
         decision = "policy",
     )
 
+    /** Admin edit of a granted member's remark ("" clears it). */
+    suspend fun adminGrantRemark(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        targetDeviceId: String,
+        remark: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/grant/remark",
+        action = "admin_grant_remark",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("target_device_id" to targetDeviceId, "remark" to remark),
+        targetDeviceId = targetDeviceId,
+        decision = "remark",
+    )
+
+    /** Admin delete of one REVOKED grant record (active/blocked are 409 refusals). */
+    suspend fun adminGrantDelete(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        targetDeviceId: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/grant/delete",
+        action = "admin_grant_delete",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("target_device_id" to targetDeviceId),
+        targetDeviceId = targetDeviceId,
+        decision = "delete",
+    )
+
     /* ------------------------ v2: online sessions ------------------------- */
 
     suspend fun adminSessionList(origin: String, signer: PayloadSigner, kid: String): List<OnlineSession> {
