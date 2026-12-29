@@ -92,6 +92,7 @@ export async function buildWorkerMerger() {
 
   const replacements = [
     ["%%BRAND_SVG%%", brand.MARK_SVG],
+    ["%%FAVICON_SVG%%", encodeURIComponent(brand.MARK_SVG)],
     ["%%ACORN%%", acornSource],
     ["%%CORE%%", coreSource],
     ["%%SNIPPET_JSON%%", jsonForInlineScript(snippet)],
@@ -106,7 +107,12 @@ export async function buildWorkerMerger() {
 
   // Zero external references: no script src, no link href, no remote CSS/url().
   if (/<script\b[^>]*\bsrc\s*=/i.test(html)) throw new Error("generated page must not load external scripts");
-  if (/<link\b[^>]*\bhref\s*=/i.test(html)) throw new Error("generated page must not load external stylesheets");
+  for (const tag of html.match(/<link\b[^>]*>/gi) ?? []) {
+    const href = /\bhref\s*=\s*"([^"]*)"/i.exec(tag)?.[1] ?? "";
+    if (!/^data:image\/svg\+xml,/i.test(href)) {
+      throw new Error("generated page must not load external stylesheets");
+    }
+  }
   if (/@import\s+(?:url\()?["']?https?:/i.test(html)) throw new Error("generated page must not @import remote CSS");
   if (/url\(\s*["']?https?:/i.test(html)) throw new Error("generated page must not reference remote url() assets");
 
