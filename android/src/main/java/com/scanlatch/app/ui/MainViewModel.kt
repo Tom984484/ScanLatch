@@ -354,6 +354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
+                    mode = existing?.mode ?: "",
                 )
                 val updated = sites.value.filterNot { it.origin == origin } + record
                 saveSites(updated)
@@ -443,6 +444,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 site
             }
+        }
+        if (updated != latest) saveSites(updated)
+    }
+
+    /** Cache SCANLATCH_MODE so admin tabs render without a single/multi flash. */
+    private fun adoptServerMode(origin: String, mode: String) {
+        val normalized = mode.trim().lowercase()
+        if (normalized != "single" && normalized != "multi") return
+        val latest = sites.value
+        val updated = latest.map { site ->
+            if (site.origin == origin && site.mode != normalized) site.copy(mode = normalized) else site
         }
         if (updated != latest) saveSites(updated)
     }
@@ -579,12 +591,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val latest = sites.value
             val merged = latest.map { site ->
                 val count = pendingCounts[site.origin]
-                val serverName = dataUpdates[site.origin]?.siteName?.trim().orEmpty()
+                val data = dataUpdates[site.origin]
+                val serverName = data?.siteName?.trim().orEmpty()
+                val serverMode = data?.mode?.trim().orEmpty()
                 var next = site
                 if (!site.isCustomName && serverName.isNotEmpty() && site.displayName != serverName) {
                     next = next.copy(displayName = serverName)
                 }
                 if (count != null && next.pendingCount != count) next = next.copy(pendingCount = count)
+                if ((serverMode == "single" || serverMode == "multi") && next.mode != serverMode) {
+                    next = next.copy(mode = serverMode)
+                }
                 next
             }
             if (merged != latest) saveSites(merged)
@@ -619,6 +636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 adminData.value = adminData.value + (origin to data)
                 updatePendingCount(origin, data.pending.size)
                 adoptServerSiteName(origin, data.siteName)
+                adoptServerMode(origin, data.mode)
                 adminError.value = null
             } catch (e: DeviceKeyException) {
                 reportKeyProblem(origin, SiteRole.ADMIN, e)
@@ -754,7 +772,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun upsertPolicy(
+    /** Save a template; returns null on success or a user-facing error while keeping the editor open. */
+    suspend fun upsertPolicy(
         origin: String,
         policyId: String,
         name: String,
@@ -762,14 +781,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         allowPaths: List<String>,
         denyPaths: List<String>,
         methods: List<String>,
-    ) {
-        val site = sites.value.firstOrNull { it.origin == origin } ?: return
-        val kid = site.kid ?: return
-        runAdminAction(origin, "保存权限模板") { signer ->
+    ): String? = withContext(Dispatchers.IO) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return@withContext "站点不存在"
+        val kid = site.kid ?: return@withContext "本机缺少管理员标识"
+        if (site.role != SiteRole.ADMIN) return@withContext "本机不是管理员"
+        try {
+            val signer = signerFor(
+                keyManager.aliasFor(origin),
+                "保存权限模板",
+                biometricSubtitle("保存权限模板", resolveSiteName(origin, site)),
+            )
             api.adminPolicyUpsert(origin, signer, kid, policyId, name, description, allowPaths, denyPaths, methods)
-            val items = api.adminPolicyList(origin, signer, kid)
-            policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            try {
+                val items = api.adminPolicyList(origin, signer, kid)
+                policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            } catch (_: Exception) {
+                // The upsert succeeded; a failed list refresh must not keep the editor open.
+            }
             notice.value = "权限模板已保存"
+            null
+        } catch (e: DeviceKeyException) {
+            reportKeyProblem(origin, SiteRole.ADMIN, e)
+            e.message ?: "保存失败"
+        } catch (e: ApiException) {
+            val message = mapApiError(e)
+            adminError.value = message
+            message
+        } catch (_: Exception) {
+            "保存失败，请稍后重试"
         }
     }
 
@@ -831,12 +870,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (v != 1) return
         val normalized = OriginNormalizer.normalize(origin) ?: return
         if (!SID_RE.matches(sid) || !CODE_RE.matches(code) || exp <= 0L) return
-        if (!handledDeepLinkSids.add(sid)) return
         if (sites.value.none { it.origin == normalized }) {
             scanFromDeepLink.value = false
             notice.value = "该站点未添加：请先核验站点地址并手动添加"
             return
         }
+        if (!handledDeepLinkSids.add(sid)) return
         val payload = JSONObject()
             .put("v", 1)
             .put("origin", normalized)
@@ -950,6 +989,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 adoptServerSiteName(qr.origin, probe.siteName)
+                adoptServerMode(qr.origin, probe.mode)
                 when (probe.status) {
                     "admin", "member" -> {
                         if (local == null) {
@@ -1094,6 +1134,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
+                    pinned = existing?.pinned ?: false,
+                    mode = existing?.mode ?: current.probe.mode,
                 )
                 val updated = sites.value.filterNot { it.origin == current.origin } + record
                 saveSites(updated)
@@ -1153,6 +1195,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "already_decided" -> "该申请已被处理。"
         "grant_not_found" -> "未找到授权记录。"
         "grant_not_active" -> "授权当前不可操作。"
+        "policy_in_use" -> "该权限模板仍被有效授权引用，请先切换或吊销相关成员。"
+        "invalid_policy_id" -> "权限模板 ID 无效或使用了保留名称。"
+        "policy_not_found" -> "未找到该权限模板。"
+        "invalid_path" -> "路径非法：需以 / 开头，且不能包含 ?、#、..、//、\\ 或编码陷阱。"
+        "invalid_method" -> "HTTP 方法无效，仅支持 GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS 或 *。"
+        "session_not_found" -> "该在线会话不存在或已下线。"
+        "single_mode_only" -> "站点处于单人模式（single），成员与权限模板管理不可用。"
         "rate_limited" -> "操作过于频繁，请稍后重试。"
         "queue_full" -> "待审批队列已满。"
         "origin_mismatch" -> "站点域名校验失败。"

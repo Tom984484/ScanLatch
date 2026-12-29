@@ -167,7 +167,9 @@ export function parseCommaPaths(raw, options = {}) {
     const entry = piece.trim();
     if (entry === "") throw ErrorType(code);
     if (!entry.startsWith("/")) throw ErrorType(code);
-    if (entry.includes("?") || entry.includes("#") || entry.includes("\\")) throw ErrorType(code);
+    if (entry.includes("?") || entry.includes("#") || entry.includes("\\") || entry.includes(":")) {
+      throw ErrorType(code);
+    }
     if (entry.includes("..")) throw ErrorType(code);
     if (PATH_RULE_CONTROL.test(entry)) throw ErrorType(code);
     if (validatePath(entry) !== entry) throw ErrorType(code);
@@ -215,7 +217,8 @@ export function parseMethodPathList(raw, options = {}) {
     }
     const method = entry.slice(0, colon).trim();
     const path = entry.slice(colon + 1).trim();
-    if (!METHOD_RE.test(method.toUpperCase())) {
+    const normalizedMethod = method.toUpperCase();
+    if (!METHOD_RE.test(normalizedMethod) || !HTTP_METHODS.includes(normalizedMethod)) {
       errors.push({ index, value: entry, reason: "invalid_method" });
       return;
     }
@@ -239,7 +242,7 @@ export function parseMethodPathList(raw, options = {}) {
       errors.push({ index, value: entry, reason: "invalid_path" });
       return;
     }
-    entries.push({ method: method.toUpperCase(), path });
+    entries.push({ method: normalizedMethod, path });
   });
   return { entries, errors };
 }
@@ -261,7 +264,7 @@ export function validatePolicyPaths(input) {
     const value = item.trim();
     if (value === "" || value.length > 2048) return { ok: false, error: "invalid_path" };
     if (!value.startsWith("/")) return { ok: false, error: "invalid_path" };
-    if (value.includes("?") || value.includes("#") || value.includes("\\")) {
+    if (value.includes("?") || value.includes("#") || value.includes("\\") || value.includes(":")) {
       return { ok: false, error: "invalid_path" };
     }
     // ".." anywhere in a configured prefix is ambiguous; reject outright.

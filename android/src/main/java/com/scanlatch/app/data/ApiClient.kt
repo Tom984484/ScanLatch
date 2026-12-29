@@ -546,7 +546,7 @@ class ScanLatchApi {
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-            .header("User-Agent", "ScanLatch-Android/1.0")
+            .header("User-Agent", "ScanLatch-Android/2.0")
             .post(bodyString.toRequestBody(jsonMedia))
         if (signature != null) builder.header("X-ScanLatch-Signature", signature)
         val response = try {

@@ -36,6 +36,8 @@ export function loadSchema() {
     "ALTER TABLE __scanlatch_grants ADD COLUMN policy_id TEXT;",
     "ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER;",
     policies,
+    "CREATE INDEX IF NOT EXISTS idx_sl_grants_policy ON __scanlatch_grants (origin, policy_id);",
+    "INSERT INTO __scanlatch_meta (key, value) VALUES ('schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = '2';",
   ].join("\n");
 }
 

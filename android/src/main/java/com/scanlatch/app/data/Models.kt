@@ -18,6 +18,8 @@ data class SiteRecord(
     val isCustomName: Boolean = false,
     /** Locally pinned on the home screen (pinned sites sort above the rest). */
     val pinned: Boolean = false,
+    /** Last server-reported SCANLATCH_MODE ("single" / "multi"), cached to avoid tab flash. */
+    val mode: String = "",
 )
 
 /** One-time material shown after generating/resetting an admin key; the secret is never persisted. */

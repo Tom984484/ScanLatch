@@ -138,6 +138,11 @@ export const POST_ALTER_SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_sl_grants_policy ON __scanlatch_grants (origin, policy_id)`,
 ];
 
+/** Written only after every DDL/ALTER/INDEX statement in ensureSchema succeeded. */
+const SCHEMA_VERSION_2_STATEMENT =
+  `INSERT INTO __scanlatch_meta (key, value) VALUES ('schema_version', '2')
+   ON CONFLICT(key) DO UPDATE SET value = '2'`;
+
 const SCHEMA_PROMISES = new WeakMap();
 
 async function columnNames(db, table) {
@@ -175,6 +180,7 @@ export function ensureSchema(db) {
       followUps.push("ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER");
     }
     followUps.push(...POST_ALTER_SCHEMA_STATEMENTS);
+    followUps.push(SCHEMA_VERSION_2_STATEMENT);
     await db.batch(followUps.map((sql) => db.prepare(sql)));
   })().catch((error) => {
     // A failed migration must never poison later requests in this isolate.
@@ -657,11 +663,8 @@ export function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'policy_deleted', ?, ?, ?, ?, ?
-         WHERE NOT EXISTS (
-           SELECT 1 FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?
-         )`,
+         WHERE changes() = 1`,
         origin, params.actorId, params.policyId, params.detailJson, params.clientIp, params.now,
-        origin, params.policyId,
       );
       const s3 = stmt(
         db,
@@ -717,6 +720,26 @@ export function createRepository(rawDb, origin) {
          WHERE s.origin = ? AND s.revoked_at IS NULL AND s.expires_at > ?
          ORDER BY s.created_at DESC LIMIT 500`,
         origin, now,
+      );
+    },
+
+    /**
+     * Stable keyset page used only for handle-based revocation lookup. The
+     * UI listing above may stay capped, but a revoke must find a session even
+     * when more than 500 sessions are active.
+     */
+    listActiveSessionPage(now, afterSessionId = "", limit = 500) {
+      const size = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 500), 500);
+      return all(
+        `SELECT s.session_id, s.role, s.actor_id, s.created_at, s.last_seen_at, s.expires_at,
+                s.client_ua, g.policy_id AS policy_id
+         FROM __scanlatch_sessions s
+         LEFT JOIN __scanlatch_grants g
+           ON g.origin = s.origin AND g.device_id = s.actor_id AND s.role = 'member'
+         WHERE s.origin = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND s.session_id > ?
+         ORDER BY s.session_id ASC LIMIT ?`,
+        origin, now, String(afterSessionId ?? ""), size,
       );
     },
 

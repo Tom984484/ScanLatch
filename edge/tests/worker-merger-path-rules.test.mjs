@@ -11,7 +11,14 @@ import {
   validateRulePathList,
   validateRulePublicList,
 } from "../../scripts/worker-merger-core.mjs";
-import { matchesPathPrefix, validatePath } from "../src/path-policy.js";
+import {
+  matchesPathPrefix,
+  parseCommaPaths,
+  parseMethodPathList,
+  validatePath,
+  validatePolicyPaths,
+} from "../src/path-policy.js";
+import { parsePublicPaths } from "../src/origin.js";
 
 test("merger path helper: urlToPath extracts the raw path and flags query/fragment", () => {
   assert.equal(urlToPath("https://panel.example.com/admin/users?tab=1#top").path, "/admin/users");
@@ -46,9 +53,9 @@ test("merger path helper: per-list validation mirrors the Worker fail-closed rul
   assert.equal(validateRulePathList("/a\u0000b").errors[0].reason, "control_char");
   assert.equal(validateRulePathList("  ").empty, true);
 
-  const pub = validateRulePublicList("GET:/health, post:/x, GET:/a?b=1, /x, GET:relative, GET:/%2f");
+  const pub = validateRulePublicList("GET:/health, post:/x, FETCH:/x, GET:/a?b=1, /x, GET:relative, GET:/%2f");
   assert.equal(pub.ok, false);
-  assert.deepEqual(pub.entries, [{ method: "GET", path: "/health" }]);
+  assert.deepEqual(pub.entries, [{ method: "GET", path: "/health" }, { method: "POST", path: "/x" }]);
   const reasons = pub.errors.map((e) => e.reason);
   for (const reason of ["invalid_method", "query_or_fragment", "missing_method", "missing_slash", "invalid_path"]) {
     assert.ok(reasons.includes(reason), `missing reason ${reason}`);
@@ -84,7 +91,7 @@ test("merger path helper: combined validation reports PUBLIC x ADMIN_ONLY confli
 
   const invalidBoth = validatePathRules({
     protectPaths: "admin",
-    publicPaths: "get:/health",
+    publicPaths: "GET:/x?y=1",
     adminOnlyPaths: "/admin?x=1",
   });
   assert.equal(invalidBoth.ok, false);
@@ -111,6 +118,60 @@ test("merger path helper stays in lock-step with edge/src/path-policy.js", () =>
       );
     }
   }
+});
+
+test("runtime and offline path-rule validators agree on method case and pure-path colons", () => {
+  const publicInputs = [
+    "GET:/health",
+    "post:/webhook",
+    "Post:/x, get:/y",
+    "FETCH:/bad",
+    "/no-method",
+    "GET:relative",
+    "GET:/a?b=1",
+    "GET:/%2f",
+    "GET:/a:b",
+    "",
+  ];
+  for (const input of publicInputs) {
+    const runtime = parseMethodPathList(input);
+    const offline = validateRulePublicList(input);
+    assert.equal(offline.ok, runtime.errors.length === 0, `public validity parity: ${input}`);
+    assert.deepEqual(offline.entries, runtime.entries, `public normalization parity: ${input}`);
+  }
+  assert.deepEqual(validateRulePublicList("post:/webhook").entries, [{ method: "POST", path: "/webhook" }]);
+  assert.equal(parseMethodPathList("get:/x").entries[0].method, "GET");
+  assert.equal(parsePublicPaths("post:/x").has("POST:/x"), true, "runtime PUBLIC_PATHS normalizes method case");
+
+  const pureInputs = [
+    "/admin, /api/admin/",
+    "/a:b",
+    "GET:/admin",
+    "admin",
+    "/a?b=1",
+    "/a#f",
+    "/a/../b",
+    "/a//b",
+    "/%2fadmin",
+    "/a\\b",
+    "",
+  ];
+  for (const input of pureInputs) {
+    let runtimeOk = true;
+    let runtimePaths = [];
+    try {
+      runtimePaths = [...(parseCommaPaths(input) ?? [])];
+    } catch {
+      runtimeOk = false;
+    }
+    const offline = validateRulePathList(input);
+    assert.equal(offline.ok, runtimeOk, `pure-path validity parity: ${input}`);
+    if (runtimeOk) assert.deepEqual(offline.paths, runtimePaths, `pure-path normalization parity: ${input}`);
+  }
+  // Colon is forbidden in pure path prefixes on BOTH sides (policy templates too).
+  assert.equal(validateRulePathList("/a:b").errors[0].reason, "colon_not_allowed");
+  assert.throws(() => parseCommaPaths("/a:b", { code: "invalid_admin_only_paths" }));
+  assert.equal(validatePolicyPaths(["/a:b"]).ok, false);
 });
 
 test("merger page inlines the path-rule panel and exposes it without any external asset", () => {

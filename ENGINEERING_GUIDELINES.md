@@ -69,7 +69,7 @@
    - **删除保护**：存在任何 `status = 'active'` 的 grant 引用该模板时，一律返回 `409` + `{ "error": "policy_in_use", "active_grants": N }`，不提供强制删除暗门。
    - 索引：`idx_sl_grants_policy ON __scanlatch_grants (origin, policy_id)`。
 3. **双轨幂等迁移与性能**：
-   - `edge/migrations/0002_v2_policies.sql` **仅包含幂等 DDL**（`CREATE TABLE IF NOT EXISTS` 与 `CREATE INDEX IF NOT EXISTS`），严禁写入无法条件执行的 `ALTER TABLE`。
+   - `edge/migrations/0002_v2_policies.sql` **仅包含幂等 DDL**（`CREATE TABLE IF NOT EXISTS`），严禁写入无法条件执行的 `ALTER TABLE`；`idx_sl_grants_policy` 由 `ensureSchema()` 在补列后创建，并在成功后把 `__scanlatch_meta.schema_version` 更新为 `'2'`。
    - 存量表列扩展（`__scanlatch_grants.policy_id TEXT`、`__scanlatch_sessions.last_seen_at INTEGER`）由运行时 `ensureSchema(db)` 检查 `PRAGMA table_info(...)` 后按需执行 `ALTER TABLE`。
    - `ensureSchema(db)` 必须在模块级使用 `Promise` 缓存并发初始化（单 Isolate 冷启动仅执行一次，避免每请求重复跑 `PRAGMA`）；若初始化失败必须清除缓存并抛出 `ConfigError("schema_migration_failed")` 保持 Fail-Closed。
 4. **原子性与向后兼容**：
@@ -142,16 +142,16 @@
 | `admin_policy_delete` | `/__scanlatch/admin/policy/delete` | `policy_id` / `""` |
 | `admin_grant_policy` | `/__scanlatch/admin/grant/policy` | `target_device_id` / `"policy"` |
 | `admin_session_list` | `/__scanlatch/admin/session/list` | `""` / `""` |
-| `admin_session_revoke` | `/__scanlatch/admin/session/revoke` | `session_handle` 或 `target_actor_id`（缺省 = 签名者自身 `actor_id`）/ `"session"` 或 `"actor"` |
+| `admin_session_revoke` | `/__scanlatch/admin/session/revoke` | `session_handle` XOR `target_actor_id`（必须且只能提供一个）/ `"session"` 或 `"actor"` |
 
-- 签名信封的 `actor_id` 恒为签名者（管理员 kid）。「按成员踢出全部会话」在请求体额外携带 `target_actor_id`；两者都不带时按签名者自身 `actor_id` 处理。
+- 签名信封的 `actor_id` 恒为签名者（管理员 kid）。「按成员踢出全部会话」在请求体额外携带 `target_actor_id`；`session_handle` 与 `target_actor_id` 必须严格二选一，两者都带或都不带一律返回 `400 invalid_request`，绝不隐式踢出签名者自己的会话。
 - 所有 action 仍受 `__scanlatch_nonces` 防重放 + `exp_ms` 新鲜度 + `bodySha256`（第 15 行）保护；未知 action 一律 `401 invalid_signature`。
 
 ## 9. 三种部署方式的 2.0 升级路径
 
 1. **模式 1：拼接工具（`edge/dist/scanlatch-snippet.js` / `tools/scanlatch-worker-merger.html`）** — 重新拼接并重新粘贴部署即可；首次请求自动执行 `ensureSchema()`：建 `__scanlatch_policies`、索引，并用 `PRAGMA table_info` 条件补列 `__scanlatch_grants.policy_id`、`__scanlatch_sessions.last_seen_at`。无需手写 SQL。
 2. **模式 2：`edge/dist/demo-worker.js`** — 整文件重新粘贴部署，同样由 `ensureSchema()` 自动完成 v1 → v2 迁移；失败时 Fail-Closed `503 schema_migration_failed`。
-3. **模式 3：源码引入（`edge/src/index.js` + `wrangler d1 migrations`）** — 先部署新 Worker（首次请求由 `ensureSchema()` 补列），再执行 `edge/migrations/0002_v2_policies.sql`（纯幂等 DDL：`CREATE TABLE/INDEX IF NOT EXISTS`）。由于 SQLite 无 `ADD COLUMN IF NOT EXISTS`，`0002` 不包含 `ALTER TABLE`；`idx_sl_grants_policy` 依赖 `ensureSchema()` 先补列，故顺序不可颠倒（或直接依赖运行时 `ensureSchema()` 完成全部变更）。
+3. **模式 3：源码引入（`edge/src/index.js` + `wrangler d1 migrations`）** — 直接部署新 Worker，首次请求由 `dispatch()` 自动调用 `ensureSchema()` 完成建表、补列与索引；如手动预建，按顺序执行 `0001_init.sql` 与 `0002_v2_policies.sql`（`0002` 仅建策略表且可重复执行，不含 `ALTER TABLE` 与 `idx_sl_grants_policy`，该索引依赖 `ensureSchema()` 先补列，故顺序不可颠倒）。
 
 ## 10. 本地验证提示
 

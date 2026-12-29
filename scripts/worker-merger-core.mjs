@@ -1184,7 +1184,10 @@ export function validateRulePublicList(raw) {
       errors.push({ index: i, value, reason: "missing_method" });
       continue;
     }
-    const method = value.slice(0, colon).trim();
+    const rawMethod = value.slice(0, colon).trim();
+    // Match the Worker parser: method names are case-insensitive and stored
+    // upper-case (POST:/webhook and post:/webhook are the same rule).
+    const method = rawMethod.toUpperCase();
     const path = value.slice(colon + 1).trim();
     if (PATH_RULE_METHODS.indexOf(method) === -1) {
       errors.push({ index: i, value, reason: "invalid_method" });

@@ -50,7 +50,7 @@ ScanLatch 为 Cloudflare Workers / Pages 站点提供统一的访问门禁：未
 - **Workers（Wrangler）**：参考 [edge/examples/worker](edge/examples/worker)。在 `index.js` 中 `import { withScanLatch } from "./edge/src/index.js"` 并包住你的 `fetch` 处理器；在 `wrangler.toml` 里绑定 D1、填写变量，并务必设置 `[assets] run_worker_first = true`（否则静态资源可能绕过门禁）。
 - **Cloudflare Pages**：参考 [edge/examples/pages](edge/examples/pages)。把 `edge/src/` 放进 Pages 项目，在 `functions/_middleware.js` 导出 `onRequest`，并在项目根目录提供 `_routes.json`（`include` 必须包含 `/*`，`exclude` 不要放行任何业务页面、API 或私有静态资源）。
 
-直接 import `edge/src/index.js` 不会自动建表，首次使用请在 D1 数据库的 Console 中按顺序执行 [edge/migrations/0001_init.sql](edge/migrations/0001_init.sql) 与 [edge/migrations/0002_v2_policies.sql](edge/migrations/0002_v2_policies.sql)（v2 运行时也会通过 `ensureSchema()` 幂等补列，见下方升级说明）。
+直接 import `edge/src/index.js` 时，首次请求也会由 `dispatch()` 自动调用 `ensureSchema()` 幂等建表并升级；也可以在 D1 数据库的 Console 中按顺序预先执行 [edge/migrations/0001_init.sql](edge/migrations/0001_init.sql) 与 [edge/migrations/0002_v2_policies.sql](edge/migrations/0002_v2_policies.sql)（`0002` 只建策略表，`idx_sl_grants_policy` 由运行时补列后创建）。
 
 访问域名必须与 `SCANLATCH_ORIGIN` 完全一致，只有不一致时才会返回 `403 origin_mismatch`。没有绑定自定义域名时，把 `SCANLATCH_ORIGIN` 设成自己的 `https://xxx.workers.dev`（Pages 为 `https://xxx.pages.dev`）同样可以正常使用。
 
@@ -58,7 +58,7 @@ ScanLatch 为 Cloudflare Workers / Pages 站点提供统一的访问门禁：未
 
 1. **安装 App**：到 [Releases](https://github.com/Tom984484/ScanLatch/releases) 页面下载 `ScanLatch-v2.0.0-release.apk`，安装到 Android 8.0 及以上版本的手机。
 2. **在 App 里「添加站点」**：输入站点地址（例如 `https://panel.example.com`），App 会在这台手机上生成管理员密钥，并给出三行配置：`SCANLATCH_ORIGIN`、`SCANLATCH_ADMIN_KEYS`、`SCANLATCH_SESSION_SECRET`。
-3. **在 Cloudflare 绑定并填入配置**：Settings → Bindings 添加 D1 数据库，变量名 `SCANLATCH_DB`（方式一、方式二首次请求会自动建表；只有 Wrangler / Pages 直接 import `edge/src/index.js` 时，才需要在 D1 Console 执行一次 `edge/migrations/0001_init.sql`）；再到 Settings → Variables and Secrets 填入第 2 步的三行配置（两把密钥都选 Secret 类型）。然后用浏览器打开站点，用 App 扫码并在手机上核对确认，即可放行。
+3. **在 Cloudflare 绑定并填入配置**：Settings → Bindings 添加 D1 数据库，变量名 `SCANLATCH_DB`（三种部署方式首次请求都会自动建表；如手动预建，请按顺序执行 `edge/migrations/0001_init.sql` 与 `edge/migrations/0002_v2_policies.sql`）；再到 Settings → Variables and Secrets 填入第 2 步的三行配置（两把密钥都选 Secret 类型）。然后用浏览器打开站点，用 App 扫码并在手机上核对确认，即可放行。
 
 ## 环境变量
 
@@ -96,7 +96,7 @@ v2.0 只新增表与可空列，**不会改动 v1 的任何数据**；按你的�
 
 1. **方式一（拼接工具 / snippet）**：打开拼接页重新粘贴你的 `worker.js` → 拼接 → 部署。首次请求 `ensureSchema()` 会自动建 `__scanlatch_policies`、索引，并补齐 `__scanlatch_grants.policy_id` 与 `__scanlatch_sessions.last_seen_at` 两列，无需手写 SQL。
 2. **方式二（demo-worker.js）**：把新的 `edge/dist/demo-worker.js` 整文件重新粘贴并部署，同样由 `ensureSchema()` 自动升级。升级失败会 Fail-Closed 返回 `503 schema_migration_failed`。
-3. **方式三（源码引入 `edge/src/index.js`）**：先部署新 Worker（首次请求由 `ensureSchema()` 补列），再执行 [edge/migrations/0002_v2_policies.sql](edge/migrations/0002_v2_policies.sql)（纯幂等 DDL）。`0002` 故意不含 `ALTER TABLE`（SQLite 无 `ADD COLUMN IF NOT EXISTS`），其中的 `idx_sl_grants_policy` 依赖 `ensureSchema()` 先补上 `policy_id` 列，因此顺序不能颠倒；也可以直接依赖运行时 `ensureSchema()` 完成全部变更。
+3. **方式三（源码引入 `edge/src/index.js`）**：直接部署新 Worker 即可；首次请求由 `dispatch()` 自动调用 `ensureSchema()` 完成建表、补列与索引（失败 Fail-Closed 返回 `503 schema_migration_failed`）。如需在 D1 Console 手动预建，请按顺序执行 [edge/migrations/0001_init.sql](edge/migrations/0001_init.sql) 与 [edge/migrations/0002_v2_policies.sql](edge/migrations/0002_v2_policies.sql)：`0002` 故意不含 `ALTER TABLE`（SQLite 无 `ADD COLUMN IF NOT EXISTS`）也不含 `idx_sl_grants_policy`，该索引由 `ensureSchema()` 在补列后创建，因此顺序不能颠倒。
 
 升级后 `single` 模式下所有成员接口与模板写操作统一返回 `403 single_mode_only`；`multi` 模式可在 App 的站点详情中使用「权限模板」「在线会话」页。v1.0.0 客户端仍可正常扫码登录与审批（`admin_decide` 未传 `policy_id` 时不会改动已有模板绑定）。
 

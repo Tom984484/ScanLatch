@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { MockD1 } from "./helpers/mock-d1.mjs";
 import {
   ORIGIN,
@@ -242,7 +243,7 @@ test("path-policy: parseCommaPaths / parseMethodPathList / validatePolicyPaths /
   assert.equal(parseCommaPaths(undefined), null);
   assert.equal(parseCommaPaths("  "), null);
   assert.deepEqual([...parseCommaPaths("/admin/ , /api/admin")], ["/admin", "/api/admin"]);
-  for (const bad of ["admin", "GET:/admin", "/admin?x=1", "/admin#f", "/a\\b", "/a/../b", "/%2fadmin", "/a//b", "/admin,"]) {
+  for (const bad of ["admin", "GET:/admin", "/admin?x=1", "/admin#f", "/a\\b", "/a:b", "/a/../b", "/%2fadmin", "/a//b", "/admin,"]) {
     assert.throws(() => parseCommaPaths(bad, { code: "invalid_admin_only_paths" }), (e) => e.code === "invalid_admin_only_paths");
   }
 
@@ -261,7 +262,7 @@ test("path-policy: parseCommaPaths / parseMethodPathList / validatePolicyPaths /
 
   assert.deepEqual(validatePolicyPaths(["/app/", "/app", "/app/secret"]), { ok: true, paths: ["/app", "/app/secret"] });
   assert.deepEqual(validatePolicyPaths([]), { ok: true, paths: [] });
-  for (const bad of [["relative"], ["/a?b=1"], ["/a#b"], ["/a\\b"], ["/a/../b"], ["/%2e%2e"], [42], "no-slash"]) {
+  for (const bad of [["relative"], ["/a?b=1"], ["/a#b"], ["/a\\b"], ["/a:b"], ["/a/../b"], ["/%2e%2e"], [42], "no-slash"]) {
     assert.equal(validatePolicyPaths(bad).ok, false, JSON.stringify(bad));
   }
 
@@ -399,6 +400,9 @@ test("403 page: HTML when Accept has text/html, JSON otherwise; shows template +
   assert.equal(html.status, 403);
   assert.equal(html.headers.get("cache-control"), "no-store");
   assert.match(html.headers.get("content-type"), /^text\/html/);
+  assert.equal(html.headers.get("cross-origin-opener-policy"), "same-origin");
+  assert.equal(html.headers.get("cross-origin-resource-policy"), "same-origin");
+  assert.equal(html.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()");
   const body = await html.text();
   assert.ok(body.includes("严格模板"), "template name is shown");
   assert.ok(body.includes("/intranet/reports"), "restricted path is shown");
@@ -804,10 +808,16 @@ test("admin_session_revoke: by handle kills one device immediately, by actor_id 
   assert.equal((await all.json()).revoked, 1);
   assert.equal((await getApp(app, "/x", cookieB)).status, 401);
 
-  // actor_id = the signer's own actor id (body.actor_id) kicks every own session
+  // Exactly one selector is required: an empty body must not silently kick the
+  // signing administrator's own sessions.
   const adminCookie = sessionCookie(await loginAdmin(app));
   assert.equal((await getApp(app, "/x", adminCookie)).status, 200);
-  const selfKick = await revokeSession(app, {}, admin.kid, "actor");
+  const emptyKick = await revokeSession(app, {}, "", "");
+  assert.equal(emptyKick.status, 400);
+  assert.equal((await emptyKick.json()).error, "invalid_request");
+  assert.equal((await getApp(app, "/x", adminCookie)).status, 200, "admin's own session survives an empty revoke");
+
+  const selfKick = await revokeSession(app, { target_actor_id: admin.kid }, admin.kid, "actor");
   assert.equal(selfKick.status, 200);
   assert.equal((await selfKick.json()).mode, "actor");
   assert.equal((await getApp(app, "/x", adminCookie)).status, 401);
@@ -909,6 +919,7 @@ test("ensureSchema: v1 -> v2 concurrent idempotent migration, failure clears cac
   assert.equal(legacyGrant.remark, "legacy");
   const legacySession = v1.sqlite.prepare("SELECT * FROM __scanlatch_sessions WHERE session_id = 'legacy-session'").get();
   assert.equal(legacySession.last_seen_at, null);
+  assert.equal(v1.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "2");
 
   // Cached: a later call issues no new batches.
   await ensureSchema(v1);
@@ -958,4 +969,190 @@ test("single mode: member endpoints and policy writes answer 403 single_mode_onl
   assert.equal((await listSessions(app)).status, 200);
   const adminCookie = sessionCookie(await loginAdmin(app));
   assert.equal((await getApp(app, "/anything", adminCookie)).status, 200);
+});
+
+/* ---------------------- targeted v2 regression coverage ------------------ */
+
+const MIGRATION_0002 = readFileSync(new URL("../migrations/0002_v2_policies.sql", import.meta.url), "utf8");
+
+test("migration 0002 runs on a v1 database; ensureSchema then adds columns, index and schema_version=2", async () => {
+  const db = new MockD1();
+  db.exec(loadSchemaV1());
+  db.exec(`INSERT INTO __scanlatch_grants
+    (origin, device_id, device_pubkey, fingerprint, remark, status, grant_version, expires_at, granted_by_kid, created_at, updated_at)
+    VALUES ('${ORIGIN}', 'legacy-device', 'pub', 'AA-BB', 'legacy', 'active', 1, NULL, 'admin', 1, 1)`);
+
+  // Running 0002 against a v1 database (without policy_id) must not throw.
+  db.exec(MIGRATION_0002);
+  db.exec(MIGRATION_0002);
+  const before = db.sqlite.prepare("PRAGMA table_info(__scanlatch_grants)").all().map((r) => r.name);
+  assert.equal(before.includes("policy_id"), false, "0002 itself never touches legacy columns");
+  const tablesBefore = db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
+  assert.ok(tablesBefore.includes("__scanlatch_policies"));
+
+  await ensureSchema(db);
+  const grantCols = db.sqlite.prepare("PRAGMA table_info(__scanlatch_grants)").all().map((r) => r.name);
+  const sessionCols = db.sqlite.prepare("PRAGMA table_info(__scanlatch_sessions)").all().map((r) => r.name);
+  assert.ok(grantCols.includes("policy_id"));
+  assert.ok(sessionCols.includes("last_seen_at"));
+  const objects = db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index')").all().map((r) => r.name);
+  assert.ok(objects.includes("idx_sl_grants_policy"));
+  assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "2");
+  const legacy = db.sqlite.prepare("SELECT * FROM __scanlatch_grants WHERE device_id = 'legacy-device'").get();
+  assert.equal(legacy.policy_id, null);
+  assert.equal(legacy.remark, "legacy");
+});
+
+test("dispatch (direct edge/src/index.js wiring) auto-migrates a v1 database, Fail-Closed on failure", async () => {
+  const db = new MockD1();
+  db.exec(loadSchemaV1());
+  db.exec(`INSERT INTO __scanlatch_grants
+    (origin, device_id, device_pubkey, fingerprint, remark, status, grant_version, expires_at, granted_by_kid, created_at, updated_at)
+    VALUES ('${ORIGIN}', 'legacy-device', 'pub', 'AA-BB', 'legacy', 'active', 1, NULL, 'admin', 1, 1)`);
+  const captured = [];
+  const app = {
+    env: makeEnv(db, { SCANLATCH_ADMIN_KEYS: admin.spki, SCANLATCH_PUBLIC_PATHS: "GET:/health" }),
+    ctx: makeCtx().ctx,
+    fetch: withScanLatch(async (request) => {
+      captured.push(request.url);
+      return new Response("UPSTREAM_OK", { status: 200, headers: { "content-type": "text/plain" } });
+    }),
+  };
+  const res = await getApp(app, "/health");
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "UPSTREAM_OK");
+  assert.equal(captured.length, 1);
+  const grantCols = db.sqlite.prepare("PRAGMA table_info(__scanlatch_grants)").all().map((r) => r.name);
+  const sessionCols = db.sqlite.prepare("PRAGMA table_info(__scanlatch_sessions)").all().map((r) => r.name);
+  assert.ok(grantCols.includes("policy_id"));
+  assert.ok(sessionCols.includes("last_seen_at"));
+  assert.ok(db.sqlite.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='idx_sl_grants_policy'").get());
+  assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "2");
+  assert.equal(db.sqlite.prepare("SELECT policy_id FROM __scanlatch_grants WHERE device_id = 'legacy-device'").get().policy_id, null);
+
+  // A migration failure is Fail-Closed with the dedicated config error code.
+  const broken = new MockD1();
+  broken.exec(loadSchemaV1());
+  broken.failAfterQueries = 1; // SELECT 1 succeeds; the first DDL statement throws
+  const brokenApp = {
+    env: makeEnv(broken, { SCANLATCH_ADMIN_KEYS: admin.spki, SCANLATCH_PUBLIC_PATHS: "GET:/health" }),
+    ctx: makeCtx().ctx,
+    fetch: withScanLatch(async () => new Response("SHOULD_NOT_REACH")),
+  };
+  const failure = await getApp(brokenApp, "/health");
+  assert.equal(failure.status, 503);
+  assert.equal(failure.headers.get("X-ScanLatch-Config-Error"), "schema_migration_failed");
+  assert.equal((await failure.json()).error, "schema_migration_failed");
+});
+
+test("admin API rejects non-JSON content type with non-empty body (admin_* POST only)", async () => {
+  const app = setup();
+  const badType = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/policy/list",
+    action: "admin_policy_list",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    headers: { "Content-Type": "text/plain" },
+  });
+  const rejected = await app.fetch(badType.request, app.env, app.ctx);
+  assert.equal(rejected.status, 415);
+  assert.equal((await rejected.json()).error, "invalid_content_type");
+
+  const okType = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/policy/list",
+    action: "admin_policy_list",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    headers: { "Content-Type": "Application/JSON; charset=utf-8" },
+  });
+  assert.equal((await app.fetch(okType.request, app.env, app.ctx)).status, 200);
+});
+
+test("admin_session_revoke empty selectors return 400 and never self-revoke; >500 sessions are paginated", async () => {
+  const app = setup();
+  const adminCookie = sessionCookie(await loginAdmin(app));
+  const empty = await revokeSession(app, {}, "", "");
+  assert.equal(empty.status, 400);
+  assert.equal((await empty.json()).error, "invalid_request");
+  assert.equal((await getApp(app, "/x", adminCookie)).status, 200);
+
+  const now = Date.now();
+  const insert = app.db.sqlite.prepare(
+    `INSERT INTO __scanlatch_sessions
+      (origin, session_id, role, actor_id, grant_version, admin_keys_hash, expires_at, revoked_at, created_at, client_ip, client_ua, last_seen_at)
+     VALUES (?, ?, 'admin', ?, 0, 'h', ?, NULL, ?, '1.1.1.1', 'UA', NULL)`,
+  );
+  for (let i = 0; i < 505; i++) {
+    insert.run(ORIGIN, `page-${String(i).padStart(4, "0")}`, admin.kid, now + 60_000, now);
+  }
+  const targetId = "page-target-zzzz";
+  insert.run(ORIGIN, targetId, admin.kid, now + 60_000, now);
+  const handle = await expectedHandle(targetId);
+  const revoked = await revokeSession(app, { session_handle: handle }, handle, "session");
+  assert.equal(revoked.status, 200, "session beyond the first 500 rows is still found");
+  assert.equal((await revoked.json()).revoked, 1);
+  assert.notEqual(app.db.sqlite.prepare("SELECT revoked_at FROM __scanlatch_sessions WHERE origin = ? AND session_id = ?").get(ORIGIN, targetId).revoked_at, null);
+});
+
+test("concurrent policy delete records policy_deleted exactly once", async () => {
+  const app = setup();
+  assert.equal((await upsertPolicy(app, { policy_id: "race", name: "race", allow_paths: ["/a"], deny_paths: [], methods: ["*"] })).status, 200);
+  const build = () => buildSignedRequest({
+    apiPath: "/__scanlatch/admin/policy/delete",
+    action: "admin_policy_delete",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { policy_id: "race" },
+    payloadFields: { targetDeviceId: "race" },
+  });
+  const [a, b] = await Promise.all([build(), build()]);
+  const [ra, rb] = await Promise.all([
+    app.fetch(a.request, app.env, app.ctx),
+    app.fetch(b.request, app.env, app.ctx),
+  ]);
+  const statuses = [ra.status, rb.status].sort((x, y) => x - y);
+  assert.deepEqual(statuses, [200, 404]);
+  const audits = app.db.sqlite.prepare(
+    "SELECT COUNT(*) AS c FROM __scanlatch_audit WHERE origin = ? AND event_type = 'policy_deleted' AND target_id = 'race'",
+  ).get(ORIGIN).c;
+  assert.equal(Number(audits), 1);
+});
+
+test("single mode: unauthenticated admin/member writes do not leak mode (401 before single_mode_only)", async () => {
+  const app = setup({ SCANLATCH_MODE: "single" });
+  const now = Date.now();
+  const envelope = {
+    actor_id: admin.kid,
+    nonce: "A".repeat(22),
+    exp_ms: now + 30_000,
+  };
+  const cases = [
+    ["/__scanlatch/admin/policy/upsert", { ...envelope, policy_id: "p1", name: "x", allow_paths: ["/a"], deny_paths: [], methods: ["*"] }],
+    ["/__scanlatch/admin/policy/delete", { ...envelope, policy_id: "p1" }],
+    ["/__scanlatch/admin/grant/policy", { ...envelope, target_device_id: "abcd", policy_id: null }],
+    ["/__scanlatch/admin/decide", { ...envelope, target_device_id: "abcd", decision: "approve", policy_id: "p1" }],
+    ["/__scanlatch/apply", { ...envelope, actor_id: "member-unsigned", device_pubkey: "x", remark: "x" }],
+  ];
+  for (const [path, body] of cases) {
+    const res = await app.fetch(new Request(`${ORIGIN}${path}`, {
+      method: "POST",
+      headers: requestHeaders({ "Content-Type": "application/json", Accept: "application/json" }),
+      body: JSON.stringify(body),
+    }), app.env, app.ctx);
+    assert.equal(res.status, 401, path);
+    assert.equal((await res.json()).error, "invalid_signature", path);
+  }
+
+  // A properly signed member apply still gets the documented 403.
+  const member = await createKeyIdentity(null);
+  const built = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: member.deviceId,
+    privateKey: member.privateKey,
+    extraBody: { device_pubkey: member.spkiB64, remark: "single mode" },
+  });
+  const signedApply = await app.fetch(built.request, app.env, app.ctx);
+  assert.equal(signedApply.status, 403);
+  assert.equal((await signedApply.json()).error, "single_mode_only");
 });

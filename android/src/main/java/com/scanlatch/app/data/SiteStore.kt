@@ -58,6 +58,7 @@ class SiteStore(context: Context) {
                         displayName = obj.optString("displayName", ""),
                         isCustomName = obj.optBoolean("isCustomName", false),
                         pinned = obj.optBoolean("pinned", false),
+                        mode = obj.optString("mode", ""),
                     ),
                 )
             }
@@ -86,6 +87,7 @@ class SiteStore(context: Context) {
                 .put("displayName", site.displayName)
                 .put("isCustomName", site.isCustomName)
                 .put("pinned", site.pinned)
+                .put("mode", site.mode)
             array.put(obj)
         }
         val encrypted = encrypt(array.toString())

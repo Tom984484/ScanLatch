@@ -57,7 +57,7 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
   await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
   assert.equal(db.batchCalls, 2);
-  assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "1");
+  assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "2");
 
   // Second request reuses the cached schema task.
   const healthAgain = await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });

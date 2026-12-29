@@ -198,7 +198,9 @@ function parseCommaPaths(raw, options = {}) {
     const entry = piece.trim();
     if (entry === "") throw ErrorType(code);
     if (!entry.startsWith("/")) throw ErrorType(code);
-    if (entry.includes("?") || entry.includes("#") || entry.includes("\\")) throw ErrorType(code);
+    if (entry.includes("?") || entry.includes("#") || entry.includes("\\") || entry.includes(":")) {
+      throw ErrorType(code);
+    }
     if (entry.includes("..")) throw ErrorType(code);
     if (PATH_RULE_CONTROL.test(entry)) throw ErrorType(code);
     if (validatePath(entry) !== entry) throw ErrorType(code);
@@ -246,7 +248,8 @@ function parseMethodPathList(raw, options = {}) {
     }
     const method = entry.slice(0, colon).trim();
     const path = entry.slice(colon + 1).trim();
-    if (!METHOD_RE.test(method.toUpperCase())) {
+    const normalizedMethod = method.toUpperCase();
+    if (!METHOD_RE.test(normalizedMethod) || !HTTP_METHODS.includes(normalizedMethod)) {
       errors.push({ index, value: entry, reason: "invalid_method" });
       return;
     }
@@ -270,7 +273,7 @@ function parseMethodPathList(raw, options = {}) {
       errors.push({ index, value: entry, reason: "invalid_path" });
       return;
     }
-    entries.push({ method: method.toUpperCase(), path });
+    entries.push({ method: normalizedMethod, path });
   });
   return { entries, errors };
 }
@@ -292,7 +295,7 @@ function validatePolicyPaths(input) {
     const value = item.trim();
     if (value === "" || value.length > 2048) return { ok: false, error: "invalid_path" };
     if (!value.startsWith("/")) return { ok: false, error: "invalid_path" };
-    if (value.includes("?") || value.includes("#") || value.includes("\\")) {
+    if (value.includes("?") || value.includes("#") || value.includes("\\") || value.includes(":")) {
       return { ok: false, error: "invalid_path" };
     }
     // ".." anywhere in a configured prefix is ambiguous; reject outright.
@@ -1270,6 +1273,11 @@ const POST_ALTER_SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_sl_grants_policy ON __scanlatch_grants (origin, policy_id)`,
 ];
 
+/** Written only after every DDL/ALTER/INDEX statement in ensureSchema succeeded. */
+const SCHEMA_VERSION_2_STATEMENT =
+  `INSERT INTO __scanlatch_meta (key, value) VALUES ('schema_version', '2')
+   ON CONFLICT(key) DO UPDATE SET value = '2'`;
+
 const SCHEMA_PROMISES = new WeakMap();
 
 async function columnNames(db, table) {
@@ -1307,6 +1315,7 @@ function ensureSchema(db) {
       followUps.push("ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER");
     }
     followUps.push(...POST_ALTER_SCHEMA_STATEMENTS);
+    followUps.push(SCHEMA_VERSION_2_STATEMENT);
     await db.batch(followUps.map((sql) => db.prepare(sql)));
   })().catch((error) => {
     // A failed migration must never poison later requests in this isolate.
@@ -1789,11 +1798,8 @@ function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'policy_deleted', ?, ?, ?, ?, ?
-         WHERE NOT EXISTS (
-           SELECT 1 FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?
-         )`,
+         WHERE changes() = 1`,
         origin, params.actorId, params.policyId, params.detailJson, params.clientIp, params.now,
-        origin, params.policyId,
       );
       const s3 = stmt(
         db,
@@ -1849,6 +1855,26 @@ function createRepository(rawDb, origin) {
          WHERE s.origin = ? AND s.revoked_at IS NULL AND s.expires_at > ?
          ORDER BY s.created_at DESC LIMIT 500`,
         origin, now,
+      );
+    },
+
+    /**
+     * Stable keyset page used only for handle-based revocation lookup. The
+     * UI listing above may stay capped, but a revoke must find a session even
+     * when more than 500 sessions are active.
+     */
+    listActiveSessionPage(now, afterSessionId = "", limit = 500) {
+      const size = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 500), 500);
+      return all(
+        `SELECT s.session_id, s.role, s.actor_id, s.created_at, s.last_seen_at, s.expires_at,
+                s.client_ua, g.policy_id AS policy_id
+         FROM __scanlatch_sessions s
+         LEFT JOIN __scanlatch_grants g
+           ON g.origin = s.origin AND g.device_id = s.actor_id AND s.role = 'member'
+         WHERE s.origin = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND s.session_id > ?
+         ORDER BY s.session_id ASC LIMIT ?`,
+        origin, now, String(afterSessionId ?? ""), size,
       );
     },
 
@@ -3770,7 +3796,7 @@ const __m9 = (() => {
  *   - admin_policy_delete: policy_id (409 policy_in_use while active grants exist)
  *   - admin_grant_policy: target_device_id, policy_id (null = clear)
  *   - admin_session_list: no extra fields (masked session_handle, never session_id)
- *   - admin_session_revoke: session_handle XOR actor_id
+ *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
  *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
  */
 
@@ -3941,6 +3967,18 @@ async function readJsonBody(request) {
   }
   if (bytes.length > MAX_BODY_BYTES) throw new ApiError(413, "payload_too_large");
   if (bytes.length === 0) return { bytes, body: {} };
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    pathname = "";
+  }
+  if (request.method === "POST" && pathname.startsWith("/__scanlatch/admin/")) {
+    const contentType = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      throw new ApiError(415, "invalid_content_type");
+    }
+  }
   let parsed;
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes));
@@ -4406,9 +4444,6 @@ async function handleApprove(request, config, repo, configCtx) {
 }
 
 async function handleApply(request, config, ctx, repo) {
-  // single mode is admin-only: every member-facing endpoint answers 403
-  // single_mode_only (never a generic denial that a client might retry).
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
   const now = Date.now();
@@ -4423,6 +4458,9 @@ async function handleApply(request, config, ctx, repo) {
     fields: {},
     now,
   });
+  // Mode checks run only after authentication, so single mode is never an
+  // unauthenticated oracle.
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   if (signed.signer.role !== "member") throw new ApiError(403, "access_denied");
 
   const deviceId = signed.actorId;
@@ -4615,7 +4653,6 @@ async function handleAdminDecide(request, config, repo) {
       throw new ApiError(400, "invalid_policy_id");
     }
     if (decision !== "approve") throw new ApiError(400, "invalid_request");
-    if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   }
 
   const signed = await verifySignedRequest({
@@ -4633,6 +4670,7 @@ async function handleAdminDecide(request, config, repo) {
     },
     now,
   });
+  if (policyApply && config.mode !== "multi") throw new ApiError(403, "single_mode_only");
 
   if (policyApply && policyId) {
     const policy = await repo.getPolicy(policyId);
@@ -5030,7 +5068,6 @@ async function handleAdminPolicyList(request, config, ctx, repo) {
 
 async function handleAdminPolicyUpsert(request, config, repo) {
   requirePost(request);
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const { bytes, body } = await readJsonBody(request);
   const policyId = body.policy_id;
   if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
@@ -5059,6 +5096,7 @@ async function handleAdminPolicyUpsert(request, config, repo) {
     fields: { targetDeviceId: policyId },
     now,
   });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const existing = await repo.getPolicy(policyId);
   await runBatch(repo.adminPolicyUpsert({
     policyId,
@@ -5085,7 +5123,6 @@ async function handleAdminPolicyUpsert(request, config, repo) {
 
 async function handleAdminPolicyDelete(request, config, repo) {
   requirePost(request);
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const { bytes, body } = await readJsonBody(request);
   const policyId = body.policy_id;
   if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
@@ -5101,6 +5138,7 @@ async function handleAdminPolicyDelete(request, config, repo) {
     fields: { targetDeviceId: policyId },
     now,
   });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const existing = await repo.getPolicy(policyId);
   if (!existing) throw new ApiError(404, "policy_not_found");
   const active = await repo.countActiveGrantsForPolicy(policyId);
@@ -5128,7 +5166,6 @@ async function handleAdminPolicyDelete(request, config, repo) {
 /** Switch the template of an existing ACTIVE grant (multi mode only). */
 async function handleAdminGrantPolicy(request, config, repo) {
   requirePost(request);
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const { bytes, body } = await readJsonBody(request);
   if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
   let policyId = null;
@@ -5151,6 +5188,7 @@ async function handleAdminGrantPolicy(request, config, repo) {
     fields: { targetDeviceId: body.target_device_id, decision: "policy" },
     now,
   });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   if (policyId) {
     const policy = await repo.getPolicy(policyId);
     if (!policy) throw new ApiError(404, "policy_not_found");
@@ -5223,12 +5261,11 @@ async function handleAdminSessionRevoke(request, config, repo) {
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
   const hasHandle = body.session_handle !== undefined && body.session_handle !== null && body.session_handle !== "";
-  // The signed envelope always carries `actor_id` = the signer (admin kid).
-  // Kicking every session of an actor therefore means:
-  //   - target_actor_id set  -> that member/admin (chosen in the app)
-  //   - neither selector set -> the signer's own actor_id (body.actor_id)
   const hasTargetActor = body.target_actor_id !== undefined && body.target_actor_id !== null && body.target_actor_id !== "";
-  if (hasHandle && hasTargetActor) throw new ApiError(400, "invalid_request");
+  // Strict XOR: neither selector used to mean "self", which made an empty body
+  // silently revoke every session of the signing administrator. Exactly one
+  // selector is now required.
+  if (hasHandle === hasTargetActor) throw new ApiError(400, "invalid_request");
 
   let mode = "session";
   let signTarget = "";
@@ -5239,14 +5276,10 @@ async function handleAdminSessionRevoke(request, config, repo) {
     mode = "session";
     signTarget = body.session_handle;
   } else {
-    if (hasTargetActor) {
-      if (typeof body.target_actor_id !== "string" || body.target_actor_id.length < 1 || body.target_actor_id.length > 128) {
-        throw new ApiError(400, "invalid_request");
-      }
-      signTarget = body.target_actor_id;
-    } else {
-      signTarget = typeof body.actor_id === "string" ? body.actor_id : "";
+    if (typeof body.target_actor_id !== "string" || body.target_actor_id.length < 1 || body.target_actor_id.length > 128) {
+      throw new ApiError(400, "invalid_request");
     }
+    signTarget = body.target_actor_id;
     if (!signTarget) throw new ApiError(400, "invalid_request");
     mode = "actor";
   }
@@ -5266,12 +5299,20 @@ async function handleAdminSessionRevoke(request, config, repo) {
 
   let sessionId = null;
   if (mode === "session") {
-    const rows = await repo.listActiveSessions(now);
-    for (const row of rows) {
-      if ((await sessionHandleOf(config.origin, row.session_id)) === body.session_handle) {
-        sessionId = row.session_id;
-        break;
+    // Keyset-paginated scan: no 500-row ceiling on handle lookup.
+    const pageSize = 500;
+    let cursor = "";
+    let done = false;
+    while (!done && !sessionId) {
+      const rows = await repo.listActiveSessionPage(now, cursor, pageSize);
+      for (const row of rows) {
+        if ((await sessionHandleOf(config.origin, row.session_id)) === body.session_handle) {
+          sessionId = row.session_id;
+          break;
+        }
       }
+      if (rows.length < pageSize) done = true;
+      else cursor = rows[rows.length - 1].session_id;
     }
     if (!sessionId) throw new ApiError(404, "session_not_found");
   }
@@ -5442,7 +5483,7 @@ return { renderPolicyForbiddenPage };
 /* ======================= edge/src/index.js ======================= */
 const __m11 = (() => {
   const { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } = __m3;
-  const { createRepository } = __m5;
+  const { createRepository, ensureSchema } = __m5;
   const { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } = __m1;
   const { matchesPathPrefix } = __m0;
   const { SESSION_COOKIE, authRequiredResponse, handleInternal, htmlResponse, readCookie } = __m9;
@@ -5634,6 +5675,9 @@ function policyForbiddenResponse(request, config, verdict, path) {
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "referrer-policy": "no-referrer",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "permissions-policy": "camera=(), microphone=(), geolocation=()",
         "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
       },
     });
@@ -5698,6 +5742,9 @@ async function dispatch(request, env, ctx, handler, next) {
   try {
     config = await loadConfig(env);
     await assertDatabase(config);
+    // Mode 3 (direct import of edge/src/index.js) is never pre-migrated by a
+    // dashboard wrapper: run the same idempotent v1 -> v2 bootstrap here.
+    await ensureSchema(config.db);
   } catch (error) {
     if (error instanceof ConfigError) return configFailure(error.code);
     return configFailure("db_unavailable");

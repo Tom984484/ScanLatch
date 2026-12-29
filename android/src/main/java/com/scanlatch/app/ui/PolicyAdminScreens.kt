@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,12 +40,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import com.scanlatch.app.data.OnlineSession
+import com.scanlatch.app.data.PolicyPathRules
 import com.scanlatch.app.data.PolicyTemplate
 import com.scanlatch.app.ui.theme.LocalScanLatchColors
 import com.scanlatch.app.ui.theme.MonoNumeric
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 private val POLICY_ID_RE = Regex("^[a-z0-9_-]{1,48}$")
 private val RESERVED_POLICY_IDS = setOf("admin", "default")
@@ -277,6 +280,8 @@ fun PolicyEditorDialog(
     var denyText by remember { mutableStateOf(template?.denyPaths?.joinToString("\n") ?: "") }
     var methodsText by remember { mutableStateOf(template?.methods?.joinToString(",") ?: "*") }
     var error by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val editing = template != null
 
     fun applyPreset(preset: PolicyPreset) {
@@ -290,6 +295,7 @@ fun PolicyEditorDialog(
     }
 
     fun validateAndSave() {
+        if (saving) return
         val id = policyId.trim()
         if (!POLICY_ID_RE.matches(id) || id in RESERVED_POLICY_IDS) {
             error = "模板 ID 仅允许 1-48 位小写字母、数字、_、-，且不能使用 admin/default"
@@ -299,31 +305,44 @@ fun PolicyEditorDialog(
             error = "请填写模板名称"
             return
         }
-        val allow = splitPathInput(allowText)
-        val deny = splitPathInput(denyText)
-        for (p in allow + deny) {
-            if (!p.startsWith("/") || p.contains("?") || p.contains("#") ||
-                p.contains("\\") || p.contains("..") || p.contains("%2")
-            ) {
-                error = "路径非法：$p"
-                return
-            }
+        val allow = PolicyPathRules.normalizePaths(splitPathInput(allowText))
+        if (allow == null) {
+            error = "路径非法：需以 / 开头，且不能包含 ?、#、..、//、\\、: 或编码陷阱"
+            return
         }
-        val methods = splitMethodInput(methodsText)
-        val allowed = setOf("*", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-        if (methods.isEmpty() || methods.any { it !in allowed } || (methods.size > 1 && methods.contains("*"))) {
+        val deny = PolicyPathRules.normalizePaths(splitPathInput(denyText))
+        if (deny == null) {
+            error = "路径非法：需以 / 开头，且不能包含 ?、#、..、//、\\、: 或编码陷阱"
+            return
+        }
+        val methods = PolicyPathRules.normalizeMethods(splitMethodInput(methodsText))
+        if (methods == null) {
             error = "方法仅允许大写 GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS 或 *"
             return
         }
         error = null
-        onDismiss()
         gatedAdminAction(activity, viewModel, origin, "保存权限模板") {
-            viewModel.upsertPolicy(origin, id, name.trim(), description.trim(), allow, deny, methods)
+            if (!saving) {
+                saving = true
+                scope.launch {
+                    val failure = viewModel.upsertPolicy(
+                        origin,
+                        id,
+                        name.trim(),
+                        description.trim(),
+                        allow,
+                        deny,
+                        methods,
+                    )
+                    saving = false
+                    if (failure == null) onDismiss() else error = failure
+                }
+            }
         }
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (editing) "编辑权限模板" else "新建权限模板") },
         text = {
             Column(
@@ -408,10 +427,12 @@ fun PolicyEditorDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { validateAndSave() }) { Text("保存", fontWeight = FontWeight.Bold) }
+            TextButton(onClick = { validateAndSave() }, enabled = !saving) {
+                Text(if (saving) "保存中…" else "保存", fontWeight = FontWeight.Bold)
+            }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") }
         },
     )
 }
@@ -507,7 +528,12 @@ fun SessionsTab(
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 4.dp),
                             border = BorderStroke(1.dp, colors.border),
-                        ) { Text("下线该成员全部", fontSize = 12.sp) }
+                        ) {
+                            Text(
+                                text = if (session.role == "admin") "下线该账号全部" else "下线该成员全部",
+                                fontSize = 12.sp,
+                            )
+                        }
                     }
                 }
             }

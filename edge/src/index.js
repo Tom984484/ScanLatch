@@ -5,7 +5,7 @@
  */
 
 import { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } from "./config.js";
-import { createRepository } from "./db.js";
+import { createRepository, ensureSchema } from "./db.js";
 import { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } from "./origin.js";
 import { matchesPathPrefix } from "./path-policy.js";
 import {
@@ -189,6 +189,9 @@ function policyForbiddenResponse(request, config, verdict, path) {
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "referrer-policy": "no-referrer",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "permissions-policy": "camera=(), microphone=(), geolocation=()",
         "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
       },
     });
@@ -253,6 +256,9 @@ async function dispatch(request, env, ctx, handler, next) {
   try {
     config = await loadConfig(env);
     await assertDatabase(config);
+    // Mode 3 (direct import of edge/src/index.js) is never pre-migrated by a
+    // dashboard wrapper: run the same idempotent v1 -> v2 bootstrap here.
+    await ensureSchema(config.db);
   } catch (error) {
     if (error instanceof ConfigError) return configFailure(error.code);
     return configFailure("db_unavailable");

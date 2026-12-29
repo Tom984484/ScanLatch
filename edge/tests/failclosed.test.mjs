@@ -11,6 +11,7 @@ import {
   requestHeaders,
 } from "./helpers/test-helpers.mjs";
 import { withScanLatch } from "../src/index.js";
+import { ensureSchema } from "../src/db.js";
 
 const admin = await createKeyIdentity("admin-one");
 const schema = loadSchema();
@@ -103,6 +104,10 @@ test("D1 missing or throwing during health-check fails closed with db_unavailabl
 
 test("D1 failure after the health-check also returns 503 db_unavailable", async () => {
   const env = goodEnv();
+  // Prime the idempotent schema task first so this test exercises a runtime
+  // query failure (not a migration failure) after the health-check.
+  await ensureSchema(env.SCANLATCH_DB);
+  env.SCANLATCH_DB.queryCount = 0;
   // SELECT 1 consumes the first query; the next challenge count consumes the second; third throws.
   env.SCANLATCH_DB.failAfterQueries = 2;
   const request = new Request(`${ORIGIN}/__scanlatch/challenge`, {

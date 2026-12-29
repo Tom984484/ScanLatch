@@ -1173,6 +1173,10 @@ private fun AdminSiteScreen(
         viewModel.resetAudit()
     }
 
+    fun ensurePolicyTemplatesLoaded() {
+        if (viewModel.policyState.value[origin] == null) viewModel.loadPolicies(origin)
+    }
+
     // While a secondary panel/dialog is open, back closes it first (the root
     // BackHandler then handles the next press by returning to Screen.Home).
     val dialogOpen = approveTarget != null || pendingPolicyTarget != null || renewTarget != null || revokeTarget != null ||
@@ -1262,14 +1266,20 @@ private fun AdminSiteScreen(
                 .padding(padding)
                 .fillMaxSize(),
         ) {
-            // single mode is admin-only: 成员管理 / 权限模板 entries are hidden.
-            val siteMode = data?.mode ?: "multi"
+            // single mode is admin-only: only sessions + audit remain. Prefer the
+            // cached server mode so tabs never flash before admin_list arrives.
+            val cachedMode = site?.mode?.takeIf { it == "single" || it == "multi" }
+            val siteMode = data?.mode ?: cachedMode ?: "single"
             val tabs = if (siteMode == "single") {
-                listOf("待审批", "已授权", "在线会话", "审计")
+                listOf("在线会话", "审计")
             } else {
                 listOf("待审批", "已授权", "权限模板", "在线会话", "审计")
             }
-            val tabKey = tabs.getOrElse(tab) { tabs.last() }
+            val safeTab = tab.coerceIn(0, tabs.lastIndex)
+            LaunchedEffect(siteMode, tabs.size) {
+                if (tab != safeTab) tab = safeTab
+            }
+            val tabKey = tabs[safeTab]
             LaunchedEffect(tabKey, origin) {
                 when (tabKey) {
                     "权限模板" -> viewModel.loadPolicies(origin)
@@ -1278,18 +1288,18 @@ private fun AdminSiteScreen(
                 }
             }
             TabRow(
-                selectedTabIndex = tab,
+                selectedTabIndex = safeTab,
                 containerColor = colors.background,
                 contentColor = colors.accent,
             ) {
                 tabs.forEachIndexed { index, label ->
                     Tab(
-                        selected = tab == index,
+                        selected = safeTab == index,
                         onClick = { tab = index },
                         text = {
                             Text(
-                                text = if (index == 0 && (data?.pendingCount ?: 0) > 0) "$label · ${data?.pendingCount}" else label,
-                                fontWeight = if (tab == index) FontWeight.Bold else FontWeight.Medium,
+                                text = if (label == "待审批" && (data?.pendingCount ?: 0) > 0) "$label · ${data?.pendingCount}" else label,
+                                fontWeight = if (safeTab == index) FontWeight.Bold else FontWeight.Medium,
                                 fontSize = 13.sp,
                             )
                         },
@@ -1345,7 +1355,10 @@ private fun AdminSiteScreen(
 
                     tabKey == "待审批" -> PendingTab(
                         data = data,
-                        onApprove = { pendingPolicyTarget = it },
+                        onApprove = {
+                            ensurePolicyTemplatesLoaded()
+                            pendingPolicyTarget = it
+                        },
                         onReject = { target ->
                             gatedAdminAction(activity, viewModel, origin, "拒绝申请") {
                                 viewModel.decide(origin, target.deviceId, "reject", null)
@@ -1363,7 +1376,10 @@ private fun AdminSiteScreen(
                         now = viewModel.calibratedNow(origin),
                         onRenew = { renewTarget = it },
                         onRevoke = { revokeTarget = it },
-                        onPolicy = { grantPolicyTarget = it },
+                        onPolicy = {
+                            ensurePolicyTemplatesLoaded()
+                            grantPolicyTarget = it
+                        },
                     )
 
                     tabKey == "权限模板" -> {
@@ -1424,7 +1440,8 @@ private fun AdminSiteScreen(
             onPick = { picked ->
                 pendingPolicyTarget = null
                 pendingPolicyId = picked
-                pendingPolicyProvided = picked != null
+                // Always send policy_id explicitly, including null ("v1 compat").
+                pendingPolicyProvided = true
                 approveTarget = target
             },
             onDismiss = { pendingPolicyTarget = null },

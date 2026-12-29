@@ -21,7 +21,7 @@
  *   - admin_policy_delete: policy_id (409 policy_in_use while active grants exist)
  *   - admin_grant_policy: target_device_id, policy_id (null = clear)
  *   - admin_session_list: no extra fields (masked session_handle, never session_id)
- *   - admin_session_revoke: session_handle XOR actor_id
+ *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
  *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
  */
 
@@ -235,6 +235,18 @@ async function readJsonBody(request) {
   }
   if (bytes.length > MAX_BODY_BYTES) throw new ApiError(413, "payload_too_large");
   if (bytes.length === 0) return { bytes, body: {} };
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    pathname = "";
+  }
+  if (request.method === "POST" && pathname.startsWith("/__scanlatch/admin/")) {
+    const contentType = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      throw new ApiError(415, "invalid_content_type");
+    }
+  }
   let parsed;
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes));
@@ -700,9 +712,6 @@ async function handleApprove(request, config, repo, configCtx) {
 }
 
 async function handleApply(request, config, ctx, repo) {
-  // single mode is admin-only: every member-facing endpoint answers 403
-  // single_mode_only (never a generic denial that a client might retry).
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
   const now = Date.now();
@@ -717,6 +726,9 @@ async function handleApply(request, config, ctx, repo) {
     fields: {},
     now,
   });
+  // Mode checks run only after authentication, so single mode is never an
+  // unauthenticated oracle.
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   if (signed.signer.role !== "member") throw new ApiError(403, "access_denied");
 
   const deviceId = signed.actorId;
@@ -909,7 +921,6 @@ async function handleAdminDecide(request, config, repo) {
       throw new ApiError(400, "invalid_policy_id");
     }
     if (decision !== "approve") throw new ApiError(400, "invalid_request");
-    if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   }
 
   const signed = await verifySignedRequest({
@@ -927,6 +938,7 @@ async function handleAdminDecide(request, config, repo) {
     },
     now,
   });
+  if (policyApply && config.mode !== "multi") throw new ApiError(403, "single_mode_only");
 
   if (policyApply && policyId) {
     const policy = await repo.getPolicy(policyId);
@@ -1324,7 +1336,6 @@ async function handleAdminPolicyList(request, config, ctx, repo) {
 
 async function handleAdminPolicyUpsert(request, config, repo) {
   requirePost(request);
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const { bytes, body } = await readJsonBody(request);
   const policyId = body.policy_id;
   if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
@@ -1353,6 +1364,7 @@ async function handleAdminPolicyUpsert(request, config, repo) {
     fields: { targetDeviceId: policyId },
     now,
   });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const existing = await repo.getPolicy(policyId);
   await runBatch(repo.adminPolicyUpsert({
     policyId,
@@ -1379,7 +1391,6 @@ async function handleAdminPolicyUpsert(request, config, repo) {
 
 async function handleAdminPolicyDelete(request, config, repo) {
   requirePost(request);
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const { bytes, body } = await readJsonBody(request);
   const policyId = body.policy_id;
   if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
@@ -1395,6 +1406,7 @@ async function handleAdminPolicyDelete(request, config, repo) {
     fields: { targetDeviceId: policyId },
     now,
   });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const existing = await repo.getPolicy(policyId);
   if (!existing) throw new ApiError(404, "policy_not_found");
   const active = await repo.countActiveGrantsForPolicy(policyId);
@@ -1422,7 +1434,6 @@ async function handleAdminPolicyDelete(request, config, repo) {
 /** Switch the template of an existing ACTIVE grant (multi mode only). */
 async function handleAdminGrantPolicy(request, config, repo) {
   requirePost(request);
-  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   const { bytes, body } = await readJsonBody(request);
   if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
   let policyId = null;
@@ -1445,6 +1456,7 @@ async function handleAdminGrantPolicy(request, config, repo) {
     fields: { targetDeviceId: body.target_device_id, decision: "policy" },
     now,
   });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   if (policyId) {
     const policy = await repo.getPolicy(policyId);
     if (!policy) throw new ApiError(404, "policy_not_found");
@@ -1517,12 +1529,11 @@ async function handleAdminSessionRevoke(request, config, repo) {
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
   const hasHandle = body.session_handle !== undefined && body.session_handle !== null && body.session_handle !== "";
-  // The signed envelope always carries `actor_id` = the signer (admin kid).
-  // Kicking every session of an actor therefore means:
-  //   - target_actor_id set  -> that member/admin (chosen in the app)
-  //   - neither selector set -> the signer's own actor_id (body.actor_id)
   const hasTargetActor = body.target_actor_id !== undefined && body.target_actor_id !== null && body.target_actor_id !== "";
-  if (hasHandle && hasTargetActor) throw new ApiError(400, "invalid_request");
+  // Strict XOR: neither selector used to mean "self", which made an empty body
+  // silently revoke every session of the signing administrator. Exactly one
+  // selector is now required.
+  if (hasHandle === hasTargetActor) throw new ApiError(400, "invalid_request");
 
   let mode = "session";
   let signTarget = "";
@@ -1533,14 +1544,10 @@ async function handleAdminSessionRevoke(request, config, repo) {
     mode = "session";
     signTarget = body.session_handle;
   } else {
-    if (hasTargetActor) {
-      if (typeof body.target_actor_id !== "string" || body.target_actor_id.length < 1 || body.target_actor_id.length > 128) {
-        throw new ApiError(400, "invalid_request");
-      }
-      signTarget = body.target_actor_id;
-    } else {
-      signTarget = typeof body.actor_id === "string" ? body.actor_id : "";
+    if (typeof body.target_actor_id !== "string" || body.target_actor_id.length < 1 || body.target_actor_id.length > 128) {
+      throw new ApiError(400, "invalid_request");
     }
+    signTarget = body.target_actor_id;
     if (!signTarget) throw new ApiError(400, "invalid_request");
     mode = "actor";
   }
@@ -1560,12 +1567,20 @@ async function handleAdminSessionRevoke(request, config, repo) {
 
   let sessionId = null;
   if (mode === "session") {
-    const rows = await repo.listActiveSessions(now);
-    for (const row of rows) {
-      if ((await sessionHandleOf(config.origin, row.session_id)) === body.session_handle) {
-        sessionId = row.session_id;
-        break;
+    // Keyset-paginated scan: no 500-row ceiling on handle lookup.
+    const pageSize = 500;
+    let cursor = "";
+    let done = false;
+    while (!done && !sessionId) {
+      const rows = await repo.listActiveSessionPage(now, cursor, pageSize);
+      for (const row of rows) {
+        if ((await sessionHandleOf(config.origin, row.session_id)) === body.session_handle) {
+          sessionId = row.session_id;
+          break;
+        }
       }
+      if (rows.length < pageSize) done = true;
+      else cursor = rows[rows.length - 1].session_id;
     }
     if (!sessionId) throw new ApiError(404, "session_not_found");
   }
