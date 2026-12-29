@@ -59,6 +59,14 @@ class SiteStore(context: Context) {
                         isCustomName = obj.optBoolean("isCustomName", false),
                         pinned = obj.optBoolean("pinned", false),
                         mode = obj.optString("mode", ""),
+                        memberStatus = obj.optString("memberStatus", ""),
+                        memberPolicyId = obj.optString("memberPolicyId", ""),
+                        memberPolicyName = obj.optString("memberPolicyName", ""),
+                        memberExpiresAt = if (obj.has("memberExpiresAt") && !obj.isNull("memberExpiresAt")) {
+                            obj.optLong("memberExpiresAt")
+                        } else {
+                            null
+                        },
                     ),
                 )
             }
@@ -88,6 +96,10 @@ class SiteStore(context: Context) {
                 .put("isCustomName", site.isCustomName)
                 .put("pinned", site.pinned)
                 .put("mode", site.mode)
+                .put("memberStatus", site.memberStatus)
+                .put("memberPolicyId", site.memberPolicyId)
+                .put("memberPolicyName", site.memberPolicyName)
+                .put("memberExpiresAt", site.memberExpiresAt ?: JSONObject.NULL)
             array.put(obj)
         }
         val encrypted = encrypt(array.toString())

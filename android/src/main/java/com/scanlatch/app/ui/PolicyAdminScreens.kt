@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,7 +26,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -343,24 +343,27 @@ fun PolicyEditorDialog(
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text(if (editing) "编辑权限模板" else "新建权限模板") },
+        title = { DialogTitle(if (editing) "编辑权限模板" else "新建权限模板") },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                DialogHintText("从预设快速填充，或逐项填写。")
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     POLICY_PRESETS.forEach { preset ->
                         OutlinedButton(
                             onClick = { applyPreset(preset) },
                             shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             border = BorderStroke(1.dp, colors.border),
                         ) { Text(preset.label, fontSize = 11.sp) }
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(14.dp))
                 OutlinedTextField(
                     value = policyId,
                     onValueChange = { if (!editing) policyId = it.filter { c -> c.isLetterOrDigit() || c == '_' || c == '-' }.lowercase(Locale.ROOT) },
@@ -371,7 +374,7 @@ fun PolicyEditorDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it.take(60) },
@@ -380,7 +383,7 @@ fun PolicyEditorDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = description,
                     onValueChange = { description = it.take(200) },
@@ -389,7 +392,7 @@ fun PolicyEditorDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = allowText,
                     onValueChange = { allowText = it },
@@ -398,7 +401,7 @@ fun PolicyEditorDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = denyText,
                     onValueChange = { denyText = it },
@@ -407,7 +410,7 @@ fun PolicyEditorDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = methodsText,
                     onValueChange = { methodsText = it },
@@ -417,22 +420,24 @@ fun PolicyEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!editing && allowText.isBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text("允许路径为空时该模板默认全部拒绝", style = MaterialTheme.typography.labelSmall, color = colors.warning)
+                    Spacer(Modifier.height(8.dp))
+                    DialogHintText("允许路径为空时该模板默认全部拒绝", color = colors.warning)
                 }
                 if (error != null) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(error ?: "", color = colors.danger, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    DialogHintText(error ?: "", color = colors.danger)
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = { validateAndSave() }, enabled = !saving) {
-                Text(if (saving) "保存中…" else "保存", fontWeight = FontWeight.Bold)
-            }
+            DialogPrimaryButton(
+                text = if (saving) "保存中…" else "保存",
+                onClick = { validateAndSave() },
+                enabled = !saving,
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") }
+            DialogSecondaryButton(text = "取消", onClick = onDismiss, enabled = !saving)
         },
     )
 }

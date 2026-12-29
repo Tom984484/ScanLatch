@@ -196,6 +196,12 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
             viewModel.handleDeepLink(link.v, link.origin, link.sid, link.code, link.exp)
         }
     }
+    // App-launch member sync: one silent /member/status pass per process once
+    // the app lock opens. Hardware-bound member keys are skipped so launch never
+    // chains BiometricPrompt dialogs (they refresh on explicit gestures).
+    LaunchedEffect(locked) {
+        if (!locked) viewModel.refreshMemberStatusesOnLaunch()
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -313,6 +319,8 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
             )
 
             else -> HomeScreen(
+                activity = activity,
+                viewModel = viewModel,
                 sites = sites,
                 refreshing = refreshing,
                 storeError = storeError,
@@ -321,7 +329,6 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                 onAddSite = { screen = Screen.AddSite },
                 onOpenAdmin = { origin -> screen = Screen.AdminDetail(origin) },
                 onRefresh = { viewModel.refreshAdminBadges() },
-                onRemoveMember = { viewModel.removeMemberSite(it) },
                 onTogglePin = { origin -> viewModel.togglePinned(origin) },
             )
         }
@@ -377,6 +384,8 @@ private fun AppLockScreen(onUnlock: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeScreen(
+    activity: FragmentActivity,
+    viewModel: MainViewModel,
     sites: List<SiteRecord>,
     refreshing: Boolean,
     storeError: String?,
@@ -385,11 +394,14 @@ private fun HomeScreen(
     onAddSite: () -> Unit,
     onOpenAdmin: (String) -> Unit,
     onRefresh: () -> Unit,
-    onRemoveMember: (String) -> Unit,
     onTogglePin: (String) -> Unit = {},
 ) {
     val colors = LocalScanLatchColors.current
+    val scope = rememberCoroutineScope()
+    var memberDetailTarget by remember { mutableStateOf<SiteRecord?>(null) }
     var memberRemoveTarget by remember { mutableStateOf<SiteRecord?>(null) }
+    var memberUnreachable by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var memberLeaving by remember { mutableStateOf(false) }
     val pullState = rememberPullToRefreshState()
     // Home-only site search: newest first, filtered live by name / origin / fingerprint.
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -404,6 +416,23 @@ private fun HomeScreen(
     BackHandler(enabled = searchOpen) {
         searchOpen = false
         searchQuery = ""
+    }
+    fun startMemberLeave(origin: String) {
+        if (memberLeaving) return
+        memberLeaving = true
+        scope.launch {
+            when (val result = viewModel.leaveMemberSite(origin)) {
+                is MemberLeaveResult.Left -> memberLeaving = false
+                is MemberLeaveResult.Unreachable -> {
+                    memberLeaving = false
+                    memberUnreachable = origin to result.message
+                }
+                is MemberLeaveResult.Failed -> {
+                    memberLeaving = false
+                    viewModel.setNotice(result.message)
+                }
+            }
+        }
     }
     // No auto-refresh on composition: refresh happens only on explicit user gestures.
     Scaffold(
@@ -574,7 +603,7 @@ private fun HomeScreen(
                             SiteCard(
                                 site = site,
                                 onOpenAdmin = onOpenAdmin,
-                                onAskRemove = { memberRemoveTarget = site },
+                                onOpenMember = { memberDetailTarget = it },
                                 onTogglePin = onTogglePin,
                             )
                         }
@@ -584,27 +613,141 @@ private fun HomeScreen(
         }
     }
 
-    memberRemoveTarget?.let { target ->
+    memberDetailTarget?.let { target ->
+        val current = sites.firstOrNull { it.origin == target.origin } ?: target
+        val status = current.memberStatus.ifBlank { if (current.pending) "pending" else "" }
+        // Entering the detail view is an explicit gesture: sync the member state
+        // (for hardware-bound keys this is where the BiometricPrompt may appear).
+        LaunchedEffect(current.origin) { viewModel.refreshMemberStatusOnDemand(current.origin) }
         AlertDialog(
-            onDismissRequest = { memberRemoveTarget = null },
-            title = { Text("移除站点") },
+            onDismissRequest = { memberDetailTarget = null },
+            title = { DialogTitle("成员站点") },
             text = {
-                Text(
-                    "${resolveSiteName(target.origin, target)}\n${target.origin}\n将删除本机记录与该站密钥。",
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        memberRemoveTarget = null
-                        onRemoveMember(target.origin)
-                    },
-                ) {
-                    Text("移除", color = colors.danger, fontWeight = FontWeight.Bold)
+                Column {
+                    DialogBodyText(resolveSiteName(current.origin, current))
+                    Spacer(Modifier.height(4.dp))
+                    DialogHintText(current.origin)
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RoleBadge(role = SiteRole.MEMBER)
+                        if (status.isNotBlank()) {
+                            Spacer(Modifier.width(8.dp))
+                            MemberStatusBadge(status)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    DialogBodyText("短指纹 ${current.fingerprint}")
+                    if (status == "active") {
+                        val template = current.memberPolicyName.ifBlank {
+                            current.memberPolicyId.ifBlank { "默认（v1 兼容）" }
+                        }
+                        DialogBodyText("权限模板：$template")
+                        DialogBodyText("有效期：${formatRemaining(current.memberExpiresAt, viewModel.calibratedNow(current.origin))}")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    DialogHintText(memberStatusHint(status))
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.refreshMemberStatusOnDemand(current.origin) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.border),
+                    ) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, tint = colors.accent)
+                        Spacer(Modifier.width(6.dp))
+                        Text("刷新状态")
+                    }
                 }
             },
+            confirmButton = {
+                DialogDangerButton(
+                    text = "移除站点",
+                    onClick = {
+                        memberDetailTarget = null
+                        memberRemoveTarget = current
+                    },
+                )
+            },
             dismissButton = {
-                TextButton(onClick = { memberRemoveTarget = null }) { Text("取消") }
+                DialogSecondaryButton(text = "关闭", onClick = { memberDetailTarget = null })
+            },
+        )
+    }
+
+    memberRemoveTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!memberLeaving) memberRemoveTarget = null },
+            title = { DialogTitle("移除站点") },
+            text = {
+                Column {
+                    DialogBodyText("${resolveSiteName(target.origin, target)}\n${target.origin}")
+                    Spacer(Modifier.height(8.dp))
+                    DialogHintText("确认后将先验证本机身份：验证通过会通知站点退出或撤回申请，并删除本机记录与该站密钥。")
+                }
+            },
+            confirmButton = {
+                DialogDangerButton(
+                    text = if (memberLeaving) "移除中…" else "移除",
+                    enabled = !memberLeaving,
+                    onClick = {
+                        memberRemoveTarget = null
+                        if (viewModel.isHardwareBiometricBound(target.origin)) {
+                            // Hardware-bound key: the member/leave signature itself
+                            // shows exactly one BiometricPrompt.
+                            startMemberLeave(target.origin)
+                        } else {
+                            withBiometric(
+                                activity,
+                                "移除站点",
+                                biometricSubtitle("移除站点", resolveSiteName(target.origin, target)),
+                                viewModel,
+                            ) { startMemberLeave(target.origin) }
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                DialogSecondaryButton(
+                    text = "取消",
+                    enabled = !memberLeaving,
+                    onClick = { memberRemoveTarget = null },
+                )
+            },
+        )
+    }
+
+    memberUnreachable?.let { pair ->
+        val origin = pair.first
+        val reason = pair.second
+        val label = resolveSiteName(origin, sites.firstOrNull { it.origin == origin })
+        AlertDialog(
+            onDismissRequest = { memberUnreachable = null },
+            title = { DialogTitle("无法连接站点") },
+            text = {
+                Column {
+                    DialogBodyText("无法连接站点，是否仅删除本机记录？")
+                    Spacer(Modifier.height(8.dp))
+                    DialogHintText("（$reason）\n仅删除本机记录不会撤销站点侧的授权或申请。")
+                }
+            },
+            confirmButton = {
+                DialogDangerButton(
+                    text = "仅删除本机记录",
+                    onClick = {
+                        memberUnreachable = null
+                        // Local-only fallback: an explicit system identity check is
+                        // always required (no signing happens on this path).
+                        withBiometric(
+                            activity,
+                            "仅删除本机记录",
+                            biometricSubtitle("仅删除本机记录", label),
+                            viewModel,
+                        ) { viewModel.deleteLocalSiteOnly(origin) }
+                    },
+                )
+            },
+            dismissButton = {
+                DialogSecondaryButton(text = "取消", onClick = { memberUnreachable = null })
             },
         )
     }
@@ -652,7 +795,7 @@ private fun EmptyHome() {
 private fun SiteCard(
     site: SiteRecord,
     onOpenAdmin: (String) -> Unit,
-    onAskRemove: () -> Unit,
+    onOpenMember: (SiteRecord) -> Unit,
     onTogglePin: (String) -> Unit = {},
 ) {
     val colors = LocalScanLatchColors.current
@@ -661,7 +804,7 @@ private fun SiteCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable {
-                if (site.role == SiteRole.ADMIN) onOpenAdmin(site.origin) else onAskRemove()
+                if (site.role == SiteRole.ADMIN) onOpenAdmin(site.origin) else onOpenMember(site)
             },
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = colors.card),
@@ -717,13 +860,12 @@ private fun SiteCard(
             Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 RoleBadge(role = site.role)
-                if (site.role == SiteRole.MEMBER && site.pending) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "待审批",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.warning,
-                    )
+                if (site.role == SiteRole.MEMBER) {
+                    val status = site.memberStatus.ifBlank { if (site.pending) "pending" else "" }
+                    if (status.isNotBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        MemberStatusBadge(status)
+                    }
                 }
                 Spacer(Modifier.weight(1f))
                 if (site.pinned) {
@@ -779,6 +921,31 @@ private fun RoleBadge(role: SiteRole) {
             text = if (isAdmin) "管理员" else "成员",
             style = MaterialTheme.typography.labelMedium,
             color = if (isAdmin) colors.accent else colors.textSecondary,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun MemberStatusBadge(status: String) {
+    val colors = LocalScanLatchColors.current
+    val color = when (status) {
+        "active" -> colors.accent
+        "pending" -> colors.warning
+        "rejected", "revoked", "blocked" -> colors.danger
+        else -> colors.textSecondary
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(color.copy(alpha = 0.12f))
+            .border(1.dp, color.copy(alpha = 0.35f), RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = memberStatusLabel(status),
+            style = MaterialTheme.typography.labelMedium,
+            color = color,
             fontWeight = FontWeight.SemiBold,
         )
     }
@@ -961,22 +1128,21 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
     if (confirmExit) {
         AlertDialog(
             onDismissRequest = { confirmExit = false },
-            title = { Text("关闭配置面板？") },
+            title = { DialogTitle("关闭配置面板？") },
             text = {
-                Text("SCANLATCH_SESSION_SECRET 仅显示一次，关闭后无法再次查看。")
+                DialogBodyText("SCANLATCH_SESSION_SECRET 仅显示一次，关闭后无法再次查看。")
             },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "我已保存，关闭",
                     onClick = {
                         confirmExit = false
                         onDone()
                     },
-                ) {
-                    Text("我已保存，关闭", color = colors.danger, fontWeight = FontWeight.Bold)
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { confirmExit = false }) { Text("返回查看") }
+                DialogSecondaryButton(text = "返回查看", onClick = { confirmExit = false })
             },
         )
     }
@@ -1120,8 +1286,22 @@ private fun RecoveryScreen(
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = {
-                        viewModel.removeMemberSite(recovery.origin)
-                        onMemberRescanned()
+                        val siteLabel = resolveSiteName(
+                            recovery.origin,
+                            viewModel.sites.value.firstOrNull { it.origin == recovery.origin },
+                        )
+                        // The member key is already broken here, so no signed
+                        // member/leave is possible: this is the local-only path
+                        // and therefore always requires an explicit identity check.
+                        withBiometric(
+                            activity,
+                            "移除站点",
+                            biometricSubtitle("移除站点", siteLabel),
+                            viewModel,
+                        ) {
+                            viewModel.deleteLocalSiteOnly(recovery.origin)
+                            onMemberRescanned()
+                        }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1349,6 +1529,7 @@ private fun AdminSiteScreen(
                     selectedTabIndex = safeTab,
                     containerColor = colors.background,
                     contentColor = colors.accent,
+                    edgePadding = 0.dp,
                 ) { tabContent() }
             } else {
                 TabRow(
@@ -1523,9 +1704,9 @@ private fun AdminSiteScreen(
     policyDeleteTarget?.let { policy ->
         AlertDialog(
             onDismissRequest = { policyDeleteTarget = null },
-            title = { Text("删除权限模板") },
+            title = { DialogTitle("删除权限模板") },
             text = {
-                Text(
+                DialogBodyText(
                     if (policy.activeGrants > 0) {
                         "该模板正被 ${policy.activeGrants} 个有效授权引用，需先切换或吊销后才能删除。"
                     } else {
@@ -1535,23 +1716,22 @@ private fun AdminSiteScreen(
             },
             confirmButton = {
                 if (policy.activeGrants > 0) {
-                    TextButton(onClick = { policyDeleteTarget = null }) { Text("知道了") }
+                    DialogSecondaryButton(text = "知道了", onClick = { policyDeleteTarget = null })
                 } else {
-                    TextButton(
+                    DialogDangerButton(
+                        text = "确认删除",
                         onClick = {
                             policyDeleteTarget = null
                             gatedAdminAction(activity, viewModel, origin, "删除权限模板") {
                                 viewModel.deletePolicy(origin, policy.policyId)
                             }
                         },
-                    ) { Text("确认删除", color = colors.danger, fontWeight = FontWeight.Bold) }
+                    )
                 }
             },
             dismissButton = {
-                if (policy.activeGrants > 0) {
-                    TextButton(onClick = { policyDeleteTarget = null }) { Text("取消") }
-                } else {
-                    TextButton(onClick = { policyDeleteTarget = null }) { Text("取消") }
+                if (policy.activeGrants == 0) {
+                    DialogSecondaryButton(text = "取消", onClick = { policyDeleteTarget = null })
                 }
             },
         )
@@ -1575,38 +1755,40 @@ private fun AdminSiteScreen(
     revokeSessionTarget?.let { session ->
         AlertDialog(
             onDismissRequest = { revokeSessionTarget = null },
-            title = { Text("下线此设备") },
-            text = { Text("立即吊销该浏览器会话（${session.uaHint.ifBlank { "未知设备" }}），下一次请求将要求重新扫码。") },
+            title = { DialogTitle("下线此设备") },
+            text = { DialogBodyText("立即吊销该浏览器会话（${session.uaHint.ifBlank { "未知设备" }}），下一次请求将要求重新扫码。") },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "确认下线",
                     onClick = {
                         revokeSessionTarget = null
                         gatedAdminAction(activity, viewModel, origin, "下线该会话") {
                             viewModel.revokeSession(origin, session)
                         }
                     },
-                ) { Text("确认下线", color = colors.danger, fontWeight = FontWeight.Bold) }
+                )
             },
-            dismissButton = { TextButton(onClick = { revokeSessionTarget = null }) { Text("取消") } },
+            dismissButton = { DialogSecondaryButton(text = "取消", onClick = { revokeSessionTarget = null }) },
         )
     }
 
     revokeActorTarget?.let { actor ->
         AlertDialog(
             onDismissRequest = { revokeActorTarget = null },
-            title = { Text("下线该成员全部会话") },
-            text = { Text("将立即吊销 ${actor.take(18)}… 的所有在线浏览器会话。") },
+            title = { DialogTitle("下线该成员全部会话") },
+            text = { DialogBodyText("将立即吊销 ${actor.take(18)}… 的所有在线浏览器会话。") },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "全部下线",
                     onClick = {
                         revokeActorTarget = null
                         gatedAdminAction(activity, viewModel, origin, "下线该成员全部会话") {
                             viewModel.revokeActorSessions(origin, actor)
                         }
                     },
-                ) { Text("全部下线", color = colors.danger, fontWeight = FontWeight.Bold) }
+                )
             },
-            dismissButton = { TextButton(onClick = { revokeActorTarget = null }) { Text("取消") } },
+            dismissButton = { DialogSecondaryButton(text = "取消", onClick = { revokeActorTarget = null }) },
         )
     }
 
@@ -1626,24 +1808,23 @@ private fun AdminSiteScreen(
     revokeTarget?.let { grant ->
         AlertDialog(
             onDismissRequest = { revokeTarget = null },
-            title = { Text("吊销设备") },
+            title = { DialogTitle("吊销设备") },
             text = {
-                Text("立即吊销 ${grant.fingerprint} 的授权并踢出其浏览器会话。")
+                DialogBodyText("立即吊销 ${grant.fingerprint} 的授权并踢出其浏览器会话。")
             },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "确认吊销",
                     onClick = {
                         revokeTarget = null
                         gatedAdminAction(activity, viewModel, origin, "吊销授权") {
                             viewModel.revoke(origin, grant.deviceId)
                         }
                     },
-                ) {
-                    Text("确认吊销", color = colors.danger, fontWeight = FontWeight.Bold)
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { revokeTarget = null }) { Text("取消") }
+                DialogSecondaryButton(text = "取消", onClick = { revokeTarget = null })
             },
         )
     }
@@ -1652,11 +1833,11 @@ private fun AdminSiteScreen(
         var nameText by remember { mutableStateOf(siteName) }
         AlertDialog(
             onDismissRequest = { renameOpen = false },
-            title = { Text("重命名站点") },
+            title = { DialogTitle("重命名站点") },
             text = {
                 Column {
-                    Text(origin, style = MonoNumeric.copy(fontSize = 11.sp), color = colors.textSecondary)
-                    Spacer(Modifier.height(8.dp))
+                    DialogHintText(origin)
+                    Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = nameText,
                         onValueChange = { nameText = filterSiteNameInput(it) },
@@ -1669,15 +1850,16 @@ private fun AdminSiteScreen(
                 }
             },
             confirmButton = {
-                TextButton(
+                DialogPrimaryButton(
+                    text = "保存",
                     onClick = {
                         renameOpen = false
                         viewModel.renameSite(origin, nameText)
                     },
-                ) { Text("保存", fontWeight = FontWeight.Bold) }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { renameOpen = false }) { Text("取消") }
+                DialogSecondaryButton(text = "取消", onClick = { renameOpen = false })
             },
         )
     }
@@ -1685,14 +1867,15 @@ private fun AdminSiteScreen(
     if (confirmPurge) {
         AlertDialog(
             onDismissRequest = { confirmPurge = false },
-            title = { Text("删除站点") },
+            title = { DialogTitle("删除站点") },
             text = {
-                Text(
+                DialogBodyText(
                     "${siteName}\n${origin}\n\n将立即撤销所有已批准用户权限；重新添加需重新配置 Cloudflare 的 SCANLATCH_ADMIN_KEYS 和 SCANLATCH_SESSION_SECRET。",
                 )
             },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "删除",
                     onClick = {
                         confirmPurge = false
                         if (viewModel.isHardwareBiometricBound(origin)) {
@@ -1703,12 +1886,10 @@ private fun AdminSiteScreen(
                             }
                         }
                     },
-                ) {
-                    Text("删除", color = colors.danger, fontWeight = FontWeight.Bold)
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { confirmPurge = false }) { Text("取消") }
+                DialogSecondaryButton(text = "取消", onClick = { confirmPurge = false })
             },
         )
     }
@@ -1716,21 +1897,35 @@ private fun AdminSiteScreen(
     unreachableReason?.let { reason ->
         AlertDialog(
             onDismissRequest = { unreachableReason = null },
-            title = { Text("无法连接站点") },
-            text = { Text("无法连接站点，是否仅删除本机记录？\n（$reason）") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        unreachableReason = null
-                        viewModel.deleteLocalSiteOnly(origin)
-                        onBack()
-                    },
-                ) {
-                    Text("仅删除本机记录", color = colors.danger, fontWeight = FontWeight.Bold)
+            title = { DialogTitle("无法连接站点") },
+            text = {
+                Column {
+                    DialogBodyText("无法连接站点，是否仅删除本机记录？")
+                    Spacer(Modifier.height(8.dp))
+                    DialogHintText("（$reason）\n仅删除本机记录不会撤销站点侧的授权或会话。")
                 }
             },
+            confirmButton = {
+                DialogDangerButton(
+                    text = "仅删除本机记录",
+                    onClick = {
+                        unreachableReason = null
+                        // Local-only fallback: always require an explicit system
+                        // identity check (the key is not used on this path).
+                        withBiometric(
+                            activity,
+                            "仅删除本机记录",
+                            biometricSubtitle("仅删除本机记录", siteName),
+                            viewModel,
+                        ) {
+                            viewModel.deleteLocalSiteOnly(origin)
+                            onBack()
+                        }
+                    },
+                )
+            },
             dismissButton = {
-                TextButton(onClick = { unreachableReason = null }) { Text("取消") }
+                DialogSecondaryButton(text = "取消", onClick = { unreachableReason = null })
             },
         )
     }
@@ -2199,17 +2394,18 @@ private fun AuditTab(origin: String, viewModel: MainViewModel, activity: Fragmen
     deleteTarget?.let { event ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
-            title = { Text("删除日志") },
-            text = { Text("${auditLabel(event.eventType)} · ${formatDateTime(event.createdAt)}") },
+            title = { DialogTitle("删除日志") },
+            text = { DialogBodyText("${auditLabel(event.eventType)} · ${formatDateTime(event.createdAt)}") },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "删除",
                     onClick = {
                         deleteTarget = null
                         confirmDelete("删除审计日志", ids = listOf(event.id))
                     },
-                ) { Text("删除", color = colors.danger, fontWeight = FontWeight.Bold) }
+                )
             },
-            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
+            dismissButton = { DialogSecondaryButton(text = "取消", onClick = { deleteTarget = null }) },
         )
     }
 
@@ -2217,10 +2413,10 @@ private fun AuditTab(origin: String, viewModel: MainViewModel, activity: Fragmen
         val filterLabel = AUDIT_FILTERS.firstOrNull { it.first == state.category }?.second ?: "全部"
         AlertDialog(
             onDismissRequest = { clearDialogOpen = false },
-            title = { Text("清理日志") },
+            title = { DialogTitle("清理日志") },
             text = {
                 Column {
-                    Text(
+                    DialogBodyText(
                         if (state.category == "all") {
                             "将清空本站点全部审计日志，不可恢复。"
                         } else {
@@ -2228,26 +2424,31 @@ private fun AuditTab(origin: String, viewModel: MainViewModel, activity: Fragmen
                         },
                     )
                     if (state.category != "all") {
-                        Spacer(Modifier.height(8.dp))
-                        TextButton(
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
                             onClick = {
                                 clearDialogOpen = false
                                 confirmDelete("清理审计日志", category = state.category)
                             },
-                        ) { Text("仅清理「$filterLabel」", color = colors.danger, fontWeight = FontWeight.SemiBold) }
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.55f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.danger),
+                        ) { Text("仅清理「$filterLabel」", fontWeight = FontWeight.SemiBold) }
                     }
                 }
             },
             confirmButton = {
-                TextButton(
+                DialogDangerButton(
+                    text = "清空全部",
                     onClick = {
                         clearDialogOpen = false
                         confirmDelete("清理审计日志", clearAll = true)
                     },
-                ) { Text("清空全部", color = colors.danger, fontWeight = FontWeight.Bold) }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { clearDialogOpen = false }) { Text("取消") }
+                DialogSecondaryButton(text = "取消", onClick = { clearDialogOpen = false })
             },
         )
     }
@@ -2273,37 +2474,33 @@ private fun DurationPickerDialog(
     onDismiss: () -> Unit,
     onSelect: (label: String, durationMs: Long?) -> Unit,
 ) {
-    val colors = LocalScanLatchColors.current
-    val choices: List<Pair<String, Long?>> = listOf(
-        "1 小时" to 60L * 60L * 1000L,
-        "24 小时" to 24L * 60L * 60L * 1000L,
-        "7 天" to 7L * 24L * 60L * 60L * 1000L,
-        "30 天" to 30L * 24L * 60L * 60L * 1000L,
-        "永久" to null,
+    val choices: List<Triple<String, String, Long?>> = listOf(
+        Triple("1 小时", "到期后需要重新申请或续期", 60L * 60L * 1000L),
+        Triple("24 小时", "到期后需要重新申请或续期", 24L * 60L * 60L * 1000L),
+        Triple("7 天", "到期后需要重新申请或续期", 7L * 24L * 60L * 60L * 1000L),
+        Triple("30 天", "到期后需要重新申请或续期", 30L * 24L * 60L * 60L * 1000L),
+        Triple("永久", "不会自动过期，可随时手动吊销", null),
     )
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { DialogTitle(title) },
         text = {
-            Column {
-                choices.forEach { (label, duration) ->
-                    TextButton(
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                choices.forEach { (label, hint, duration) ->
+                    DialogChoiceCard(
+                        title = label,
+                        subtitle = hint,
+                        accentTitle = duration != null,
                         onClick = { onSelect(label, duration) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (duration == null) colors.warning else colors.accent,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    Unit
+                    )
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            DialogSecondaryButton(text = "取消", onClick = onDismiss)
         },
     )
 }
@@ -2318,6 +2515,8 @@ private fun auditLabel(eventType: String): String = when (eventType) {
     "policy_upserted" -> "保存模板"
     "policy_deleted" -> "删除模板"
     "site_purged" -> "删除站点"
+    "member_left" -> "成员主动退出"
+    "member_apply_withdrawn" -> "成员撤回申请"
     else -> eventType
 }
 

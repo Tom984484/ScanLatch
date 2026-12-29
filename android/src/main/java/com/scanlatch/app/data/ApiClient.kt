@@ -129,6 +129,50 @@ class ScanLatchApi {
         extra = linkedMapOf("device_pubkey" to devicePubkey, "remark" to remark),
     )
 
+    /** Hardware-signed, read-only member state for the current origin. */
+    suspend fun memberStatus(
+        origin: String,
+        signer: PayloadSigner,
+        deviceId: String,
+        devicePubkey: String,
+    ): MemberStatusInfo {
+        val json = postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/member/status",
+            action = "member_status",
+            actorId = deviceId,
+            signer = signer,
+            extra = linkedMapOf("device_pubkey" to devicePubkey),
+        )
+        return MemberStatusInfo(
+            status = json.optString("status", "unknown"),
+            siteName = json.optString("site_name", ""),
+            mode = json.optString("mode", ""),
+            policyId = if (!json.has("policy_id") || json.isNull("policy_id")) null else json.optString("policy_id"),
+            policyName = if (!json.has("policy_name") || json.isNull("policy_name")) null else json.optString("policy_name"),
+            expiresAt = if (!json.has("expires_at") || json.isNull("expires_at")) null else json.optLong("expires_at"),
+            serverNow = json.optLong("serverNow", 0L),
+        )
+    }
+
+    /**
+     * Hardware-signed member-initiated leave: revokes an active grant + its
+     * sessions, or withdraws a still-pending application (same 15-line envelope).
+     */
+    suspend fun memberLeave(
+        origin: String,
+        signer: PayloadSigner,
+        deviceId: String,
+        devicePubkey: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/member/leave",
+        action = "member_leave",
+        actorId = deviceId,
+        signer = signer,
+        extra = linkedMapOf("device_pubkey" to devicePubkey),
+    )
+
     suspend fun adminList(origin: String, signer: PayloadSigner, kid: String): AdminListData {
         val json = postSigned(
             origin = origin,

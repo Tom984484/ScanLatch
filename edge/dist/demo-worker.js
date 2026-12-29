@@ -987,7 +987,10 @@ async function loadConfig(env) {
 
   const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
-  const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  const notifyWebhook = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  // SCANLATCH_WEBHOOK_URL is an accepted alias for the documented variable.
+  const aliasWebhook = typeof source.SCANLATCH_WEBHOOK_URL === "string" ? source.SCANLATCH_WEBHOOK_URL.trim() : "";
+  const webhookRaw = notifyWebhook || aliasWebhook;
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
   const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
@@ -1094,10 +1097,24 @@ const SESSION_LIST_PATH = "/__scanlatch/admin/session/list";
 const SESSION_REVOKE_PATH = "/__scanlatch/admin/session/revoke";
 const GRANT_POLICY_PATH = "/__scanlatch/admin/grant/policy";
 
+/* ------------------------- v2: member self-service ------------------------ */
+
+/**
+ * Hardware-signed member endpoints. They reuse the 15-line scanlatch-v1
+ * envelope (same buildPayload fields) with their own action + apiPath domain.
+ */
+const MEMBER_STATUS_ACTION = "member_status";
+const MEMBER_LEAVE_ACTION = "member_leave";
+
+const MEMBER_STATUS_PATH = "/__scanlatch/member/status";
+const MEMBER_LEAVE_PATH = "/__scanlatch/member/leave";
+
 /** New v2 audit event types written into the existing __scanlatch_audit table. */
 const POLICY_UPSERTED_EVENT = "policy_upserted";
 const POLICY_DELETED_EVENT = "policy_deleted";
 const SESSION_REVOKED_EVENT = "session_revoked";
+const MEMBER_LEFT_EVENT = "member_left";
+const MEMBER_APPLY_WITHDRAWN_EVENT = "member_apply_withdrawn";
 
 const AUDIT_CATEGORIES = Object.freeze(["all", "login", "access", "admin", "security"]);
 
@@ -1111,7 +1128,7 @@ const AUDIT_DELETE_MAX_IDS = 100;
  */
 const CATEGORY_EVENT_TYPES = Object.freeze({
   login: Object.freeze(["challenge_issued", "approval_submitted", "session_issued"]),
-  access: Object.freeze(["access_applied", "grant_decided"]),
+  access: Object.freeze(["access_applied", "grant_decided", MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT]),
   admin: Object.freeze(["site_purged", "policy_upserted", "policy_deleted"]),
   // session_revoked is an explicit security event (admin single-session kick,
   // member revoke, logout). Unknown event types also fall into `security`.
@@ -1147,7 +1164,7 @@ function auditCategoryPredicate(category) {
   if (!list) return { sql: "1 = 0", params: [] };
   return { sql: `event_type IN (${list.map(() => "?").join(", ")})`, params: [...list] };
 }
-return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, POLICY_LIST_ACTION, POLICY_UPSERT_ACTION, POLICY_DELETE_ACTION, SESSION_LIST_ACTION, SESSION_REVOKE_ACTION, GRANT_POLICY_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_PATH, POLICY_DELETE_PATH, SESSION_LIST_PATH, SESSION_REVOKE_PATH, GRANT_POLICY_PATH, POLICY_UPSERTED_EVENT, POLICY_DELETED_EVENT, SESSION_REVOKED_EVENT, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
+return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, POLICY_LIST_ACTION, POLICY_UPSERT_ACTION, POLICY_DELETE_ACTION, SESSION_LIST_ACTION, SESSION_REVOKE_ACTION, GRANT_POLICY_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_PATH, POLICY_DELETE_PATH, SESSION_LIST_PATH, SESSION_REVOKE_PATH, GRANT_POLICY_PATH, MEMBER_STATUS_ACTION, MEMBER_LEAVE_ACTION, MEMBER_STATUS_PATH, MEMBER_LEAVE_PATH, POLICY_UPSERTED_EVENT, POLICY_DELETED_EVENT, SESSION_REVOKED_EVENT, MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
 })();
 
 /* ======================= edge/src/db.js ======================= */
@@ -1543,6 +1560,84 @@ function createRepository(rawDb, origin) {
         params.clientIp, params.now,
       );
       return batch([s1, s2]);
+    },
+
+    /**
+     * Member-initiated leave, handled in one D1 batch:
+     *   - active grant   -> grant revoked (version + 1), request revoked and every
+     *                       live member session revoked; audit `member_left`.
+     *   - pending request-> request revoked; audit `member_apply_withdrawn`.
+     * The audit detail carries the signed device fingerprint, the stored remark
+     * and the prior status. The nonce is consumed in the same batch.
+     */
+    memberLeave(params) {
+      const sAuditLeave = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'member_left', ?, ?,
+                json_object('fingerprint', ?, 'remark', COALESCE(g.remark, ''), 'prior_status', 'active'),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'`,
+        origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
+        origin, params.deviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `UPDATE __scanlatch_grants
+         SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'active' AND changes() = 1`,
+        params.now, origin, params.deviceId,
+      );
+      // Any live browser session of the leaving member dies immediately. Safe
+      // to run unconditionally: a pending-only device cannot hold a valid one.
+      const sSessions = stmt(
+        db,
+        `UPDATE __scanlatch_sessions SET revoked_at = ?
+         WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL`,
+        params.now, origin, params.deviceId,
+      );
+      // Active path: keep the approved request row in sync (revoked) so the
+      // member can re-apply later. Gated on the member_left audit row created
+      // above, which only exists when an active grant was found.
+      const sRequestFromActive = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status IN ('approved', 'pending')
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit a
+             WHERE a.origin = ? AND a.event_type = 'member_left' AND a.target_id = ?
+               AND a.created_at = ? AND a.actor_id = ?
+           )`,
+        params.now, origin, params.deviceId, origin, params.deviceId, params.now, params.deviceId,
+      );
+      const sAuditWithdraw = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'member_apply_withdrawn', ?, ?,
+                json_object('fingerprint', ?, 'remark', COALESCE(r.remark, ''), 'prior_status', 'pending'),
+                ?, ?
+         FROM __scanlatch_requests r
+         WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending'`,
+        origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
+        origin, params.deviceId,
+      );
+      const sRequestPending = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'pending' AND changes() = 1`,
+        params.now, origin, params.deviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAuditLeave, sGrant, sSessions, sRequestFromActive, sAuditWithdraw, sRequestPending, sNonce]);
     },
 
     /* -------------------------- devices / grants ---------------------------- */
@@ -3569,6 +3664,10 @@ var qrcodegen;
     var link = el("btn-open-app");
     if(!link || !qr) return;
     if(typeof qr.origin !== "string" || typeof qr.sid !== "string" || typeof qr.code !== "string" || typeof qr.exp !== "number") return;
+    // The scanlatch:// deep link button is offered to Android mobile browsers
+    // only. Desktop browsers and non-Android devices keep it hidden.
+    var isAndroid = /Android/i.test(navigator.userAgent || "");
+    if(!isAndroid){ link.classList.add("hidden"); return; }
     link.setAttribute("href", "scanlatch://approve?v=" + encodeURIComponent(String(qr.v)) +
       "&origin=" + encodeURIComponent(qr.origin) +
       "&sid=" + encodeURIComponent(qr.sid) +
@@ -3656,7 +3755,15 @@ function renderScannerPage({ origin, next = "/", siteName = "" }) {
   };
   return HTML_HEAD.replace(/__(?:ORIGIN|NEXT|SITE_NAME)_JSON__/g, (token) => values[token]);
 }
-return { renderScannerPage };
+
+/**
+ * Whether the scanner page should reveal the "在本机 App 中确认" deep-link
+ * button for this User-Agent: Android mobile browsers only.
+ */
+function shouldOfferAppDeepLink(userAgent) {
+  return /Android/i.test(typeof userAgent === "string" ? userAgent : "");
+}
+return { renderScannerPage, shouldOfferAppDeepLink };
 })();
 
 /* ======================= edge/src/webhook.js ======================= */
@@ -3814,7 +3921,43 @@ function buildApplyNotification({ origin, fingerprint, remark, createdAt }) {
     `时间(UTC): ${new Date(createdAt).toISOString()}`,
   ].join("\n");
 }
-return { isSafeWebhookUrl, sendWebhook, buildApplyNotification };
+
+function safeNoticeRemark(remark) {
+  return String(remark ?? "").replace(/[\r\n\t\u0000-\u001f\u007f]/g, " ").slice(0, 100);
+}
+
+/**
+ * Member-initiated leave / application withdrawal notification.
+ * `priorStatus` is "active" (leaving an authorized site) or "pending"
+ * (withdrawing a request that is still in the admin queue).
+ */
+function buildMemberLeaveNotification({ origin, priorStatus, fingerprint, remark, at }) {
+  const safeRemark = safeNoticeRemark(remark);
+  const kind = priorStatus === "pending" ? "撤回待审批申请" : "主动退出站点";
+  const priorLabel = priorStatus === "pending" ? "pending（待审批）" : "active（已授权）";
+  return [
+    "ScanLatch: 成员主动退出站点 / 撤回申请通知",
+    `类型: ${kind}`,
+    `站点: ${origin}`,
+    `退前状态: ${priorLabel}`,
+    `设备短指纹: ${fingerprint}`,
+    `备注: ${safeRemark || "(无)"}`,
+    `时间(UTC): ${new Date(at).toISOString()}`,
+  ].join("\n");
+}
+
+/** Member-initiated browser logout notification (never includes raw session_id). */
+function buildMemberLogoutNotification({ origin, memberId, sessionHandle, ip, at }) {
+  return [
+    "ScanLatch: 成员主动退出登录",
+    `站点: ${origin}`,
+    `成员 ID: ${memberId}`,
+    `会话句柄: ${sessionHandle}`,
+    `IP: ${ip || "(未知)"}`,
+    `时间(UTC): ${new Date(at).toISOString()}`,
+  ].join("\n");
+}
+return { isSafeWebhookUrl, sendWebhook, buildApplyNotification, buildMemberLeaveNotification, buildMemberLogoutNotification };
 })();
 
 /* ======================= edge/src/routes.js ======================= */
@@ -3823,9 +3966,9 @@ const __m9 = (() => {
   const { acceptsHtml, sanitizeNext } = __m1;
   const { validPolicyId, validatePolicyMethods, validatePolicyPaths } = __m0;
   const { changesOf, scheduleCleanup, UniqueConstraintError } = __m5;
-  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, GRANT_POLICY_ACTION, GRANT_POLICY_PATH, POLICY_DELETE_ACTION, POLICY_DELETE_PATH, POLICY_LIST_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_ACTION, POLICY_UPSERT_PATH, SESSION_LIST_ACTION, SESSION_LIST_PATH, SESSION_REVOKE_ACTION, SESSION_REVOKE_PATH, isAuditCategory } = __m4;
+  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, GRANT_POLICY_ACTION, GRANT_POLICY_PATH, MEMBER_LEAVE_ACTION, MEMBER_LEAVE_PATH, MEMBER_STATUS_ACTION, MEMBER_STATUS_PATH, POLICY_DELETE_ACTION, POLICY_DELETE_PATH, POLICY_LIST_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_ACTION, POLICY_UPSERT_PATH, SESSION_LIST_ACTION, SESSION_LIST_PATH, SESSION_REVOKE_ACTION, SESSION_REVOKE_PATH, isAuditCategory } = __m4;
   const { renderScannerPage } = __m7;
-  const { buildApplyNotification, sendWebhook } = __m8;
+  const { buildApplyNotification, buildMemberLeaveNotification, buildMemberLogoutNotification, sendWebhook } = __m8;
 /**
  * /__scanlatch/* API implementation.
  *
@@ -3851,6 +3994,8 @@ const __m9 = (() => {
  *   - admin_session_list: no extra fields (masked session_handle, never session_id)
  *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
  *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
+ *   - member_status: device_pubkey (read-only status of the signing device)
+ *   - member_leave: device_pubkey (leave the site / withdraw a pending request)
  */
 
 
@@ -4113,7 +4258,7 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
     if (!admin) throw new ApiError(401, "invalid_signature");
     key = admin.key;
     signer = { role: "admin", actorId };
-  } else if (action === "access_apply") {
+  } else if (action === "access_apply" || action === MEMBER_STATUS_ACTION || action === MEMBER_LEAVE_ACTION) {
     if (typeof body.device_pubkey !== "string" || !body.device_pubkey) {
       throw new ApiError(401, "invalid_signature");
     }
@@ -4588,6 +4733,151 @@ async function handleApply(request, config, ctx, repo) {
   return jsonResponse({ ok: true, status: finalStatus, serverNow: now });
 }
 
+/* ---------------------- v2: member self-service --------------------------- */
+
+/**
+ * Derive the member-facing status from the grant + request rows. The enum is
+ * fixed: active | pending | rejected | revoked | blocked | unknown.
+ */
+function memberStatusOf(grant, requestRow, now, mode) {
+  const grantStatus = typeof grant?.status === "string" ? grant.status : "";
+  const requestStatus = typeof requestRow?.status === "string" ? requestRow.status : "";
+  const policyId = grant?.policy_id ?? null;
+  const expiresAt = grant?.expires_at ?? null;
+  const base = { policyId, expiresAt };
+  if (grantStatus === "blocked" || requestStatus === "blocked") return { status: "blocked", ...base };
+  if (mode === "multi" && grantStatus === "active") {
+    if (expiresAt === null || expiresAt === undefined || Number(expiresAt) > now) {
+      return { status: "active", ...base };
+    }
+    // An expired active grant is no longer usable: report it as revoked.
+    return { status: "revoked", ...base };
+  }
+  if (requestStatus === "pending") return { status: "pending", ...base };
+  if (requestStatus === "rejected") return { status: "rejected", ...base };
+  if (grantStatus === "revoked" || requestStatus === "revoked") return { status: "revoked", ...base };
+  return { status: "unknown", ...base };
+}
+
+/**
+ * Hardware-signed read-only status for the signer's own device. Uses the same
+ * scanlatch-v1 envelope (member signature over actor_id === derived device_id)
+ * and burns the nonce so a captured request cannot be replayed.
+ */
+async function handleMemberStatus(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: MEMBER_STATUS_ACTION,
+    apiPath: MEMBER_STATUS_PATH,
+    fields: {},
+    now,
+  });
+  if (signed.signer.role !== "member") throw new ApiError(401, "invalid_signature");
+
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  const [grant, requestRow] = await Promise.all([
+    repo.getGrant(signed.actorId),
+    repo.getRequest(signed.actorId),
+  ]);
+  const state = memberStatusOf(grant, requestRow, now, config.mode);
+  const policy = state.policyId ? await repo.getPolicy(state.policyId) : null;
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    mode: config.mode,
+    device_id: signed.actorId,
+    fingerprint: signed.signer.fingerprint,
+    status: state.status,
+    policy_id: state.policyId,
+    policy_name: policy ? policy.name : null,
+    expires_at: state.expiresAt,
+    serverNow: now,
+  });
+}
+
+/**
+ * Member-initiated leave (active grant) or application withdrawal (pending
+ * request). One D1 batch performs every state change, the audit insert and the
+ * nonce consumption. An optional admin webhook is sent asynchronously.
+ */
+async function handleMemberLeave(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: MEMBER_LEAVE_ACTION,
+    apiPath: MEMBER_LEAVE_PATH,
+    fields: {},
+    now,
+  });
+  if (signed.signer.role !== "member") throw new ApiError(401, "invalid_signature");
+  const deviceId = signed.actorId;
+
+  // Read-only hints for the webhook text and the response. The batch itself
+  // re-checks the row state in SQL, so a concurrent decision cannot cause a
+  // wrong transition.
+  const [grantBefore, requestBefore] = await Promise.all([
+    repo.getGrant(deviceId),
+    repo.getRequest(deviceId),
+  ]);
+  const hintStatus = grantBefore?.status === "active"
+    ? "active"
+    : requestBefore?.status === "pending" ? "pending" : "none";
+  const hintRemark = String(
+    (hintStatus === "active" ? grantBefore?.remark : requestBefore?.remark) ?? "",
+  ).slice(0, 200);
+
+  const results = await runBatch(repo.memberLeave({
+    deviceId,
+    fingerprint: signed.signer.fingerprint,
+    clientIp: clientIpOf(request),
+    now,
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results: [auditLeave, grant, sessions, requestFromActive, auditWithdraw, requestPending, nonce]
+  const revokedGrant = changesOf(results[1]) > 0;
+  const withdrew = changesOf(results[5]) > 0;
+  const priorStatus = revokedGrant ? "active" : withdrew ? "pending" : "none";
+
+  if (priorStatus !== "none") {
+    scheduleAdminWebhook(ctx, config, buildMemberLeaveNotification({
+      origin: config.origin,
+      priorStatus,
+      fingerprint: signed.signer.fingerprint,
+      remark: hintRemark,
+      at: now,
+    }));
+  }
+
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    mode: config.mode,
+    device_id: deviceId,
+    fingerprint: signed.signer.fingerprint,
+    prior_status: priorStatus,
+    changed: priorStatus !== "none",
+    serverNow: now,
+  });
+}
+
 function publicAuditRow(row) {
   let detail = {};
   try {
@@ -5019,7 +5309,15 @@ async function handleAdminAuditDelete(request, config, repo) {
   });
 }
 
-async function handleLogout(request, config, repo) {
+/** Fire-and-forget admin notification; webhook failure never blocks the caller. */
+function scheduleAdminWebhook(ctx, config, text) {
+  if (!config.notifyWebhook) return;
+  const task = sendWebhook(config.notifyWebhook, text).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+  else void task;
+}
+
+async function handleLogout(request, config, ctx, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
   const now = Date.now();
@@ -5030,13 +5328,29 @@ async function handleLogout(request, config, repo) {
     const session = await repo.getSession(sessionId);
     if (session && session.revoked_at === null) {
       const sessionHandle = await sessionHandleOf(config.origin, sessionId);
-      await runBatch(repo.revokeSession({
+      const ip = clientIpOf(request);
+      const results = await runBatch(repo.revokeSession({
         sessionId,
         sessionHandle,
         actorId: session.actor_id,
         now,
-        clientIp: clientIpOf(request),
+        clientIp: ip,
       }));
+      // Keep the existing session_revoked audit; additionally tell the admin
+      // when a member logs out of a browser session (16-hex handle only).
+      if (
+        changesOf(results[0]) > 0 &&
+        session.role === "member" &&
+        config.notifyWebhook
+      ) {
+        scheduleAdminWebhook(ctx, config, buildMemberLogoutNotification({
+          origin: config.origin,
+          memberId: session.actor_id,
+          sessionHandle,
+          ip,
+          at: now,
+        }));
+      }
     }
   }
 
@@ -5443,8 +5757,12 @@ async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminSessionList(request, config, ctx, repo);
       case SESSION_REVOKE_PATH:
         return await handleAdminSessionRevoke(request, config, repo);
+      case MEMBER_STATUS_PATH:
+        return await handleMemberStatus(request, config, ctx, repo);
+      case MEMBER_LEAVE_PATH:
+        return await handleMemberLeave(request, config, ctx, repo);
       case "/__scanlatch/logout":
-        return await handleLogout(request, config, repo);
+        return await handleLogout(request, config, ctx, repo);
       default:
         throw new ApiError(404, "not_found");
     }

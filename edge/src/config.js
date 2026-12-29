@@ -108,7 +108,10 @@ export async function loadConfig(env) {
 
   const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
-  const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  const notifyWebhook = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  // SCANLATCH_WEBHOOK_URL is an accepted alias for the documented variable.
+  const aliasWebhook = typeof source.SCANLATCH_WEBHOOK_URL === "string" ? source.SCANLATCH_WEBHOOK_URL.trim() : "";
+  const webhookRaw = notifyWebhook || aliasWebhook;
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
   const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 

@@ -26,10 +26,24 @@ export const SESSION_LIST_PATH = "/__scanlatch/admin/session/list";
 export const SESSION_REVOKE_PATH = "/__scanlatch/admin/session/revoke";
 export const GRANT_POLICY_PATH = "/__scanlatch/admin/grant/policy";
 
+/* ------------------------- v2: member self-service ------------------------ */
+
+/**
+ * Hardware-signed member endpoints. They reuse the 15-line scanlatch-v1
+ * envelope (same buildPayload fields) with their own action + apiPath domain.
+ */
+export const MEMBER_STATUS_ACTION = "member_status";
+export const MEMBER_LEAVE_ACTION = "member_leave";
+
+export const MEMBER_STATUS_PATH = "/__scanlatch/member/status";
+export const MEMBER_LEAVE_PATH = "/__scanlatch/member/leave";
+
 /** New v2 audit event types written into the existing __scanlatch_audit table. */
 export const POLICY_UPSERTED_EVENT = "policy_upserted";
 export const POLICY_DELETED_EVENT = "policy_deleted";
 export const SESSION_REVOKED_EVENT = "session_revoked";
+export const MEMBER_LEFT_EVENT = "member_left";
+export const MEMBER_APPLY_WITHDRAWN_EVENT = "member_apply_withdrawn";
 
 export const AUDIT_CATEGORIES = Object.freeze(["all", "login", "access", "admin", "security"]);
 
@@ -43,7 +57,7 @@ export const AUDIT_DELETE_MAX_IDS = 100;
  */
 const CATEGORY_EVENT_TYPES = Object.freeze({
   login: Object.freeze(["challenge_issued", "approval_submitted", "session_issued"]),
-  access: Object.freeze(["access_applied", "grant_decided"]),
+  access: Object.freeze(["access_applied", "grant_decided", MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT]),
   admin: Object.freeze(["site_purged", "policy_upserted", "policy_deleted"]),
   // session_revoked is an explicit security event (admin single-session kick,
   // member revoke, logout). Unknown event types also fall into `security`.

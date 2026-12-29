@@ -20,6 +20,14 @@ data class SiteRecord(
     val pinned: Boolean = false,
     /** Last server-reported SCANLATCH_MODE ("single" / "multi"), cached to avoid tab flash. */
     val mode: String = "",
+    /**
+     * Last server-reported member status: active | pending | rejected | revoked |
+     * blocked | unknown. Empty until the first member/status sync.
+     */
+    val memberStatus: String = "",
+    val memberPolicyId: String = "",
+    val memberPolicyName: String = "",
+    val memberExpiresAt: Long? = null,
 )
 
 /** One-time material shown after generating/resetting an admin key; the secret is never persisted. */
@@ -54,6 +62,17 @@ data class ProbeInfo(
     val expiresAt: Long,
     val serverNow: Long,
     val siteName: String = "",
+)
+
+/** Signed response of POST /__scanlatch/member/status (read-only member state). */
+data class MemberStatusInfo(
+    val status: String,
+    val siteName: String,
+    val mode: String,
+    val policyId: String?,
+    val policyName: String?,
+    val expiresAt: Long?,
+    val serverNow: Long,
 )
 
 data class PendingRequest(

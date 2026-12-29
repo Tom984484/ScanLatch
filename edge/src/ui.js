@@ -1166,6 +1166,10 @@ var qrcodegen;
     var link = el("btn-open-app");
     if(!link || !qr) return;
     if(typeof qr.origin !== "string" || typeof qr.sid !== "string" || typeof qr.code !== "string" || typeof qr.exp !== "number") return;
+    // The scanlatch:// deep link button is offered to Android mobile browsers
+    // only. Desktop browsers and non-Android devices keep it hidden.
+    var isAndroid = /Android/i.test(navigator.userAgent || "");
+    if(!isAndroid){ link.classList.add("hidden"); return; }
     link.setAttribute("href", "scanlatch://approve?v=" + encodeURIComponent(String(qr.v)) +
       "&origin=" + encodeURIComponent(qr.origin) +
       "&sid=" + encodeURIComponent(qr.sid) +
@@ -1252,4 +1256,12 @@ export function renderScannerPage({ origin, next = "/", siteName = "" }) {
     __SITE_NAME_JSON__: scriptJson(typeof siteName === "string" ? siteName : ""),
   };
   return HTML_HEAD.replace(/__(?:ORIGIN|NEXT|SITE_NAME)_JSON__/g, (token) => values[token]);
+}
+
+/**
+ * Whether the scanner page should reveal the "在本机 App 中确认" deep-link
+ * button for this User-Agent: Android mobile browsers only.
+ */
+export function shouldOfferAppDeepLink(userAgent) {
+  return /Android/i.test(typeof userAgent === "string" ? userAgent : "");
 }

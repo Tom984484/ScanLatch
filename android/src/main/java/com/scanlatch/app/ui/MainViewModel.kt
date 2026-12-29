@@ -14,6 +14,7 @@ import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.ApiException
 import com.scanlatch.app.data.AuditEvent
 import com.scanlatch.app.data.GrantInfo
+import com.scanlatch.app.data.MemberStatusInfo
 import com.scanlatch.app.data.OnlineSession
 import com.scanlatch.app.data.OriginNormalizer
 import com.scanlatch.app.data.PolicyTemplate
@@ -93,6 +94,15 @@ sealed interface PurgeResult {
     /** Remote site is offline/unreachable: the UI may offer local-only cleanup. */
     data class Unreachable(val message: String) : PurgeResult
     data class Failed(val message: String) : PurgeResult
+}
+
+/** Result of notifying the site about a member leave + local cleanup. */
+sealed interface MemberLeaveResult {
+    /** Server acknowledged the leave/withdrawal and local state was removed. */
+    data object Left : MemberLeaveResult
+    /** Site unreachable: the UI may offer an authenticated local-only delete. */
+    data class Unreachable(val message: String) : MemberLeaveResult
+    data class Failed(val message: String) : MemberLeaveResult
 }
 
 /** Audit tab state: one filtered, cursor-paginated stream per admin site. */
@@ -311,9 +321,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun updateMemberPending(origin: String, pending: Boolean) {
         val snapshot = sites.value
         val updated = snapshot.map {
-            if (it.origin == origin && it.role == SiteRole.MEMBER) it.copy(pending = pending) else it
+            if (it.origin == origin && it.role == SiteRole.MEMBER) {
+                it.copy(pending = pending, memberStatus = if (pending) "pending" else "active")
+            } else {
+                it
+            }
         }
         if (updated != snapshot) saveSites(updated)
+    }
+
+    /**
+     * Adopt the server-reported member state: pending <-> active/rejected/revoked/
+     * blocked, plus siteName, mode and the effective policy template.
+     */
+    private fun applyMemberStatus(origin: String, info: MemberStatusInfo) {
+        val snapshot = sites.value
+        var changed = false
+        val updated = snapshot.map { site ->
+            if (site.origin != origin || site.role != SiteRole.MEMBER) {
+                site
+            } else {
+                val serverName = info.siteName.trim()
+                val normalizedMode = info.mode.trim().lowercase()
+                var next = site.copy(
+                    pending = info.status == "pending",
+                    memberStatus = info.status,
+                    memberPolicyId = info.policyId.orEmpty(),
+                    memberPolicyName = info.policyName.orEmpty(),
+                    memberExpiresAt = info.expiresAt,
+                )
+                if (!site.isCustomName && serverName.isNotEmpty() && next.displayName != serverName) {
+                    next = next.copy(displayName = serverName)
+                }
+                if ((normalizedMode == "single" || normalizedMode == "multi") && next.mode != normalizedMode) {
+                    next = next.copy(mode = normalizedMode)
+                }
+                if (next != site) changed = true
+                next
+            }
+        }
+        if (changed) saveSites(updated)
     }
 
     fun addAdminSite(input: String, siteNameInput: String = "") {
@@ -410,9 +457,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun removeMemberSite(origin: String) {
-        removeSiteLocally(origin)
-        notice.value = "已移除站点"
+    private fun isUnreachableApiError(e: ApiException): Boolean =
+        e.statusCode == 0 || e.statusCode >= 500 || e.code == "network_error" || e.code == "not_found" ||
+            e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
+            e.code.startsWith("http_")
+
+    /**
+     * Member-initiated site removal: notify the site first (revokes an active
+     * grant/sessions or withdraws a pending application) and only then delete the
+     * local record + Keystore key. Callers gate this behind a local identity
+     * check (or the hardware-bound key prompt inside the signature call).
+     */
+    suspend fun leaveMemberSite(origin: String): MemberLeaveResult = withContext(Dispatchers.IO) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return@withContext MemberLeaveResult.Left
+        try {
+            val signer = signerFor(
+                alias = keyManager.aliasFor(origin),
+                title = "移除站点",
+                subtitle = biometricSubtitle("移除站点", resolveSiteName(origin, site)),
+            )
+            api.memberLeave(origin, signer, site.deviceId, site.spkiB64)
+            removeSiteLocally(origin)
+            notice.value = "已退出站点并移除本机记录"
+            MemberLeaveResult.Left
+        } catch (e: DeviceKeyException) {
+            reportKeyProblem(origin, SiteRole.MEMBER, e)
+            MemberLeaveResult.Failed(e.message ?: "签名失败")
+        } catch (e: ApiException) {
+            if (isUnreachableApiError(e)) {
+                MemberLeaveResult.Unreachable(mapApiError(e))
+            } else {
+                MemberLeaveResult.Failed(mapApiError(e))
+            }
+        } catch (_: Exception) {
+            MemberLeaveResult.Unreachable("网络异常")
+        }
     }
 
     /** Local-only cleanup: drop the SiteStore record, the per-site Keystore key and cached admin data. */
@@ -452,10 +531,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reportKeyProblem(origin, SiteRole.ADMIN, e)
             PurgeResult.Failed(e.message ?: "签名失败")
         } catch (e: ApiException) {
-            val unreachable = e.statusCode == 0 || e.statusCode >= 500 || e.code == "network_error" || e.code == "not_found" ||
-                e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
-                e.code.startsWith("http_")
-            if (unreachable) PurgeResult.Unreachable(mapApiError(e)) else PurgeResult.Failed(mapApiError(e))
+            if (isUnreachableApiError(e)) PurgeResult.Unreachable(mapApiError(e)) else PurgeResult.Failed(mapApiError(e))
         } catch (_: Exception) {
             PurgeResult.Unreachable("网络异常")
         }
@@ -649,16 +725,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (merged != latest) saveSites(merged)
             if (dataUpdates.isNotEmpty()) adminData.value = adminData.value + dataUpdates
-            siteErrors.value = errors
+            // Explicit user refresh also syncs every member site. Hardware-bound
+            // member keys are included here (the signature call shows the prompt).
+            val memberErrors = refreshMemberSitesInternal(includeHardwareBound = true, interactive = true)
+            val allErrors = LinkedHashMap<String, String>()
+            allErrors.putAll(errors)
+            allErrors.putAll(memberErrors)
+            siteErrors.value = allErrors
             refreshing.value = false
-            if (errors.isNotEmpty()) {
-                notice.value = if (errors.size == 1) {
-                    val only = errors.entries.first()
+            if (allErrors.isNotEmpty()) {
+                notice.value = if (allErrors.size == 1) {
+                    val only = allErrors.entries.first()
                     "${only.key} 刷新失败：${only.value}"
                 } else {
-                    "${errors.size} 个站点刷新失败：" + errors.entries.joinToString("；") { "${it.key}（${it.value}）" }
+                    "${allErrors.size} 个站点刷新失败：" + allErrors.entries.joinToString("；") { "${it.key}（${it.value}）" }
                 }
             }
+        }
+    }
+
+    /**
+     * Refresh every member site through POST /__scanlatch/member/status.
+     * `includeHardwareBound=false` is the app-launch silent pass: keys bound to
+     * strong biometrics are skipped so startup never chains BiometricPrompts.
+     */
+    private suspend fun refreshMemberSitesInternal(
+        includeHardwareBound: Boolean,
+        interactive: Boolean,
+    ): LinkedHashMap<String, String> {
+        val errors = LinkedHashMap<String, String>()
+        val snapshot = sites.value.filter { it.role == SiteRole.MEMBER }
+        for (site in snapshot) {
+            if (!includeHardwareBound && isHardwareBiometricBound(site.origin)) continue
+            val error = refreshOneMemberStatus(site.origin, interactive)
+            if (error != null) errors[site.origin] = error
+        }
+        return errors
+    }
+
+    private suspend fun refreshOneMemberStatus(origin: String, interactive: Boolean): String? {
+        val site = sites.value.firstOrNull { it.origin == origin && it.role == SiteRole.MEMBER } ?: return null
+        return try {
+            val signer = signerFor(
+                alias = keyManager.aliasFor(origin),
+                title = "刷新站点状态",
+                subtitle = biometricSubtitle("刷新站点状态", resolveSiteName(origin, site)),
+            )
+            val info = api.memberStatus(origin, signer, site.deviceId, site.spkiB64)
+            applyMemberStatus(origin, info)
+            null
+        } catch (e: DeviceKeyException) {
+            if (interactive) reportKeyProblem(origin, SiteRole.MEMBER, e)
+            e.message ?: "站点密钥不可用"
+        } catch (e: ApiException) {
+            mapApiError(e)
+        } catch (_: Exception) {
+            "刷新站点状态失败"
+        }
+    }
+
+    private val launchMemberSyncStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** App-launch refresh (once per process): regular member keys only, fully silent. */
+    fun refreshMemberStatusesOnLaunch() {
+        if (!launchMemberSyncStarted.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshMemberSitesInternal(includeHardwareBound = false, interactive = false)
+        }
+    }
+
+    /** On-demand refresh (member detail dialog / explicit refresh). */
+    fun refreshMemberStatusOnDemand(origin: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val error = refreshOneMemberStatus(origin, interactive = true)
+            if (error != null) notice.value = "${siteNameOf(origin)} 状态刷新失败：$error"
         }
     }
 
@@ -1134,6 +1274,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 adoptServerMode(qr.origin, probe.mode)
                 when (probe.status) {
                     "admin", "member" -> {
+                        // A member probe result is authoritative: clear the local
+                        // "pending approval" flag immediately, before the user has
+                        // to confirm this login.
+                        if (probe.status == "member") updateMemberPending(qr.origin, false)
                         if (local == null) {
                             scanState.value = ScanUiState.Error(
                                 "未找到本机站点密钥",
@@ -1287,6 +1431,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isCustomName = existing?.isCustomName ?: false,
                     pinned = existing?.pinned ?: false,
                     mode = existing?.mode ?: current.probe.mode,
+                    memberStatus = if (status == "pending") "pending" else "active",
                 )
                 val updated = sites.value.filterNot { it.origin == current.origin } + record
                 saveSites(updated)

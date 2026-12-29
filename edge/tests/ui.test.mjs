@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderScannerPage } from "../src/ui.js";
+import { renderScannerPage, shouldOfferAppDeepLink } from "../src/ui.js";
 import { FAVICON_DATA_URI, FAVICON_SVG, MARK_VIEWBOX } from "../src/brand.js";
 import { onRequest } from "../src/index.js";
 import { MockD1 } from "./helpers/mock-d1.mjs";
@@ -156,6 +156,45 @@ test("scanner page embeds a self-contained inline SVG brand favicon (data URI, n
   assert.ok(!/var\(--/.test(svg), "favicon does not depend on CSS custom properties");
   assert.ok(html.indexOf(match[0]) < html.indexOf("</head>"), "link lives inside <head>");
   assert.ok(!html.includes("favicon.ico"), "the page does not touch the site's /favicon.ico route");
+});
+
+test("scanner page offers the scanlatch:// deep-link button only to Android mobile browsers", () => {
+  const html = renderScannerPage({ origin: ORIGIN });
+  const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
+  assert.match(html, /<a id="btn-open-app" class="btn-ghost hidden"/, "the button starts hidden in the markup");
+  assert.ok(
+    scripts[1].includes('var isAndroid = /Android/i.test(navigator.userAgent || "");'),
+    "setDeepLink checks the UA for Android",
+  );
+  assert.ok(
+    scripts[1].includes('if(!isAndroid){ link.classList.add("hidden"); return; }'),
+    "non-Android browsers keep the button hidden and never receive the deep link",
+  );
+  assert.ok(
+    scripts[1].indexOf('link.classList.remove("hidden")') > scripts[1].indexOf('var isAndroid'),
+    "the button is shown only after the Android guard",
+  );
+  assert.equal(
+    shouldOfferAppDeepLink("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"),
+    true,
+  );
+  assert.equal(
+    shouldOfferAppDeepLink("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
+    false,
+    "desktop Chrome stays hidden",
+  );
+  assert.equal(
+    shouldOfferAppDeepLink("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"),
+    false,
+    "desktop Safari stays hidden",
+  );
+  assert.equal(
+    shouldOfferAppDeepLink("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"),
+    false,
+    "non-Android mobile browsers stay hidden",
+  );
+  assert.equal(shouldOfferAppDeepLink(undefined), false);
+  assert.equal(shouldOfferAppDeepLink(""), false);
 });
 
 test("scanner page footer links to the client download and the GitHub repository", () => {

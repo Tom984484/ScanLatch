@@ -389,6 +389,84 @@ export function createRepository(rawDb, origin) {
       return batch([s1, s2]);
     },
 
+    /**
+     * Member-initiated leave, handled in one D1 batch:
+     *   - active grant   -> grant revoked (version + 1), request revoked and every
+     *                       live member session revoked; audit `member_left`.
+     *   - pending request-> request revoked; audit `member_apply_withdrawn`.
+     * The audit detail carries the signed device fingerprint, the stored remark
+     * and the prior status. The nonce is consumed in the same batch.
+     */
+    memberLeave(params) {
+      const sAuditLeave = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'member_left', ?, ?,
+                json_object('fingerprint', ?, 'remark', COALESCE(g.remark, ''), 'prior_status', 'active'),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'`,
+        origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
+        origin, params.deviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `UPDATE __scanlatch_grants
+         SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'active' AND changes() = 1`,
+        params.now, origin, params.deviceId,
+      );
+      // Any live browser session of the leaving member dies immediately. Safe
+      // to run unconditionally: a pending-only device cannot hold a valid one.
+      const sSessions = stmt(
+        db,
+        `UPDATE __scanlatch_sessions SET revoked_at = ?
+         WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL`,
+        params.now, origin, params.deviceId,
+      );
+      // Active path: keep the approved request row in sync (revoked) so the
+      // member can re-apply later. Gated on the member_left audit row created
+      // above, which only exists when an active grant was found.
+      const sRequestFromActive = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status IN ('approved', 'pending')
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit a
+             WHERE a.origin = ? AND a.event_type = 'member_left' AND a.target_id = ?
+               AND a.created_at = ? AND a.actor_id = ?
+           )`,
+        params.now, origin, params.deviceId, origin, params.deviceId, params.now, params.deviceId,
+      );
+      const sAuditWithdraw = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'member_apply_withdrawn', ?, ?,
+                json_object('fingerprint', ?, 'remark', COALESCE(r.remark, ''), 'prior_status', 'pending'),
+                ?, ?
+         FROM __scanlatch_requests r
+         WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending'`,
+        origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
+        origin, params.deviceId,
+      );
+      const sRequestPending = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'pending' AND changes() = 1`,
+        params.now, origin, params.deviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAuditLeave, sGrant, sSessions, sRequestFromActive, sAuditWithdraw, sRequestPending, sNonce]);
+    },
+
     /* -------------------------- devices / grants ---------------------------- */
 
     getGrant(deviceId) {
