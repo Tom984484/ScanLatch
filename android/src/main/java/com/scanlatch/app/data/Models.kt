@@ -16,6 +16,8 @@ data class SiteRecord(
     val displayName: String = "",
     /** True only when the user renamed this site locally (wins over server name). */
     val isCustomName: Boolean = false,
+    /** Locally pinned on the home screen (pinned sites sort above the rest). */
+    val pinned: Boolean = false,
 )
 
 /** One-time material shown after generating/resetting an admin key; the secret is never persisted. */
@@ -59,6 +61,7 @@ data class PendingRequest(
     val clientIp: String,
     val createdAt: Long,
     val updatedAt: Long,
+    val policyId: String? = null,
 )
 
 data class GrantInfo(
@@ -71,6 +74,32 @@ data class GrantInfo(
     val grantedByKid: String,
     val createdAt: Long,
     val updatedAt: Long,
+    val policyId: String? = null,
+)
+
+/** v2 permission template (`__scanlatch_policies`). */
+data class PolicyTemplate(
+    val policyId: String,
+    val name: String,
+    val description: String,
+    val allowPaths: List<String>,
+    val denyPaths: List<String>,
+    val methods: List<String>,
+    val activeGrants: Int,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+/** v2 online session row — the server only exposes the one-way session_handle. */
+data class OnlineSession(
+    val sessionHandle: String,
+    val role: String,
+    val actorId: String,
+    val policyId: String?,
+    val uaHint: String,
+    val createdAt: Long,
+    val lastSeenAt: Long?,
+    val expiresAt: Long,
 )
 
 data class AuditEvent(
@@ -97,6 +126,8 @@ data class AdminListData(
     val pendingCount: Int,
     val serverNow: Long,
     val siteName: String = "",
+    /** SCANLATCH_MODE of the site: "single" hides member/policy management. */
+    val mode: String = "multi",
 )
 
 class ApiException(

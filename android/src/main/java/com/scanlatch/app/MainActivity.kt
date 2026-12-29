@@ -1,6 +1,7 @@
 package com.scanlatch.app
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -24,6 +25,36 @@ class MainActivity : FragmentActivity() {
                 ScanLatchRoot(viewModel = viewModel, activity = this)
             }
         }
+        // A fresh launch may itself be the deep link or the scanner shortcut.
+        if (savedInstanceState == null) handleEntryIntent(intent)
+    }
+
+    // launchMode="singleTask": a second link/shortcut arrives here, not onCreate.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleEntryIntent(intent)
+    }
+
+    private fun handleEntryIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(ScanLatchTileService.EXTRA_OPEN_SCANNER, false)) {
+            viewModel.requestScanner()
+            return
+        }
+        if (intent.action != Intent.ACTION_VIEW) return
+        val data: Uri = intent.data ?: return
+        if (!"scanlatch".equals(data.scheme, ignoreCase = true)) return
+        if (!"approve".equals(data.host, ignoreCase = true)) return
+        // scanlatch://approve?v=1&origin=...&sid=...&code=...&exp=...
+        // It is a payload transport only: the payload is re-probed against the
+        // site and the user still confirms. Same sid is handled once.
+        val v = data.getQueryParameter("v")?.toIntOrNull() ?: return
+        val origin = data.getQueryParameter("origin") ?: return
+        val sid = data.getQueryParameter("sid") ?: return
+        val code = data.getQueryParameter("code") ?: return
+        val exp = data.getQueryParameter("exp")?.toLongOrNull() ?: return
+        viewModel.handleDeepLink(v, origin, sid, code, exp)
     }
 
     // Routes the API 26-29 Keyguard credential confirmation result back to BiometricGate.

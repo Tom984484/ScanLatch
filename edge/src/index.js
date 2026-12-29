@@ -7,6 +7,7 @@
 import { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } from "./config.js";
 import { createRepository } from "./db.js";
 import { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } from "./origin.js";
+import { matchesPathPrefix } from "./path-policy.js";
 import {
   SESSION_COOKIE,
   authRequiredResponse,
@@ -16,6 +17,16 @@ import {
 } from "./routes.js";
 import { verifySessionCookie } from "./crypto.js";
 import { renderScannerPage } from "./ui.js";
+import { renderPolicyForbiddenPage } from "./ui-policy.js";
+
+/** last_seen_at is telemetry only: at most one write per session per 5 minutes. */
+const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+
+let nowProvider = () => Date.now();
+/** Test-only clock injection for the gate (age checks, last_seen throttle). */
+export function __setNowProviderForTests(fn) {
+  nowProvider = typeof fn === "function" ? fn : () => Date.now();
+}
 
 function failureResponse(status, code, { configHeader = false } = {}) {
   const headers = {
@@ -48,6 +59,10 @@ function sanitizedHeaders(original, identity) {
       "X-ScanLatch-Grant-Exp",
       identity.grantExp === null || identity.grantExp === undefined ? "" : String(identity.grantExp),
     );
+    headers.set(
+      "X-ScanLatch-Policy",
+      identity.policyLabel || (identity.role === "admin" ? "admin" : "default"),
+    );
   }
   return headers;
 }
@@ -56,10 +71,33 @@ function forwardRequest(request, headers) {
   return new Request(request, { headers });
 }
 
+/** Strip any upstream X-ScanLatch-* echo (response direction). */
+function stripResponseIdentityHeaders(response) {
+  if (!response) return response;
+  if (response.status === 101 || response.webSocket) return response;
+  const headers = new Headers(response.headers);
+  let changed = false;
+  for (const key of [...headers.keys()]) {
+    if (key.toLowerCase().startsWith("x-scanlatch-")) {
+      headers.delete(key);
+      changed = true;
+    }
+  }
+  if (!changed) return response;
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function withPrivateNoStore(response) {
   if (!response) return new Response("Not Found", { status: 404 });
   if (response.status === 101 || response.webSocket) return response;
   const headers = new Headers(response.headers);
+  for (const key of [...headers.keys()]) {
+    if (key.toLowerCase().startsWith("x-scanlatch-")) headers.delete(key);
+  }
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   return new Response(response.body, {
@@ -67,6 +105,105 @@ function withPrivateNoStore(response) {
     statusText: response.statusText,
     headers,
   });
+}
+
+/* ------------------------- member policy evaluation ----------------------- */
+
+function parsePathListJson(text) {
+  try {
+    const value = JSON.parse(String(text ?? "[]"));
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * deny_paths > methods > allow_paths. An empty allow_paths list denies
+ * everything (default-deny). Any malformed stored JSON fails closed.
+ */
+function evaluatePolicy(policy, method, path) {
+  const deny = parsePathListJson(policy.deny_paths_json);
+  if (deny === null) return false;
+  if (matchesPathPrefix(path, deny)) return false;
+
+  const methods = parsePathListJson(policy.methods_json);
+  if (methods === null || methods.length === 0) return false;
+  if (!(methods.length === 1 && methods[0] === "*")) {
+    if (!methods.includes(String(method ?? "").toUpperCase())) return false;
+  }
+
+  const allow = parsePathListJson(policy.allow_paths_json);
+  if (allow === null || allow.length === 0) return false;
+  return matchesPathPrefix(path, allow);
+}
+
+/**
+ * Role + template verdict for an authenticated request.
+ *   admin  -> allow (label "admin")
+ *   member -> ADMIN_ONLY always denies; grant.policy_id NULL = v1 compat
+ *             (label "default"); missing template = fail closed.
+ */
+async function authorizeRequest({ config, repo, identity, method, path, adminOnly }) {
+  if (identity.role === "admin") {
+    return { allowed: true, policyLabel: "admin", policyName: "admin" };
+  }
+  if (identity.role !== "member") {
+    return { allowed: false, policyLabel: "default", policyName: "default" };
+  }
+  const policyId = identity.policyId === null || identity.policyId === undefined ? "" : String(identity.policyId);
+  let policy = null;
+  if (policyId) {
+    policy = await repo.getPolicy(policyId);
+  }
+  const policyName = policy ? String(policy.name || policyId) : (policyId || "默认模板");
+  if (adminOnly) {
+    return { allowed: false, policyLabel: policyId || "default", policyName };
+  }
+  if (!policyId) {
+    return { allowed: true, policyLabel: "default", policyName };
+  }
+  if (!policy) {
+    return { allowed: false, policyLabel: policyId, policyName };
+  }
+  return {
+    allowed: evaluatePolicy(policy, method, path),
+    policyLabel: policyId,
+    policyName,
+  };
+}
+
+function policyForbiddenResponse(request, config, verdict, path) {
+  if (acceptsHtml(request.headers.get("Accept"))) {
+    const html = renderPolicyForbiddenPage({
+      origin: config.origin,
+      siteName: config.siteName,
+      policyName: verdict.policyName || "默认模板",
+      path,
+    });
+    return new Response(html, {
+      status: 403,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "no-referrer",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      },
+    });
+  }
+  return failureResponse(403, "policy_forbidden");
+}
+
+/** ctx.waitUntil() throttled, best-effort last_seen_at bump. Never blocks auth. */
+function scheduleLastSeenTouch(ctx, repo, identity, now) {
+  if (!identity || !identity.sessionId) return;
+  const last = identity.lastSeenAt;
+  if (last !== null && last !== undefined && now - Number(last) < LAST_SEEN_THROTTLE_MS) return;
+  const task = repo.touchSessionSeen(identity.sessionId, now, now - LAST_SEEN_THROTTLE_MS).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+  else void task;
 }
 
 async function authenticateSession(rawCookie, config, repo, now) {
@@ -81,7 +218,14 @@ async function authenticateSession(rawCookie, config, repo, now) {
   if (session.role === "admin") {
     if (session.admin_keys_hash !== config.adminKeysHash) return null;
     if (!config.adminKeysMap.has(session.actor_id)) return null;
-    return { role: "admin", actorId: session.actor_id, grantExp: null, sessionId };
+    return {
+      role: "admin",
+      actorId: session.actor_id,
+      grantExp: null,
+      sessionId,
+      policyId: null,
+      lastSeenAt: session.last_seen_at ?? null,
+    };
   }
   if (session.role === "member") {
     // single mode is admin-only: a member session minted before the mode switch
@@ -97,6 +241,8 @@ async function authenticateSession(rawCookie, config, repo, now) {
       actorId: session.actor_id,
       grantExp: grant.expires_at ?? null,
       sessionId,
+      policyId: grant.policy_id ?? null,
+      lastSeenAt: session.last_seen_at ?? null,
     };
   }
   return null;
@@ -164,20 +310,29 @@ async function dispatch(request, env, ctx, handler, next) {
       return await handleInternal(request, ctx, config, repo, path);
     }
 
+    // SCANLATCH_ADMIN_ONLY_PATHS: implicit protection + hard member denial.
+    const adminOnly = matchesPathPrefix(path, config.adminOnlyPaths || []);
     // SCANLATCH_PROTECT_PATHS: when configured, only matching path prefixes go
-    // through the gate. Every other path is forwarded straight to the business
-    // handler — no QR page, no session check and no Cache-Control rewrite (so
-    // public static assets keep their own caching headers). Forged
-    // X-ScanLatch-* identity headers are still stripped before forwarding.
-    if (config.protectPaths && !matchesProtectPath(path, config.protectPaths)) {
+    // through the gate. null = whole site (v1 default).
+    const protectedByConfig = config.protectPaths === null || config.protectPaths === undefined
+      ? true
+      : matchesProtectPath(path, config.protectPaths);
+
+    // (2) Not admin-only and not protected: forward straight upstream. Every
+    // forged X-ScanLatch-* request header is stripped first and the response is
+    // scrubbed of any upstream echo; original Cache-Control is preserved.
+    if (!adminOnly && !protectedByConfig) {
       const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, null));
-      if (typeof handler === "function") return await handler(forwarded, env, ctx);
-      if (typeof next === "function") return await next(forwarded);
-      return new Response("Not Found", { status: 404 });
+      let response;
+      if (typeof handler === "function") response = await handler(forwarded, env, ctx);
+      else if (typeof next === "function") response = await next(forwarded);
+      else response = new Response("Not Found", { status: 404 });
+      return stripResponseIdentityHeaders(response);
     }
 
-    // Public whitelist is exact method + exact canonical path. Identity headers
-    // are stripped even here so a public handler can never trust a forged one.
+    // (3) Public whitelist is exact method + exact canonical path. Identity
+    // headers are stripped even here so a public handler can never trust a
+    // forged one. (Config load already rejected PUBLIC x ADMIN_ONLY overlap.)
     if (matchesPublicPath(request.method, path, config.publicPaths)) {
       const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, null));
       let response;
@@ -187,13 +342,34 @@ async function dispatch(request, env, ctx, handler, next) {
       return withPrivateNoStore(response);
     }
 
-    const now = Date.now();
+    // (4) Strongly-consistent D1 session check on every protected request.
+    const now = nowProvider();
     const cookieRaw = readCookie(request, SESSION_COOKIE);
     let identity = null;
     if (cookieRaw) identity = await authenticateSession(cookieRaw, config, repo, now);
 
     if (identity) {
-      const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, identity));
+      // (5) Role + policy-template verdict (admin -> allow; member -> ADMIN_ONLY
+      // always denies; grant.policy_id NULL = v1 compat; deny > methods > allow).
+      const verdict = await authorizeRequest({
+        config,
+        repo,
+        identity,
+        method: request.method,
+        path,
+        adminOnly,
+      });
+      if (!verdict.allowed) {
+        return policyForbiddenResponse(request, config, verdict, path);
+      }
+      // last_seen_at: best-effort, throttled (>= 5 min), never blocks the request.
+      scheduleLastSeenTouch(ctx, repo, identity, now);
+      // (6) Trusted identity headers are SET (never appended) on the forwarded request.
+      const headers = sanitizedHeaders(request.headers, {
+        ...identity,
+        policyLabel: verdict.policyLabel,
+      });
+      const forwarded = forwardRequest(request, headers);
       let response;
       if (typeof handler === "function") response = await handler(forwarded, env, ctx);
       else if (typeof next === "function") response = await next(forwarded);

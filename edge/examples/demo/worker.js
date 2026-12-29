@@ -289,8 +289,19 @@ export default {
     if (env && env.SCANLATCH_DB) {
       try {
         await ensureSchema(env.SCANLATCH_DB);
-      } catch {
-        // The gate's own health check reports db_unavailable as a 503.
+      } catch (error) {
+        // Fail-Closed: a schema that could not be migrated to v2 must never
+        // serve requests with a missing policy_id / last_seen_at column.
+        const code = error && error.code ? String(error.code) : "schema_migration_failed";
+        return new Response(JSON.stringify({ error: code }), {
+          status: 503,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+            "x-scanlatch-config-error": code,
+          },
+        });
       }
     }
     return gatedFetch(request, env, ctx);

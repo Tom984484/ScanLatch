@@ -67,6 +67,7 @@ fun ScanFlowScreen(
     viewModel: MainViewModel,
     activity: FragmentActivity,
     onRescan: () -> Unit,
+    deepLink: Boolean = false,
 ) {
     val colors = LocalScanLatchColors.current
     // Approval and TOFU screens carry live challenge codes: block screenshots/recording.
@@ -103,6 +104,7 @@ fun ScanFlowScreen(
                     state = state,
                     activity = activity,
                     viewModel = viewModel,
+                    deepLink = deepLink,
                 )
                 is ScanUiState.Tofu -> TofuContent(state = state, activity = activity, viewModel = viewModel)
                 is ScanUiState.Pending -> ResultContent(
@@ -184,6 +186,7 @@ private fun ApprovalContent(
     state: ScanUiState.Approval,
     activity: FragmentActivity,
     viewModel: MainViewModel,
+    deepLink: Boolean = false,
 ) {
     val colors = LocalScanLatchColors.current
     val siteName = resolveSiteName(state.origin, state.site, state.probe.siteName)
@@ -229,6 +232,33 @@ private fun ApprovalContent(
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
+
+        if (deepLink) {
+            // Deep links are only a payload transport: the site is re-probed and
+            // the user must still confirm. Never trust the link itself.
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = colors.dangerSoft),
+                border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "请核验：若非本机刚刚发起，请拒绝",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.danger,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "此确认页由外部链接打开，仅用于本次登录请求的载荷传递。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
 
         Card(
             shape = RoundedCornerShape(22.dp),

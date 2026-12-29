@@ -1066,3 +1066,269 @@ export function createWorkerMerger(acorn) {
 
   return { analyze, merge, strip, validateMerged, version: MERGER_VERSION };
 }
+
+/* =========================================================================
+ * Path-rule validator (offline helper for the merger page).
+ *
+ * The rules mirror edge/src/path-policy.js so an administrator can paste the
+ * three path variables BEFORE deploying and catch the same mistakes the Worker
+ * would reject at boot: missing "/", ?query/#fragment, METHOD: in a pure-path
+ * variable, lower-case methods, %-encoded traps and PUBLIC x ADMIN_ONLY
+ * conflicts. Kept dependency-free so build-worker-merger.mjs can inline this
+ * file verbatim as a classic <script>.
+ * ========================================================================= */
+
+const PATH_RULE_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+const PATH_RULE_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/** Mirrors edge/src/path-policy.js validatePath(): returns the raw path or null. */
+export function validateRulePath(rawPath) {
+  if (typeof rawPath !== "string" || rawPath.charAt(0) !== "/") return null;
+  if (rawPath.length > 2048) return null;
+  if (rawPath.indexOf("//") !== -1 || rawPath.indexOf("\\") !== -1) return null;
+  const lower = rawPath.toLowerCase();
+  const banned = ["%2e", "%2f", "%5c", "%00", "%3f", "%23", "%25"];
+  for (let i = 0; i < banned.length; i += 1) {
+    if (lower.indexOf(banned[i]) !== -1) return null;
+  }
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch (_) {
+    return null;
+  }
+  if (decoded.indexOf("\\") !== -1 || decoded.indexOf("\0") !== -1) return null;
+  if (/[\u0000-\u001f\u007f]/.test(decoded)) return null;
+  const segments = decoded.split("/");
+  for (let i = 0; i < segments.length; i += 1) {
+    if (segments[i] === "." || segments[i] === "..") return null;
+  }
+  return rawPath;
+}
+
+/**
+ * Validate one comma-separated list of pure path prefixes
+ * (SCANLATCH_PROTECT_PATHS / SCANLATCH_ADMIN_ONLY_PATHS).
+ * Returns { ok, paths, errors: [{ index, value, reason }], empty }.
+ */
+export function validateRulePathList(raw) {
+  const errors = [];
+  const paths = [];
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (text === "") return { ok: true, paths, errors, empty: true };
+  if (typeof raw !== "string") {
+    return { ok: false, paths, errors: [{ index: 0, value: String(raw), reason: "not_text" }], empty: false };
+  }
+  const pieces = text.split(",");
+  for (let i = 0; i < pieces.length; i += 1) {
+    const value = pieces[i].trim();
+    if (value === "") {
+      errors.push({ index: i, value: pieces[i], reason: "empty_entry" });
+      continue;
+    }
+    if (value.indexOf("?") !== -1 || value.indexOf("#") !== -1) {
+      errors.push({ index: i, value, reason: "query_or_fragment" });
+      continue;
+    }
+    if (value.charAt(0) !== "/") {
+      errors.push({ index: i, value, reason: /^[A-Za-z]+:/.test(value) ? "method_prefix_not_allowed" : "missing_slash" });
+      continue;
+    }
+    if (value.indexOf(":") !== -1) {
+      errors.push({ index: i, value, reason: "colon_not_allowed" });
+      continue;
+    }
+    if (value.indexOf("..") !== -1) {
+      errors.push({ index: i, value, reason: "dotdot" });
+      continue;
+    }
+    if (PATH_RULE_CONTROL.test(value)) {
+      errors.push({ index: i, value, reason: "control_char" });
+      continue;
+    }
+    if (validateRulePath(value) !== value) {
+      errors.push({ index: i, value, reason: "invalid_path" });
+      continue;
+    }
+    const prefix = value.length > 1 ? value.replace(/\/+$/, "") || "/" : "/";
+    if (prefix !== "/" && validateRulePath(prefix) !== prefix) {
+      errors.push({ index: i, value, reason: "invalid_path" });
+      continue;
+    }
+    if (paths.indexOf(prefix) === -1) paths.push(prefix);
+  }
+  return { ok: errors.length === 0, paths, errors, empty: false };
+}
+
+/**
+ * Validate SCANLATCH_PUBLIC_PATHS (`METHOD:/exact/path` entries).
+ * Returns { ok, entries: [{ method, path }], errors, empty }.
+ */
+export function validateRulePublicList(raw) {
+  const errors = [];
+  const entries = [];
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (text === "") return { ok: true, entries, errors, empty: true };
+  if (typeof raw !== "string") {
+    return { ok: false, entries, errors: [{ index: 0, value: String(raw), reason: "not_text" }], empty: false };
+  }
+  const pieces = text.split(",");
+  for (let i = 0; i < pieces.length; i += 1) {
+    const value = pieces[i].trim();
+    if (value === "") {
+      errors.push({ index: i, value: pieces[i], reason: "empty_entry" });
+      continue;
+    }
+    const colon = value.indexOf(":");
+    if (colon <= 0) {
+      errors.push({ index: i, value, reason: "missing_method" });
+      continue;
+    }
+    const method = value.slice(0, colon).trim();
+    const path = value.slice(colon + 1).trim();
+    if (PATH_RULE_METHODS.indexOf(method) === -1) {
+      errors.push({ index: i, value, reason: "invalid_method" });
+      continue;
+    }
+    if (path.charAt(0) !== "/") {
+      errors.push({ index: i, value, reason: "missing_slash" });
+      continue;
+    }
+    if (path.indexOf("?") !== -1 || path.indexOf("#") !== -1) {
+      errors.push({ index: i, value, reason: "query_or_fragment" });
+      continue;
+    }
+    if (validateRulePath(path) !== path) {
+      errors.push({ index: i, value, reason: "invalid_path" });
+      continue;
+    }
+    entries.push({ method, path });
+  }
+  return { ok: errors.length === 0, entries, errors, empty: false };
+}
+
+/** Segment-exact, case-insensitive prefix match on raw + single-decoded forms. */
+function rulePathForms(value) {
+  const forms = [String(value).toLowerCase()];
+  try {
+    const decoded = decodeURIComponent(value);
+    if (decoded.toLowerCase() !== forms[0]) forms.push(decoded.toLowerCase());
+  } catch (_) {
+    /* malformed encoding: raw form only */
+  }
+  return forms;
+}
+
+export function rulePathHitsPrefix(rawPath, prefixes) {
+  if (typeof rawPath !== "string" || rawPath.charAt(0) !== "/") return false;
+  if (!Array.isArray(prefixes) || prefixes.length === 0) return false;
+  const candidates = rulePathForms(rawPath);
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const prefixForms = rulePathForms(prefixes[i]);
+    for (let j = 0; j < prefixForms.length; j += 1) {
+      const lowered = prefixForms[j];
+      if (lowered === "/") return true;
+      for (let k = 0; k < candidates.length; k += 1) {
+        const candidate = candidates[k];
+        if (candidate === lowered) return true;
+        if (candidate.indexOf(lowered) === 0 && candidate.charAt(lowered.length) === "/") return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate all three variables together and report PUBLIC x ADMIN_ONLY conflicts.
+ * Returns { ok, protect, publicPaths, adminOnly, conflicts, errors: [message] }.
+ */
+export function validatePathRules(input) {
+  const source = input && typeof input === "object" ? input : {};
+  const protect = validateRulePathList(source.protectPaths === undefined ? "" : source.protectPaths);
+  const publicPaths = validateRulePublicList(source.publicPaths === undefined ? "" : source.publicPaths);
+  const adminOnly = validateRulePathList(source.adminOnlyPaths === undefined ? "" : source.adminOnlyPaths);
+  const conflicts = [];
+  if (adminOnly.paths.length > 0) {
+    for (let i = 0; i < publicPaths.entries.length; i += 1) {
+      const entry = publicPaths.entries[i];
+      if (rulePathHitsPrefix(entry.path, adminOnly.paths)) {
+        conflicts.push({ publicEntry: entry.method + ":" + entry.path, adminOnly: adminOnly.paths.filter(function (p) { return rulePathHitsPrefix(entry.path, [p]); }) });
+      }
+    }
+  }
+  const messages = [];
+  const collect = function (label, result) {
+    for (let i = 0; i < result.errors.length; i += 1) {
+      const e = result.errors[i];
+      messages.push(label + " 第 " + (e.index + 1) + " 项「" + String(e.value).trim().slice(0, 60) + "」：" + ruleReasonText(e.reason));
+    }
+  };
+  collect("SCANLATCH_PROTECT_PATHS", protect);
+  collect("SCANLATCH_PUBLIC_PATHS", publicPaths);
+  collect("SCANLATCH_ADMIN_ONLY_PATHS", adminOnly);
+  for (let i = 0; i < conflicts.length; i += 1) {
+    messages.push("SCANLATCH_PUBLIC_PATHS 的「" + conflicts[i].publicEntry + "」命中 SCANLATCH_ADMIN_ONLY_PATHS「" + conflicts[i].adminOnly.join("、") + "」：启动将返回 503 conflicting_path_config");
+  }
+  return {
+    ok: protect.ok && publicPaths.ok && adminOnly.ok && conflicts.length === 0,
+    protect,
+    publicPaths,
+    adminOnly,
+    conflicts,
+    messages,
+  };
+}
+
+function ruleReasonText(reason) {
+  switch (reason) {
+    case "empty_entry": return "空条目（多余的逗号）";
+    case "query_or_fragment": return "不允许 ?query 或 #fragment";
+    case "method_prefix_not_allowed": return "不支持 METHOD: 前缀，这里只填纯路径";
+    case "missing_slash": return "必须以 / 开头";
+    case "colon_not_allowed": return "路径中不允许冒号";
+    case "dotdot": return "不允许 ..";
+    case "control_char": return "包含控制字符";
+    case "missing_method": return "缺少 METHOD: 前缀（例如 GET:/health）";
+    case "invalid_method": return "方法不合法（仅允许大写 GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS）";
+    case "invalid_path": return "路径非法或含编码陷阱（%2e/%2f/%5c/%00/%3f/%23/%25、//、\\）";
+    default: return "非法条目";
+  }
+}
+
+/**
+ * Turn a pasted URL / request line / bare path into the raw path used by the
+ * variables above. Never decodes: "/a%2fb" stays "/a%2fb" so the validator can
+ * flag it.
+ * Returns { ok, path, hadQuery, hadFragment, input }.
+ */
+export function urlToPath(input) {
+  const raw = typeof input === "string" ? input.trim() : "";
+  if (raw === "") return { ok: false, path: "", hadQuery: false, hadFragment: false, input: raw };
+  let text = raw;
+  // "GET https://host/path" / "POST /path" request lines
+  const space = text.indexOf(" ");
+  if (space > 0 && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i.test(text.slice(0, space).trim())) {
+    text = text.slice(space + 1).trim();
+  }
+  let hadFragment = false;
+  const hash = text.indexOf("#");
+  if (hash !== -1) {
+    hadFragment = true;
+    text = text.slice(0, hash);
+  }
+  let hadQuery = false;
+  const question = text.indexOf("?");
+  if (question !== -1) {
+    hadQuery = true;
+    text = text.slice(0, question);
+  }
+  const scheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(text);
+  if (scheme) {
+    const rest = text.slice(scheme[0].length);
+    const slash = rest.indexOf("/");
+    text = slash === -1 ? "/" : rest.slice(slash);
+  }
+  if (text === "") text = "/";
+  if (text.charAt(0) !== "/") text = "/" + text;
+  return { ok: true, path: text, hadQuery, hadFragment, input: raw };
+}

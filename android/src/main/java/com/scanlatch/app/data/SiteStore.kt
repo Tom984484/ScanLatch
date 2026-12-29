@@ -57,6 +57,7 @@ class SiteStore(context: Context) {
                         addedAt = obj.optLong("addedAt", System.currentTimeMillis()),
                         displayName = obj.optString("displayName", ""),
                         isCustomName = obj.optBoolean("isCustomName", false),
+                        pinned = obj.optBoolean("pinned", false),
                     ),
                 )
             }
@@ -84,6 +85,7 @@ class SiteStore(context: Context) {
                 .put("addedAt", site.addedAt)
                 .put("displayName", site.displayName)
                 .put("isCustomName", site.isCustomName)
+                .put("pinned", site.pinned)
             array.put(obj)
         }
         val encrypted = encrypt(array.toString())

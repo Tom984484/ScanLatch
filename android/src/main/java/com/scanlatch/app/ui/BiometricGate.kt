@@ -152,6 +152,20 @@ object BiometricGate {
             }
             return
         }
+        // Build PromptInfo BEFORE taking the ActiveSystemPrompt handle: a throw
+        // from Builder().build() must never leak an acquired handle.
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setAllowedAuthenticators(allowedAuthenticators())
+                } else {
+                    setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG)
+                    setNegativeButtonText("取消")
+                }
+            }
+            .build()
         val handle = ActiveSystemPrompt.acquire()
         val settled = AtomicBoolean(false)
         val destroyObserver = LifecycleEventObserver { _, event ->
@@ -189,18 +203,6 @@ object BiometricGate {
                 }
             },
         )
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
-            .setSubtitle(subtitle)
-            .apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setAllowedAuthenticators(allowedAuthenticators())
-                } else {
-                    setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG)
-                    setNegativeButtonText("取消")
-                }
-            }
-            .build()
         try {
             prompt.authenticate(info)
         } catch (_: Exception) {
@@ -236,12 +238,14 @@ object BiometricGate {
             dropPendingCredential(old)
             old.onError("已取消身份验证")
         }
+        var created: PendingCredential? = null
         return try {
             val km = keyguardManager(activity)
             if (km == null || !km.isDeviceSecure) return false
             val intent = km.createConfirmDeviceCredentialIntent(title, subtitle) ?: return false
             val handle = ActiveSystemPrompt.acquire()
             val pending = PendingCredential(activity, handle, onSuccess, onError)
+            created = pending
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_DESTROY) {
                     // Host destroyed with the Keyguard screen still pending.
@@ -254,7 +258,9 @@ object BiometricGate {
             activity.startActivityForResult(intent, CREDENTIAL_REQUEST_CODE)
             true
         } catch (_: Exception) {
-            pendingCredential?.let { dropPendingCredential(it) }
+            // Release only the PendingCredential created by THIS call; a previous
+            // caller's pending prompt must never be dropped by a failed retry.
+            created?.let { dropPendingCredential(it) }
             false
         }
     }

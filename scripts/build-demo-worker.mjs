@@ -285,18 +285,30 @@ function __scanlatchBoot(env) {
   var db = env && env.SCANLATCH_DB;
   if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") return null;
   try {
-    return __scanlatchEnsureSchema(db);
+    return Promise.resolve(__scanlatchEnsureSchema(db));
   } catch (_) {
-    return null;
+    return Promise.reject(_);
   }
+}
+
+function __scanlatchSchemaFailure() {
+  return new Response(JSON.stringify({ error: "schema_migration_failed" }), {
+    status: 503,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-scanlatch-config-error": "schema_migration_failed",
+    },
+  });
 }
 
 function __scanlatchGuard(guarded, request, env, ctx) {
   var ready = __scanlatchBoot(env);
   if (!ready) return guarded(request, env, ctx);
-  return Promise.resolve(ready).then(
+  return ready.then(
     function () { return guarded(request, env, ctx); },
-    function () { return guarded(request, env, ctx); },
+    function () { return __scanlatchSchemaFailure(); },
   );
 }
 

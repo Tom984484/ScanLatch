@@ -662,7 +662,7 @@ test("single mode rejects member apply and probe reports single mode", async () 
   });
   const applyRes = await app.fetch(apply.request, app.env, app.ctx);
   assert.equal(applyRes.status, 403);
-  assert.equal((await applyRes.json()).error, "access_denied");
+  assert.equal((await applyRes.json()).error, "single_mode_only");
   assert.equal(app.db.sqlite.prepare("SELECT COUNT(*) AS c FROM __scanlatch_requests").get().c, 0);
 });
 
@@ -736,7 +736,7 @@ test("single mode blocks historic member sessions, member approvals and member s
   // 3. Polling the pre-approved challenge cannot mint a member session.
   const blockedPoll = await poll(app, { sid: staged.data.sid, cookies: staged.cookies });
   assert.equal(blockedPoll.res.status, 403);
-  assert.equal(blockedPoll.data.error, "access_denied");
+  assert.equal(blockedPoll.data.error, "single_mode_only");
   assert.equal(blockedPoll.session, null);
 
   // 4. A member key cannot approve a login challenge in single mode.
@@ -751,7 +751,7 @@ test("single mode blocks historic member sessions, member approvals and member s
   });
   const memberApproveRes = await app.fetch(memberApprove.request, app.env, app.ctx);
   assert.equal(memberApproveRes.status, 403);
-  assert.equal((await memberApproveRes.json()).error, "access_denied");
+  assert.equal((await memberApproveRes.json()).error, "single_mode_only");
 
   // 5. Admin login still works in single mode.
   const adminChallenge = await createChallenge(app);

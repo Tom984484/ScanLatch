@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Static launcher shortcut: opens MainActivity with the scanner visible.
+     android:shortcutId is stable forever once released (do not rename). -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="scan_qr"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_scan_short"
+        android:shortcutLongLabel="@string/shortcut_scan_long"
+        android:shortcutDisabledMessage="@string/shortcut_scan_disabled">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetPackage="com.scanlatch.app"
+            android:targetClass="com.scanlatch.app.MainActivity">
+            <extra
+                android:name="scanlatch.open_scanner"
+                android:value="true" />
+        </intent>
+    </shortcut>
+</shortcuts>

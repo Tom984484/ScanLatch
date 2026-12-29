@@ -107,8 +107,10 @@ import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.AuditEvent
 import com.scanlatch.app.data.GrantInfo
+import com.scanlatch.app.data.OnlineSession
 import com.scanlatch.app.data.OriginNormalizer
 import com.scanlatch.app.data.PendingRequest
+import com.scanlatch.app.data.PolicyTemplate
 import com.scanlatch.app.data.SiteRecord
 import com.scanlatch.app.data.SiteRole
 import com.scanlatch.app.ui.theme.LocalScanLatchColors
@@ -121,6 +123,7 @@ import java.util.Locale
 private sealed interface Screen {
     data object Home : Screen
     data object AddSite : Screen
+    data object PairingHelper : Screen
     data class AdminDetail(val origin: String) : Screen
 }
 
@@ -175,6 +178,13 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
         }
     }
 
+    // Quick Settings tile / launcher shortcut: open the scanner once per request.
+    val scannerRequest by viewModel.scannerRequest.collectAsStateWithLifecycle()
+    LaunchedEffect(scannerRequest) {
+        if (scannerRequest > 0 && !locked) scannerOpen = true
+    }
+    val scanFromDeepLink by viewModel.scanFromDeepLink.collectAsStateWithLifecycle()
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -226,7 +236,7 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                 screen = Screen.Home
             }
             recovery != null -> viewModel.dismissRecovery()
-            screen is Screen.AddSite || screen is Screen.AdminDetail -> screen = Screen.Home
+            screen is Screen.AddSite || screen is Screen.AdminDetail || screen is Screen.PairingHelper -> screen = Screen.Home
             else -> Unit
         }
     }
@@ -265,6 +275,7 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                     viewModel.clearScan()
                     scannerOpen = true
                 },
+                deepLink = scanFromDeepLink,
             )
 
             screen is Screen.AdminDetail -> {
@@ -282,6 +293,12 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                 activity = activity,
                 viewModel = viewModel,
                 onBack = { screen = Screen.Home },
+                onOpenPairing = { screen = Screen.PairingHelper },
+            )
+
+            screen is Screen.PairingHelper -> PairingHelperScreen(
+                viewModel = viewModel,
+                onBack = { screen = Screen.Home },
             )
 
             else -> HomeScreen(
@@ -294,6 +311,7 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                 onOpenAdmin = { origin -> screen = Screen.AdminDetail(origin) },
                 onRefresh = { viewModel.refreshAdminBadges() },
                 onRemoveMember = { viewModel.removeMemberSite(it) },
+                onTogglePin = { origin -> viewModel.togglePinned(origin) },
             )
         }
     }
@@ -357,6 +375,7 @@ private fun HomeScreen(
     onOpenAdmin: (String) -> Unit,
     onRefresh: () -> Unit,
     onRemoveMember: (String) -> Unit,
+    onTogglePin: (String) -> Unit = {},
 ) {
     val colors = LocalScanLatchColors.current
     var memberRemoveTarget by remember { mutableStateOf<SiteRecord?>(null) }
@@ -545,6 +564,7 @@ private fun HomeScreen(
                                 site = site,
                                 onOpenAdmin = onOpenAdmin,
                                 onAskRemove = { memberRemoveTarget = site },
+                                onTogglePin = onTogglePin,
                             )
                         }
                     }
@@ -618,7 +638,12 @@ private fun EmptyHome() {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit, onAskRemove: () -> Unit) {
+private fun SiteCard(
+    site: SiteRecord,
+    onOpenAdmin: (String) -> Unit,
+    onAskRemove: () -> Unit,
+    onTogglePin: (String) -> Unit = {},
+) {
     val colors = LocalScanLatchColors.current
     val displayName = resolveSiteName(site.origin, site)
     Card(
@@ -690,6 +715,25 @@ private fun SiteCard(site: SiteRecord, onOpenAdmin: (String) -> Unit, onAskRemov
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                if (site.pinned) {
+                    Text(
+                        text = "已置顶",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                TextButton(
+                    onClick = { onTogglePin(site.origin) },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = if (site.pinned) "取消置顶" else "置顶",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary,
+                    )
+                }
                 if (site.role == SiteRole.ADMIN) {
                     Icon(
                         imageVector = Icons.Outlined.ChevronRight,
@@ -731,7 +775,12 @@ private fun RoleBadge(role: SiteRole) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, onBack: () -> Unit) {
+private fun AddSiteScreen(
+    activity: FragmentActivity,
+    viewModel: MainViewModel,
+    onBack: () -> Unit,
+    onOpenPairing: () -> Unit = {},
+) {
     val colors = LocalScanLatchColors.current
     var input by remember { mutableStateOf("") }
     var nameInput by remember { mutableStateOf("") }
@@ -790,7 +839,7 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
                         viewModel.setNotice("本机未设置锁屏或生物识别，无法生成管理员密钥")
                         return@Button
                     }
-                    val siteLabel = nameInput.ifBlank { originHost(origin) }
+                    val siteLabel = sanitizeSiteNameInput(nameInput).ifBlank { originHost(origin) }
                     BiometricGate.authenticate(
                         activity = activity,
                         title = "生成管理员密钥",
@@ -821,6 +870,13 @@ private fun AddSiteScreen(activity: FragmentActivity, viewModel: MainViewModel, 
                 border = BorderStroke(1.dp, colors.border),
             ) {
                 Text("取消")
+            }
+            Spacer(Modifier.height(10.dp))
+            TextButton(
+                onClick = onOpenPairing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("备用管理员配对助手", color = colors.textSecondary)
             }
         }
     }
@@ -1095,6 +1151,15 @@ private fun AdminSiteScreen(
     val siteName = resolveSiteName(origin, site, data?.siteName ?: "")
     var tab by remember(origin) { mutableStateOf(0) }
     var approveTarget by remember { mutableStateOf<PendingRequest?>(null) }
+    var pendingPolicyTarget by remember { mutableStateOf<PendingRequest?>(null) }
+    var pendingPolicyId by remember { mutableStateOf<String?>(null) }
+    var pendingPolicyProvided by remember { mutableStateOf(false) }
+    var policyEditorOpen by remember { mutableStateOf(false) }
+    var policyEditing by remember { mutableStateOf<PolicyTemplate?>(null) }
+    var policyDeleteTarget by remember { mutableStateOf<PolicyTemplate?>(null) }
+    var grantPolicyTarget by remember { mutableStateOf<GrantInfo?>(null) }
+    var revokeSessionTarget by remember { mutableStateOf<OnlineSession?>(null) }
+    var revokeActorTarget by remember { mutableStateOf<String?>(null) }
     var renewTarget by remember { mutableStateOf<GrantInfo?>(null) }
     var revokeTarget by remember { mutableStateOf<GrantInfo?>(null) }
     var renameOpen by remember { mutableStateOf(false) }
@@ -1110,15 +1175,22 @@ private fun AdminSiteScreen(
 
     // While a secondary panel/dialog is open, back closes it first (the root
     // BackHandler then handles the next press by returning to Screen.Home).
-    val dialogOpen = approveTarget != null || renewTarget != null || revokeTarget != null ||
-        renameOpen || confirmPurge || unreachableReason != null
+    val dialogOpen = approveTarget != null || pendingPolicyTarget != null || renewTarget != null || revokeTarget != null ||
+        renameOpen || confirmPurge || unreachableReason != null || policyEditorOpen ||
+        policyDeleteTarget != null || grantPolicyTarget != null || revokeSessionTarget != null || revokeActorTarget != null
     BackHandler(enabled = dialogOpen) {
         approveTarget = null
+        pendingPolicyTarget = null
         renewTarget = null
         revokeTarget = null
         renameOpen = false
         confirmPurge = false
         unreachableReason = null
+        policyEditorOpen = false
+        policyDeleteTarget = null
+        grantPolicyTarget = null
+        revokeSessionTarget = null
+        revokeActorTarget = null
     }
 
     fun runPurge() {
@@ -1190,12 +1262,27 @@ private fun AdminSiteScreen(
                 .padding(padding)
                 .fillMaxSize(),
         ) {
+            // single mode is admin-only: 成员管理 / 权限模板 entries are hidden.
+            val siteMode = data?.mode ?: "multi"
+            val tabs = if (siteMode == "single") {
+                listOf("待审批", "已授权", "在线会话", "审计")
+            } else {
+                listOf("待审批", "已授权", "权限模板", "在线会话", "审计")
+            }
+            val tabKey = tabs.getOrElse(tab) { tabs.last() }
+            LaunchedEffect(tabKey, origin) {
+                when (tabKey) {
+                    "权限模板" -> viewModel.loadPolicies(origin)
+                    "在线会话" -> viewModel.loadSessions(origin)
+                    else -> Unit
+                }
+            }
             TabRow(
                 selectedTabIndex = tab,
                 containerColor = colors.background,
                 contentColor = colors.accent,
             ) {
-                listOf("待审批", "已授权", "审计").forEachIndexed { index, label ->
+                tabs.forEachIndexed { index, label ->
                     Tab(
                         selected = tab == index,
                         onClick = { tab = index },
@@ -1203,6 +1290,7 @@ private fun AdminSiteScreen(
                             Text(
                                 text = if (index == 0 && (data?.pendingCount ?: 0) > 0) "$label · ${data?.pendingCount}" else label,
                                 fontWeight = if (tab == index) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 13.sp,
                             )
                         },
                         selectedContentColor = colors.accent,
@@ -1255,9 +1343,9 @@ private fun AdminSiteScreen(
                         Button(onClick = { viewModel.loadAdminData(origin) }) { Text("重试") }
                     }
 
-                    tab == 0 -> PendingTab(
+                    tabKey == "待审批" -> PendingTab(
                         data = data,
-                        onApprove = { approveTarget = it },
+                        onApprove = { pendingPolicyTarget = it },
                         onReject = { target ->
                             gatedAdminAction(activity, viewModel, origin, "拒绝申请") {
                                 viewModel.decide(origin, target.deviceId, "reject", null)
@@ -1270,12 +1358,43 @@ private fun AdminSiteScreen(
                         },
                     )
 
-                    tab == 1 -> GrantsTab(
+                    tabKey == "已授权" -> GrantsTab(
                         data = data,
                         now = viewModel.calibratedNow(origin),
                         onRenew = { renewTarget = it },
                         onRevoke = { revokeTarget = it },
+                        onPolicy = { grantPolicyTarget = it },
                     )
+
+                    tabKey == "权限模板" -> {
+                        val policyState by viewModel.policyState.collectAsStateWithLifecycle()
+                        PolicyTab(
+                            origin = origin,
+                            viewModel = viewModel,
+                            state = policyState[origin],
+                            onCreate = {
+                                policyEditing = null
+                                policyEditorOpen = true
+                            },
+                            onEdit = {
+                                policyEditing = it
+                                policyEditorOpen = true
+                            },
+                            onDelete = { policyDeleteTarget = it },
+                        )
+                    }
+
+                    tabKey == "在线会话" -> {
+                        val sessionState by viewModel.sessionState.collectAsStateWithLifecycle()
+                        SessionsTab(
+                            origin = origin,
+                            viewModel = viewModel,
+                            state = sessionState[origin],
+                            now = viewModel.calibratedNow(origin),
+                            onRevokeSession = { revokeSessionTarget = it },
+                            onRevokeActor = { revokeActorTarget = it },
+                        )
+                    }
 
                     else -> AuditTab(origin = origin, viewModel = viewModel, activity = activity)
                 }
@@ -1297,6 +1416,21 @@ private fun AdminSiteScreen(
         }
     }
 
+    pendingPolicyTarget?.let { target ->
+        val policyState by viewModel.policyState.collectAsStateWithLifecycle()
+        PolicyPickDialog(
+            title = "批准并选择权限模板",
+            templates = policyState[origin]?.items ?: emptyList(),
+            onPick = { picked ->
+                pendingPolicyTarget = null
+                pendingPolicyId = picked
+                pendingPolicyProvided = picked != null
+                approveTarget = target
+            },
+            onDismiss = { pendingPolicyTarget = null },
+        )
+    }
+
     approveTarget?.let { target ->
         DurationPickerDialog(
             title = "选择有效期",
@@ -1304,9 +1438,109 @@ private fun AdminSiteScreen(
             onSelect = { _, durationMs ->
                 approveTarget = null
                 gatedAdminAction(activity, viewModel, origin, "批准申请") {
-                    viewModel.decide(origin, target.deviceId, "approve", durationMs)
+                    viewModel.decide(origin, target.deviceId, "approve", durationMs, pendingPolicyId, pendingPolicyProvided)
                 }
             },
+        )
+    }
+
+    if (policyEditorOpen) {
+        PolicyEditorDialog(
+            origin = origin,
+            viewModel = viewModel,
+            activity = activity,
+            template = policyEditing,
+            onDismiss = { policyEditorOpen = false },
+        )
+    }
+
+    policyDeleteTarget?.let { policy ->
+        AlertDialog(
+            onDismissRequest = { policyDeleteTarget = null },
+            title = { Text("删除权限模板") },
+            text = {
+                Text(
+                    if (policy.activeGrants > 0) {
+                        "该模板正被 ${policy.activeGrants} 个有效授权引用，需先切换或吊销后才能删除。"
+                    } else {
+                        "将删除模板「${policy.name}」（${policy.policyId}）。"
+                    },
+                )
+            },
+            confirmButton = {
+                if (policy.activeGrants > 0) {
+                    TextButton(onClick = { policyDeleteTarget = null }) { Text("知道了") }
+                } else {
+                    TextButton(
+                        onClick = {
+                            policyDeleteTarget = null
+                            gatedAdminAction(activity, viewModel, origin, "删除权限模板") {
+                                viewModel.deletePolicy(origin, policy.policyId)
+                            }
+                        },
+                    ) { Text("确认删除", color = colors.danger, fontWeight = FontWeight.Bold) }
+                }
+            },
+            dismissButton = {
+                if (policy.activeGrants > 0) {
+                    TextButton(onClick = { policyDeleteTarget = null }) { Text("取消") }
+                } else {
+                    TextButton(onClick = { policyDeleteTarget = null }) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    grantPolicyTarget?.let { grant ->
+        val policyState by viewModel.policyState.collectAsStateWithLifecycle()
+        PolicyPickDialog(
+            title = "切换权限模板",
+            templates = policyState[origin]?.items ?: emptyList(),
+            onPick = { picked ->
+                grantPolicyTarget = null
+                gatedAdminAction(activity, viewModel, origin, "切换权限模板") {
+                    viewModel.setGrantPolicy(origin, grant.deviceId, picked)
+                }
+            },
+            onDismiss = { grantPolicyTarget = null },
+        )
+    }
+
+    revokeSessionTarget?.let { session ->
+        AlertDialog(
+            onDismissRequest = { revokeSessionTarget = null },
+            title = { Text("下线此设备") },
+            text = { Text("立即吊销该浏览器会话（${session.uaHint.ifBlank { "未知设备" }}），下一次请求将要求重新扫码。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        revokeSessionTarget = null
+                        gatedAdminAction(activity, viewModel, origin, "下线该会话") {
+                            viewModel.revokeSession(origin, session)
+                        }
+                    },
+                ) { Text("确认下线", color = colors.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { revokeSessionTarget = null }) { Text("取消") } },
+        )
+    }
+
+    revokeActorTarget?.let { actor ->
+        AlertDialog(
+            onDismissRequest = { revokeActorTarget = null },
+            title = { Text("下线该成员全部会话") },
+            text = { Text("将立即吊销 ${actor.take(18)}… 的所有在线浏览器会话。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        revokeActorTarget = null
+                        gatedAdminAction(activity, viewModel, origin, "下线该成员全部会话") {
+                            viewModel.revokeActorSessions(origin, actor)
+                        }
+                    },
+                ) { Text("全部下线", color = colors.danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { revokeActorTarget = null }) { Text("取消") } },
         )
     }
 
@@ -1441,7 +1675,7 @@ private fun AdminSiteScreen(
  * (setUserAuthenticationRequired(true)) are additionally unlocked by
  * BiometricPrompt.CryptoObject inside the signature call.
  */
-private fun gatedAdminAction(
+internal fun gatedAdminAction(
     activity: FragmentActivity,
     viewModel: MainViewModel,
     origin: String,
@@ -1519,6 +1753,7 @@ private fun PendingTab(
                         style = MonoNumeric.copy(fontSize = 14.sp),
                         color = colors.accent,
                     )
+                    PolicyChip(item.policyId)
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = "IP ${item.clientIp.ifBlank { "—" }} · ${item.deviceId.take(10)}…",
@@ -1568,6 +1803,7 @@ private fun GrantsTab(
     now: Long,
     onRenew: (GrantInfo) -> Unit,
     onRevoke: (GrantInfo) -> Unit,
+    onPolicy: (GrantInfo) -> Unit = {},
 ) {
     val colors = LocalScanLatchColors.current
     if (data.grants.isEmpty()) {
@@ -1607,6 +1843,7 @@ private fun GrantsTab(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.textSecondary,
                             )
+                            PolicyChip(grant.policyId)
                         }
                         StatusPill(status = grant.status, expired = expired)
                     }
@@ -1639,6 +1876,15 @@ private fun GrantsTab(
                                 ),
                             ) { Text("即时吊销") }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { onPolicy(grant) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                        ) { Text("切换权限模板") }
                     }
                 }
             }

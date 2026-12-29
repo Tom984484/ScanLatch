@@ -13,7 +13,9 @@ import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.ApiException
 import com.scanlatch.app.data.AuditEvent
+import com.scanlatch.app.data.OnlineSession
 import com.scanlatch.app.data.OriginNormalizer
+import com.scanlatch.app.data.PolicyTemplate
 import com.scanlatch.app.data.ProbeInfo
 import com.scanlatch.app.data.QrPayload
 import com.scanlatch.app.data.ScanLatchApi
@@ -94,6 +96,20 @@ sealed interface AuditDeleteResult {
     data class Failed(val message: String) : AuditDeleteResult
 }
 
+/** v2 permission templates for one admin site. */
+data class PolicyUiState(
+    val items: List<PolicyTemplate> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+/** v2 online sessions for one admin site (masked handles only). */
+data class SessionUiState(
+    val items: List<OnlineSession> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SiteStore(application)
     private val keyManager = DeviceKeyManager()
@@ -113,6 +129,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val recovery = MutableStateFlow<RecoveryState?>(null)
     val notice = MutableStateFlow<String?>(null)
     val auditState = MutableStateFlow(AuditUiState())
+    val policyState = MutableStateFlow<Map<String, PolicyUiState>>(emptyMap())
+    val sessionState = MutableStateFlow<Map<String, SessionUiState>>(emptyMap())
+
+    /** True while the current scan flow was opened from a scanlatch:// deep link. */
+    val scanFromDeepLink = MutableStateFlow(false)
+
+    /** Incremented by the Quick Settings tile / launcher shortcut to open the scanner. */
+    val scannerRequest = MutableStateFlow(0)
+
+    fun requestScanner() {
+        scannerRequest.value = scannerRequest.value + 1
+    }
+
+    /** Sids already consumed by a deep link (idempotent across rebuilds/recomposition). */
+    private val handledDeepLinkSids: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
 
     @Volatile
     private var activityRef: FragmentActivity? = null
@@ -153,6 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearScan() {
         scanState.value = ScanUiState.Idle
+        scanFromDeepLink.value = false
     }
 
     fun dismissRecovery() {
@@ -376,7 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reportKeyProblem(origin, SiteRole.ADMIN, e)
             PurgeResult.Failed(e.message ?: "签名失败")
         } catch (e: ApiException) {
-            val unreachable = e.statusCode == 0 || e.code == "network_error" || e.code == "not_found" ||
+            val unreachable = e.statusCode == 0 || e.statusCode >= 500 || e.code == "network_error" || e.code == "not_found" ||
                 e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
                 e.code.startsWith("http_")
             if (unreachable) PurgeResult.Unreachable(mapApiError(e)) else PurgeResult.Failed(mapApiError(e))
@@ -627,7 +659,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun decide(origin: String, targetDeviceId: String, decision: String, durationMs: Long?) {
+    fun decide(
+        origin: String,
+        targetDeviceId: String,
+        decision: String,
+        durationMs: Long?,
+        policyId: String? = null,
+        policyProvided: Boolean = false,
+    ) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
         val kid = site.kid ?: return
         runAdminAction(origin, "审批申请") { signer ->
@@ -636,9 +675,176 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 null
             }
-            api.adminDecide(origin, signer, kid, targetDeviceId, decision, grantExp)
+            api.adminDecide(origin, signer, kid, targetDeviceId, decision, grantExp, policyId, policyProvided)
             applyDecisionLocally(origin, targetDeviceId, decision)
+            if (policyProvided && decision == "approve") {
+                markGrantPolicyLocally(origin, targetDeviceId, policyId)
+            }
         }
+    }
+
+    private fun markGrantPolicyLocally(origin: String, targetDeviceId: String, policyId: String?) {
+        val current = adminData.value[origin] ?: return
+        val grants = current.grants.map {
+            if (it.deviceId == targetDeviceId) it.copy(policyId = policyId) else it
+        }
+        adminData.value = adminData.value + (origin to current.copy(grants = grants))
+    }
+
+    /** Switch an active grant's template; takes effect on the member's next request. */
+    fun setGrantPolicy(origin: String, targetDeviceId: String, policyId: String?) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "切换权限模板") { signer ->
+            api.adminGrantPolicy(origin, signer, kid, targetDeviceId, policyId)
+            markGrantPolicyLocally(origin, targetDeviceId, policyId)
+            notice.value = if (policyId == null) "已解除模板绑定" else "已切换权限模板"
+        }
+    }
+
+    /* ----------------------- v2: templates & sessions --------------------- */
+
+    fun loadPolicies(origin: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid
+        if (site.role != SiteRole.ADMIN || kid == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            policyState.value = policyState.value + (origin to PolicyUiState(items = policyState.value[origin]?.items ?: emptyList(), loading = true, error = null))
+            try {
+                val signer = signerFor(
+                    keyManager.aliasFor(origin),
+                    "读取权限模板",
+                    biometricSubtitle("读取权限模板", resolveSiteName(origin, site)),
+                )
+                val items = api.adminPolicyList(origin, signer, kid)
+                policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            } catch (e: DeviceKeyException) {
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
+                policyState.value = policyState.value + (origin to PolicyUiState(error = e.message ?: "读取失败"))
+            } catch (e: ApiException) {
+                policyState.value = policyState.value + (origin to PolicyUiState(error = mapApiError(e)))
+            } catch (_: Exception) {
+                policyState.value = policyState.value + (origin to PolicyUiState(error = "读取失败"))
+            }
+        }
+    }
+
+    fun loadSessions(origin: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid
+        if (site.role != SiteRole.ADMIN || kid == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            sessionState.value = sessionState.value + (origin to SessionUiState(items = sessionState.value[origin]?.items ?: emptyList(), loading = true, error = null))
+            try {
+                val signer = signerFor(
+                    keyManager.aliasFor(origin),
+                    "读取在线会话",
+                    biometricSubtitle("读取在线会话", resolveSiteName(origin, site)),
+                )
+                val items = api.adminSessionList(origin, signer, kid)
+                sessionState.value = sessionState.value + (origin to SessionUiState(items = items))
+            } catch (e: DeviceKeyException) {
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
+                sessionState.value = sessionState.value + (origin to SessionUiState(error = e.message ?: "读取失败"))
+            } catch (e: ApiException) {
+                sessionState.value = sessionState.value + (origin to SessionUiState(error = mapApiError(e)))
+            } catch (_: Exception) {
+                sessionState.value = sessionState.value + (origin to SessionUiState(error = "读取失败"))
+            }
+        }
+    }
+
+    fun upsertPolicy(
+        origin: String,
+        policyId: String,
+        name: String,
+        description: String,
+        allowPaths: List<String>,
+        denyPaths: List<String>,
+        methods: List<String>,
+    ) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "保存权限模板") { signer ->
+            api.adminPolicyUpsert(origin, signer, kid, policyId, name, description, allowPaths, denyPaths, methods)
+            val items = api.adminPolicyList(origin, signer, kid)
+            policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            notice.value = "权限模板已保存"
+        }
+    }
+
+    fun deletePolicy(origin: String, policyId: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "删除权限模板") { signer ->
+            api.adminPolicyDelete(origin, signer, kid, policyId)
+            val items = api.adminPolicyList(origin, signer, kid)
+            policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            notice.value = "权限模板已删除"
+        }
+    }
+
+    fun revokeSession(origin: String, session: OnlineSession) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "下线该会话") { signer ->
+            api.adminSessionRevokeByHandle(origin, signer, kid, session.sessionHandle)
+            reloadSessionsInternal(origin, signer, kid)
+            notice.value = "已下线该会话"
+        }
+    }
+
+    fun revokeActorSessions(origin: String, actorId: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "下线该成员全部会话") { signer ->
+            api.adminSessionRevokeByActor(origin, signer, kid, actorId)
+            reloadSessionsInternal(origin, signer, kid)
+            notice.value = "已下线该成员全部会话"
+        }
+    }
+
+    private suspend fun reloadSessionsInternal(origin: String, signer: PayloadSigner, kid: String) {
+        val items = api.adminSessionList(origin, signer, kid)
+        sessionState.value = sessionState.value + (origin to SessionUiState(items = items))
+    }
+
+    /** Local-only pin toggle for the home list (persisted in the encrypted site store). */
+    fun togglePinned(origin: String) {
+        val updated = sites.value.map { if (it.origin == origin) it.copy(pinned = !it.pinned) else it }
+        if (updated != sites.value) saveSites(updated)
+    }
+
+    /** This device's admin public key material (`kid` + SPKI). Never a private key. */
+    fun adminKeyMaterialFor(origin: String): Pair<String, String>? {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return null
+        val kid = site.kid ?: return null
+        return kid to site.spkiB64
+    }
+
+    /**
+     * scanlatch://approve?v=1&origin=...&sid=...&code=...&exp=...
+     * Only an ALREADY-ADDED site may enter the confirm page. The same sid is
+     * processed at most once per process (idempotent across rebuilds).
+     */
+    fun handleDeepLink(v: Int, origin: String, sid: String, code: String, exp: Long) {
+        if (v != 1) return
+        val normalized = OriginNormalizer.normalize(origin) ?: return
+        if (!SID_RE.matches(sid) || !CODE_RE.matches(code) || exp <= 0L) return
+        if (!handledDeepLinkSids.add(sid)) return
+        if (sites.value.none { it.origin == normalized }) {
+            scanFromDeepLink.value = false
+            notice.value = "该站点未添加：请先核验站点地址并手动添加"
+            return
+        }
+        val payload = JSONObject()
+            .put("v", 1)
+            .put("origin", normalized)
+            .put("sid", sid)
+            .put("code", code)
+            .put("exp", exp)
+        handleScan(payload.toString())
+        scanFromDeepLink.value = true
     }
 
     fun revoke(origin: String, targetDeviceId: String) {
@@ -711,6 +917,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun handleScan(raw: String) {
+        scanFromDeepLink.value = false
         val qr = parseQrPayload(raw)
         if (qr == null) {
             scanState.value = ScanUiState.Error("无法识别二维码", "不是有效的扫闩二维码。")

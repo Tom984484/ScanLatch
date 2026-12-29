@@ -82,6 +82,7 @@ button:disabled{opacity:.55;cursor:default}
 .btn-primary{background:linear-gradient(145deg,var(--accent-strong),var(--accent));color:var(--accent-ink);flex:1;box-shadow:0 8px 22px rgba(1,87,247,.24)}
 .btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
 .btn-ghost:hover{color:var(--text)}
+.actions a.btn-ghost{text-decoration:none;display:inline-flex;align-items:center;white-space:nowrap}
 .center{text-align:center}
 .gfoot{margin:14px 0 2px;text-align:center;font-size:12px;line-height:1.6;color:var(--muted);opacity:.78}
 .gfoot a{color:inherit;text-decoration:none}
@@ -118,7 +119,7 @@ button:disabled{opacity:.55;cursor:default}
         </div>
         <div class="statusrow" aria-live="polite"><span class="spinner" id="wait-spinner"></span><span id="status-text">请使用扫闩 App 扫码</span><span>·</span><span id="timer" class="timer">02:00</span></div>
       </div>
-      <div class="actions"><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
+      <div class="actions"><a id="btn-open-app" class="btn-ghost hidden" href="#" rel="noopener">在本机 App 中确认</a><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
     </section>
 
     <section id="panel-success" class="panel center hidden" aria-live="assertive">
@@ -1150,12 +1151,28 @@ var qrcodegen;
       if(data.next){ NEXT = data.next; }
       el("verify-code").textContent = data.verify_code || "--";
       renderQr(JSON.stringify(data.qr));
+      setDeepLink(data.qr);
       show("panel-qr");
       startWaiting();
     } catch(err){
       showError("无法连接站点", "请检查网络后重试。", "", true);
     }
   }
+  // Deep link to the Android app: same fields as the QR payload (v, origin,
+  // sid, code, exp). The app re-probes the site and still requires a final
+  // on-device confirmation, so the link itself is never trusted.
+  function setDeepLink(qr){
+    var link = el("btn-open-app");
+    if(!link || !qr) return;
+    if(typeof qr.origin !== "string" || typeof qr.sid !== "string" || typeof qr.code !== "string" || typeof qr.exp !== "number") return;
+    link.setAttribute("href", "scanlatch://approve?v=" + encodeURIComponent(String(qr.v)) +
+      "&origin=" + encodeURIComponent(qr.origin) +
+      "&sid=" + encodeURIComponent(qr.sid) +
+      "&code=" + encodeURIComponent(qr.code) +
+      "&exp=" + encodeURIComponent(String(qr.exp)));
+    link.classList.remove("hidden");
+  }
+
   async function poll(){
     if(state !== "waiting" || !sid) return;
     pollTimer = null;

@@ -2,9 +2,9 @@ package com.scanlatch.app.ui
 
 import com.scanlatch.app.data.SiteRecord
 
-/** Newest first: the home list always shows the most recently added site on top. */
+/** Pinned sites first, then newest-added first (order never changes otherwise). */
 fun sortSitesByAddedAtDesc(sites: List<SiteRecord>): List<SiteRecord> =
-    sites.sortedByDescending { it.addedAt }
+    sites.sortedWith(compareByDescending<SiteRecord> { it.pinned }.thenByDescending { it.addedAt })
 
 /**
  * Home search: an empty query matches everything, otherwise a case-insensitive

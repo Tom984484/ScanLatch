@@ -35,7 +35,7 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   assert.equal(health.ok, true);
   assert.equal(health.public, true);
   assert.equal(health.d1.ok, true);
-  assert.equal(db.batchCalls, 1, "schema bootstrap runs exactly once per isolate");
+  assert.equal(db.batchCalls, 2, "schema bootstrap (DDL + post-alter index) runs once per isolate");
 
   const tables = db.sqlite
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '__scanlatch_%' ORDER BY name")
@@ -48,6 +48,7 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
     "__scanlatch_grants",
     "__scanlatch_meta",
     "__scanlatch_nonces",
+    "__scanlatch_policies",
     "__scanlatch_requests",
     "__scanlatch_sessions",
   ]);
@@ -55,13 +56,13 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   // Schema bootstrap is cached on the same binding object across requests.
   await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
   await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
-  assert.equal(db.batchCalls, 1);
+  assert.equal(db.batchCalls, 2);
   assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "1");
 
   // Second request reuses the cached schema task.
   const healthAgain = await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
   assert.equal(healthAgain.status, 200);
-  assert.equal(db.batchCalls, 1);
+  assert.equal(db.batchCalls, 2);
 
   // Protected JSON API without a session is 401 auth_required (not the scanner page).
   const meRes = await callDemo(env, "/api/me", { headers: requestHeaders({ Accept: "application/json" }) });
@@ -152,9 +153,9 @@ test("demo worker bundle: authenticated status page exposes trusted headers, /ap
 test("ensureSchema (edge/src/db.js) is idempotent and matches the SQL migration schema", async () => {
   const fresh = new MockD1();
   await ensureSchema(fresh);
-  assert.equal(fresh.batchCalls, 1);
+  assert.equal(fresh.batchCalls, 2, "one DDL batch + one post-alter (index) batch");
   await ensureSchema(fresh);
-  assert.equal(fresh.batchCalls, 1, "second call is served from the per-isolate cache");
+  assert.equal(fresh.batchCalls, 2, "second call is served from the per-isolate cache");
 
   const migrated = new MockD1();
   migrated.exec(loadSchema());
