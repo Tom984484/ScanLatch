@@ -13,6 +13,7 @@ import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.ApiException
 import com.scanlatch.app.data.AuditEvent
+import com.scanlatch.app.data.GrantInfo
 import com.scanlatch.app.data.OnlineSession
 import com.scanlatch.app.data.OriginNormalizer
 import com.scanlatch.app.data.PolicyTemplate
@@ -22,7 +23,9 @@ import com.scanlatch.app.data.ScanLatchApi
 import com.scanlatch.app.data.SiteRecord
 import com.scanlatch.app.data.SiteRole
 import com.scanlatch.app.data.SiteStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,6 +46,15 @@ data class RecoveryState(
     val message: String,
 )
 
+/** A scanlatch://approve payload queued until the app lock is unlocked. */
+data class PendingDeepLink(
+    val v: Int,
+    val origin: String,
+    val sid: String,
+    val code: String,
+    val exp: Long,
+)
+
 sealed interface ScanUiState {
     data object Idle : ScanUiState
     data class Loading(val origin: String? = null) : ScanUiState
@@ -53,6 +65,7 @@ sealed interface ScanUiState {
         val identity: KeyIdentity,
         val site: SiteRecord,
         val role: String,
+        val fromDeepLink: Boolean = false,
     ) : ScanUiState
 
     data class Tofu(
@@ -132,14 +145,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val policyState = MutableStateFlow<Map<String, PolicyUiState>>(emptyMap())
     val sessionState = MutableStateFlow<Map<String, SessionUiState>>(emptyMap())
 
-    /** True while the current scan flow was opened from a scanlatch:// deep link. */
-    val scanFromDeepLink = MutableStateFlow(false)
-
     /** Incremented by the Quick Settings tile / launcher shortcut to open the scanner. */
     val scannerRequest = MutableStateFlow(0)
 
+    /** A Deep Link from an Intent waiting for the app lock to be unlocked. */
+    val pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
+
+    private var scanJob: Job? = null
+
     fun requestScanner() {
         scannerRequest.value = scannerRequest.value + 1
+    }
+
+    fun consumeScannerRequest() {
+        scannerRequest.value = 0
+    }
+
+    fun enqueueDeepLink(v: Int, origin: String, sid: String, code: String, exp: Long) {
+        pendingDeepLink.value = PendingDeepLink(v, origin, sid, code, exp)
+    }
+
+    fun consumePendingDeepLink(): PendingDeepLink? {
+        val pending = pendingDeepLink.value
+        pendingDeepLink.value = null
+        return pending
     }
 
     /** Sids already consumed by a deep link (idempotent across rebuilds/recomposition). */
@@ -183,8 +212,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearScan() {
+        scanJob?.cancel()
+        scanJob = null
         scanState.value = ScanUiState.Idle
-        scanFromDeepLink.value = false
     }
 
     fun dismissRecovery() {
@@ -354,6 +384,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
+                    pinned = existing?.pinned ?: false,
                     mode = existing?.mode ?: "",
                 )
                 val updated = sites.value.filterNot { it.origin == origin } + record
@@ -381,6 +412,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keyManager.deleteKey(keyManager.aliasFor(origin))
         adminData.value = adminData.value - origin
         siteErrors.value = siteErrors.value - origin
+        policyState.value = policyState.value - origin
+        sessionState.value = sessionState.value - origin
         recovery.value = null
         scanState.value = ScanUiState.Idle
     }
@@ -694,7 +727,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 null
             }
             api.adminDecide(origin, signer, kid, targetDeviceId, decision, grantExp, policyId, policyProvided)
-            applyDecisionLocally(origin, targetDeviceId, decision)
+            applyDecisionLocally(origin, targetDeviceId, decision, grantExp, policyId, policyProvided, kid)
             if (policyProvided && decision == "approve") {
                 markGrantPolicyLocally(origin, targetDeviceId, policyId)
             }
@@ -817,9 +850,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val kid = site.kid ?: return
         runAdminAction(origin, "删除权限模板") { signer ->
             api.adminPolicyDelete(origin, signer, kid, policyId)
-            val items = api.adminPolicyList(origin, signer, kid)
-            policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            val current = policyState.value[origin]
+            if (current != null) {
+                policyState.value = policyState.value + (
+                    origin to current.copy(items = current.items.filterNot { it.policyId == policyId })
+                    )
+            }
             notice.value = "权限模板已删除"
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    val items = api.adminPolicyList(origin, signer, kid)
+                    policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+                } catch (_: Exception) {
+                    // The delete already succeeded; keep the optimistic list.
+                }
+            }
         }
     }
 
@@ -828,8 +873,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val kid = site.kid ?: return
         runAdminAction(origin, "下线该会话") { signer ->
             api.adminSessionRevokeByHandle(origin, signer, kid, session.sessionHandle)
-            reloadSessionsInternal(origin, signer, kid)
+            val current = sessionState.value[origin]
+            if (current != null) {
+                sessionState.value = sessionState.value + (
+                    origin to current.copy(items = current.items.filterNot { it.sessionHandle == session.sessionHandle })
+                    )
+            }
             notice.value = "已下线该会话"
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    reloadSessionsInternal(origin, signer, kid)
+                } catch (_: Exception) {
+                    // The revoke already succeeded; keep the optimistic list.
+                }
+            }
         }
     }
 
@@ -838,8 +895,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val kid = site.kid ?: return
         runAdminAction(origin, "下线该成员全部会话") { signer ->
             api.adminSessionRevokeByActor(origin, signer, kid, actorId)
-            reloadSessionsInternal(origin, signer, kid)
+            val current = sessionState.value[origin]
+            if (current != null) {
+                sessionState.value = sessionState.value + (
+                    origin to current.copy(items = current.items.filterNot { it.actorId == actorId })
+                    )
+            }
             notice.value = "已下线该成员全部会话"
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    reloadSessionsInternal(origin, signer, kid)
+                } catch (_: Exception) {
+                    // The revoke already succeeded; keep the optimistic list.
+                }
+            }
         }
     }
 
@@ -871,7 +940,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val normalized = OriginNormalizer.normalize(origin) ?: return
         if (!SID_RE.matches(sid) || !CODE_RE.matches(code) || exp <= 0L) return
         if (sites.value.none { it.origin == normalized }) {
-            scanFromDeepLink.value = false
             notice.value = "该站点未添加：请先核验站点地址并手动添加"
             return
         }
@@ -882,8 +950,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .put("sid", sid)
             .put("code", code)
             .put("exp", exp)
-        handleScan(payload.toString())
-        scanFromDeepLink.value = true
+        handleScan(payload.toString(), fromDeepLink = true)
     }
 
     fun revoke(origin: String, targetDeviceId: String) {
@@ -906,7 +973,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Optimistic local patch after an admin action; no extra signed admin_list round-trip. */
-    private fun applyDecisionLocally(origin: String, targetDeviceId: String, decision: String) {
+    private fun applyDecisionLocally(
+        origin: String,
+        targetDeviceId: String,
+        decision: String,
+        grantExp: Long? = null,
+        policyId: String? = null,
+        policyProvided: Boolean = false,
+        actorKid: String = "",
+    ) {
         val current = adminData.value[origin] ?: return
         val removesPending = decision == "approve" || decision == "reject" || decision == "block"
         val remaining = if (removesPending) {
@@ -914,16 +989,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             current.pending
         }
-        val grants = if (decision == "block") {
-            current.grants.map {
+        val now = api.calibratedNow(origin)
+        val pending = current.pending.firstOrNull { it.deviceId == targetDeviceId }
+        val grants = when (decision) {
+            "approve" -> {
+                val existing = current.grants.firstOrNull { it.deviceId == targetDeviceId }
+                val nextPolicyId = if (policyProvided) policyId else existing?.policyId
+                val grantedBy = existing?.grantedByKid?.takeIf { it.isNotBlank() } ?: actorKid
+                val grant = GrantInfo(
+                    deviceId = targetDeviceId,
+                    fingerprint = pending?.fingerprint ?: existing?.fingerprint ?: "",
+                    remark = pending?.remark ?: existing?.remark ?: "",
+                    status = "active",
+                    grantVersion = (existing?.grantVersion ?: 0) + 1,
+                    expiresAt = grantExp,
+                    grantedByKid = grantedBy,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                    policyId = nextPolicyId,
+                )
+                if (existing != null) {
+                    current.grants.map { if (it.deviceId == targetDeviceId) grant else it }
+                } else {
+                    current.grants + grant
+                }
+            }
+
+            "block" -> current.grants.map {
                 if (it.deviceId == targetDeviceId) {
-                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow(origin))
+                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = now)
                 } else {
                     it
                 }
             }
-        } else {
-            current.grants
+
+            else -> current.grants
         }
         adminData.value = adminData.value + (
             origin to current.copy(pending = remaining, pendingCount = remaining.size, grants = grants)
@@ -955,15 +1055,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         adminData.value = adminData.value + (origin to current.copy(grants = grants))
     }
 
-    fun handleScan(raw: String) {
-        scanFromDeepLink.value = false
+    fun handleScan(raw: String, fromDeepLink: Boolean = false) {
+        scanJob?.cancel()
+        scanJob = null
         val qr = parseQrPayload(raw)
         if (qr == null) {
             scanState.value = ScanUiState.Error("无法识别二维码", "不是有效的扫闩二维码。")
             return
         }
         scanState.value = ScanUiState.Loading(qr.origin)
-        viewModelScope.launch(Dispatchers.IO) {
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
             val local = sites.value.firstOrNull { it.origin == qr.origin }
             try {
                 val identity = if (local != null) {
@@ -1013,6 +1114,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             identity = identity,
                             site = local,
                             role = probe.status,
+                            fromDeepLink = fromDeepLink,
                         )
                     }
                     "pending" -> scanState.value = ScanUiState.Pending(
@@ -1036,6 +1138,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: DeviceKeyException) {
                 val role = sites.value.firstOrNull { it.origin == qr.origin }?.role ?: SiteRole.MEMBER
                 reportKeyProblem(qr.origin, role, e)

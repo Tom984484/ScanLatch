@@ -54,7 +54,9 @@ class MainActivity : FragmentActivity() {
         val sid = data.getQueryParameter("sid") ?: return
         val code = data.getQueryParameter("code") ?: return
         val exp = data.getQueryParameter("exp")?.toLongOrNull() ?: return
-        viewModel.handleDeepLink(v, origin, sid, code, exp)
+        // Never probe before the app lock is unlocked: ScanLatchRoot consumes
+        // this pending link only after !locked.
+        viewModel.enqueueDeepLink(v, origin, sid, code, exp)
     }
 
     // Routes the API 26-29 Keyguard credential confirmation result back to BiometricGate.

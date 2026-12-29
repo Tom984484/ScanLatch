@@ -61,6 +61,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -180,10 +181,20 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
 
     // Quick Settings tile / launcher shortcut: open the scanner once per request.
     val scannerRequest by viewModel.scannerRequest.collectAsStateWithLifecycle()
-    LaunchedEffect(scannerRequest) {
-        if (scannerRequest > 0 && !locked) scannerOpen = true
+    LaunchedEffect(scannerRequest, locked) {
+        if (!locked && scannerRequest > 0) {
+            viewModel.consumeScannerRequest()
+            scannerOpen = true
+        }
     }
-    val scanFromDeepLink by viewModel.scanFromDeepLink.collectAsStateWithLifecycle()
+    // Deep links from Intents wait for the app lock; they are never probed early.
+    val pendingDeepLink by viewModel.pendingDeepLink.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingDeepLink, locked) {
+        if (!locked && pendingDeepLink != null) {
+            val link = viewModel.consumePendingDeepLink() ?: return@LaunchedEffect
+            viewModel.handleDeepLink(link.v, link.origin, link.sid, link.code, link.exp)
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -275,7 +286,6 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
                     viewModel.clearScan()
                     scannerOpen = true
                 },
-                deepLink = scanFromDeepLink,
             )
 
             screen is Screen.AdminDetail -> {
@@ -1218,6 +1228,42 @@ private fun AdminSiteScreen(
         }
     }
 
+    // single mode is admin-only: only sessions + audit remain. Prefer the
+    // cached server mode so tabs never flash before admin_list arrives.
+    val cachedMode = site?.mode?.takeIf { it == "single" || it == "multi" }
+    val siteMode = data?.mode ?: cachedMode ?: "single"
+    val tabs = if (siteMode == "single") {
+        listOf("在线会话", "审计")
+    } else {
+        listOf("待审批", "已授权", "权限模板", "在线会话", "审计")
+    }
+    val safeTab = tab.coerceIn(0, tabs.lastIndex)
+    LaunchedEffect(siteMode, tabs.size) {
+        if (tab != safeTab) tab = safeTab
+    }
+    val tabKey = tabs[safeTab]
+    val hasAdminData = data != null
+    // Wait for admin_list before the tab-driven reads, otherwise the first
+    // frame fires a second BiometricPrompt alongside loadAdminData.
+    LaunchedEffect(tabKey, origin, hasAdminData) {
+        if (hasAdminData) {
+            when (tabKey) {
+                "权限模板" -> viewModel.loadPolicies(origin)
+                "在线会话" -> viewModel.loadSessions(origin)
+                else -> Unit
+            }
+        }
+    }
+    val refreshCurrentTab: () -> Unit = {
+        viewModel.loadAdminData(origin)
+        when (tabKey) {
+            "权限模板" -> viewModel.loadPolicies(origin)
+            "在线会话" -> viewModel.loadSessions(origin)
+            "审计" -> viewModel.loadAudit(origin)
+            else -> Unit
+        }
+    }
+
     Scaffold(
         containerColor = colors.background,
         topBar = {
@@ -1253,7 +1299,7 @@ private fun AdminSiteScreen(
                     IconButton(onClick = { renameOpen = true }) {
                         Icon(Icons.Outlined.Edit, contentDescription = "重命名站点", tint = colors.textPrimary)
                     }
-                    IconButton(onClick = { viewModel.loadAdminData(origin) }) {
+                    IconButton(onClick = refreshCurrentTab) {
                         Icon(Icons.Outlined.Refresh, contentDescription = "刷新", tint = colors.textPrimary)
                     }
                 },
@@ -1266,32 +1312,7 @@ private fun AdminSiteScreen(
                 .padding(padding)
                 .fillMaxSize(),
         ) {
-            // single mode is admin-only: only sessions + audit remain. Prefer the
-            // cached server mode so tabs never flash before admin_list arrives.
-            val cachedMode = site?.mode?.takeIf { it == "single" || it == "multi" }
-            val siteMode = data?.mode ?: cachedMode ?: "single"
-            val tabs = if (siteMode == "single") {
-                listOf("在线会话", "审计")
-            } else {
-                listOf("待审批", "已授权", "权限模板", "在线会话", "审计")
-            }
-            val safeTab = tab.coerceIn(0, tabs.lastIndex)
-            LaunchedEffect(siteMode, tabs.size) {
-                if (tab != safeTab) tab = safeTab
-            }
-            val tabKey = tabs[safeTab]
-            LaunchedEffect(tabKey, origin) {
-                when (tabKey) {
-                    "权限模板" -> viewModel.loadPolicies(origin)
-                    "在线会话" -> viewModel.loadSessions(origin)
-                    else -> Unit
-                }
-            }
-            TabRow(
-                selectedTabIndex = safeTab,
-                containerColor = colors.background,
-                contentColor = colors.accent,
-            ) {
+            val tabContent: @Composable () -> Unit = {
                 tabs.forEachIndexed { index, label ->
                     Tab(
                         selected = safeTab == index,
@@ -1307,6 +1328,19 @@ private fun AdminSiteScreen(
                         unselectedContentColor = colors.textSecondary,
                     )
                 }
+            }
+            if (tabs.size > 3) {
+                ScrollableTabRow(
+                    selectedTabIndex = safeTab,
+                    containerColor = colors.background,
+                    contentColor = colors.accent,
+                ) { tabContent() }
+            } else {
+                TabRow(
+                    selectedTabIndex = safeTab,
+                    containerColor = colors.background,
+                    contentColor = colors.accent,
+                ) { tabContent() }
             }
 
             if (error != null) {
@@ -2266,6 +2300,8 @@ private fun auditLabel(eventType: String): String = when (eventType) {
     "grant_decided" -> "授权决策"
     "session_issued" -> "会话签发"
     "session_revoked" -> "会话吊销"
+    "policy_upserted" -> "保存模板"
+    "policy_deleted" -> "删除模板"
     "site_purged" -> "删除站点"
     else -> eventType
 }

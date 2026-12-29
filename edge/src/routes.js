@@ -48,7 +48,7 @@ import {
   verifySessionCookie,
   verifySignature,
 } from "./crypto.js";
-import { sanitizeNext } from "./origin.js";
+import { acceptsHtml, sanitizeNext } from "./origin.js";
 import { validPolicyId, validatePolicyMethods, validatePolicyPaths } from "./path-policy.js";
 import { changesOf, scheduleCleanup, UniqueConstraintError } from "./db.js";
 import {
@@ -962,7 +962,13 @@ async function handleAdminDecide(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "already_decided");
+  if (changesOf(results[0]) === 0) {
+    if (policyApply && policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    throw new ApiError(409, "already_decided");
+  }
 
   const response = {
     ok: true,
@@ -1253,6 +1259,14 @@ async function handleLogout(request, config, repo) {
   const headers = new Headers();
   headers.append("set-cookie", clearSessionCookieHeader());
   headers.append("set-cookie", clearBindCookieHeader());
+  if (acceptsHtml(request.headers.get("Accept"))) {
+    // A native same-origin form post: redirect the browser back to the
+    // scanner page instead of showing a JSON document.
+    headers.set("Location", "/__scanlatch/login");
+    headers.set("Cache-Control", "no-store");
+    headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(null, { status: 303, headers });
+  }
   return jsonResponse({ ok: true, serverNow: now }, 200, headers);
 }
 
@@ -1475,7 +1489,13 @@ async function handleAdminGrantPolicy(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+  if (changesOf(results[0]) === 0) {
+    if (policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    throw new ApiError(409, "grant_not_active");
+  }
   return jsonResponse({
     ok: true,
     target_device_id: body.target_device_id,

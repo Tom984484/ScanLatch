@@ -1288,13 +1288,33 @@ async function columnNames(db, table) {
 }
 
 /**
+ * Add one legacy column. Two Isolate cold starts can both observe the column
+ * missing and race to ALTER; SQLite's "duplicate column name" error is the
+ * normal loser signal. Re-read PRAGMA to confirm the winner's column exists.
+ */
+async function addColumnIfMissing(db, table, column, sql) {
+  const before = await columnNames(db, table);
+  if (before.has(column)) return;
+  try {
+    await db.prepare(sql).run();
+  } catch (error) {
+    const message = String(error?.message ?? error ?? "");
+    if (!/duplicate column name/i.test(message)) throw error;
+    const after = await columnNames(db, table);
+    if (!after.has(column)) throw error;
+  }
+}
+
+/**
  * Idempotent schema bootstrap + v1 -> v2 column migration.
  *
- * - CREATE TABLE/INDEX IF NOT EXISTS statements run in one batch;
- * - legacy columns (__scanlatch_grants.policy_id, __scanlatch_sessions.last_seen_at)
- *   are added via PRAGMA table_info() detection, then the grants index;
- * - the promise is cached per D1 binding so a cold isolate runs this once, never
- *   once per request. On failure the cache is cleared and a Fail-Closed
+ * - a cold Isolate first reads __scanlatch_meta.schema_version; '2' is a
+ *   read-only fast path (no repeated DDL writes);
+ * - otherwise CREATE TABLE/INDEX IF NOT EXISTS runs in one batch, each ALTER
+ *   is issued separately with duplicate-column tolerance, and the grants
+ *   index + schema_version='2' are committed in one final batch;
+ * - the promise is cached per D1 binding so a cold isolate runs this once,
+ *   never once per request. On failure the cache is cleared and a Fail-Closed
  *   ConfigError("schema_migration_failed") is thrown.
  */
 function ensureSchema(db) {
@@ -1304,19 +1324,33 @@ function ensureSchema(db) {
   const cached = SCHEMA_PROMISES.get(db);
   if (cached) return cached;
   const task = (async () => {
+    // Fast path: a completed v2 database needs no DDL writes at all.
+    let versionRow = null;
+    try {
+      versionRow = await db.prepare(
+        "SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'",
+      ).first();
+    } catch {
+      // Fresh DB (meta table not created yet): fall through to bootstrap.
+      versionRow = null;
+    }
+    if (versionRow && String(versionRow.value ?? "") === "2") return;
+
     await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
 
-    const grants = await columnNames(db, "__scanlatch_grants");
-    const sessions = await columnNames(db, "__scanlatch_sessions");
-    const followUps = [];
-    if (!grants.has("policy_id")) {
-      followUps.push("ALTER TABLE __scanlatch_grants ADD COLUMN policy_id TEXT");
-    }
-    if (!sessions.has("last_seen_at")) {
-      followUps.push("ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER");
-    }
-    followUps.push(...POST_ALTER_SCHEMA_STATEMENTS);
-    followUps.push(SCHEMA_VERSION_2_STATEMENT);
+    await addColumnIfMissing(
+      db,
+      "__scanlatch_grants",
+      "policy_id",
+      "ALTER TABLE __scanlatch_grants ADD COLUMN policy_id TEXT",
+    );
+    await addColumnIfMissing(
+      db,
+      "__scanlatch_sessions",
+      "last_seen_at",
+      "ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER",
+    );
+    const followUps = [...POST_ALTER_SCHEMA_STATEMENTS, SCHEMA_VERSION_2_STATEMENT];
     await db.batch(followUps.map((sql) => db.prepare(sql)));
   })().catch((error) => {
     // A failed migration must never poison later requests in this isolate.
@@ -1812,12 +1846,17 @@ function createRepository(rawDb, origin) {
 
     /** Move an existing active grant to another template (or NULL = v1 compat). */
     adminGrantPolicy(params) {
+      const hasPolicy = params.policyId !== null && params.policyId !== undefined && params.policyId !== "";
+      const policyGuardSql = hasPolicy
+        ? " AND EXISTS (SELECT 1 FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?)"
+        : "";
+      const policyGuardArgs = hasPolicy ? [origin, params.policyId] : [];
       const s1 = stmt(
         db,
         `UPDATE __scanlatch_grants
          SET policy_id = ?, updated_at = ?
-         WHERE origin = ? AND device_id = ? AND status = 'active'`,
-        params.policyId, params.now, origin, params.targetDeviceId,
+         WHERE origin = ? AND device_id = ? AND status = 'active'${policyGuardSql}`,
+        params.policyId, params.now, origin, params.targetDeviceId, ...policyGuardArgs,
       );
       const s2 = stmt(
         db,
@@ -1885,27 +1924,23 @@ function createRepository(rawDb, origin) {
         ? stmt(
           db,
           `UPDATE __scanlatch_sessions SET revoked_at = ?
-           WHERE origin = ? AND session_id = ? AND revoked_at IS NULL`,
-          params.now, origin, params.sessionId,
+           WHERE origin = ? AND session_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+          params.now, origin, params.sessionId, params.now,
         )
         : stmt(
           db,
           `UPDATE __scanlatch_sessions SET revoked_at = ?
-           WHERE origin = ? AND actor_id = ? AND revoked_at IS NULL`,
-          params.now, origin, params.targetActorId,
+           WHERE origin = ? AND actor_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+          params.now, origin, params.targetActorId, params.now,
         );
       const s2 = stmt(
         db,
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_sessions
-           WHERE origin = ? AND revoked_at = ? AND ${bySession ? "session_id = ?" : "actor_id = ?"}
-         )`,
+         WHERE changes() > 0`,
         origin, params.actorId, bySession ? (params.sessionHandle || "") : params.targetActorId,
         params.detailJson, params.clientIp, params.now,
-        origin, params.now, bySession ? params.sessionId : params.targetActorId,
       );
       const s3 = stmt(
         db,
@@ -1981,13 +2016,18 @@ function createRepository(rawDb, origin) {
       )`;
       const winnerArgs = [origin, params.targetDeviceId, params.decidedStatus, params.actorId, params.now];
       const statements = [];
+      const hasPolicy = params.policyApply === true && params.policyId !== null && params.policyId !== undefined && params.policyId !== "";
+      const policyGuardSql = hasPolicy
+        ? " AND EXISTS (SELECT 1 FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?)"
+        : "";
+      const policyGuardArgs = hasPolicy ? [origin, params.policyId] : [];
 
       statements.push(stmt(
         db,
         `UPDATE __scanlatch_requests
          SET status = ?, decided_by_kid = ?, updated_at = ?
-         WHERE origin = ? AND device_id = ? AND status = 'pending'`,
-        params.decidedStatus, params.actorId, params.now, origin, params.targetDeviceId,
+         WHERE origin = ? AND device_id = ? AND status = 'pending'${policyGuardSql}`,
+        params.decidedStatus, params.actorId, params.now, origin, params.targetDeviceId, ...policyGuardArgs,
       ));
 
       if (params.decision === "approve") {
@@ -2002,7 +2042,7 @@ function createRepository(rawDb, origin) {
            SELECT origin, device_id, device_pubkey, fingerprint, remark, 'active', 1, ?, ?, ?, ?, ?
            FROM __scanlatch_requests
            WHERE origin = ? AND device_id = ? AND status = 'approved'
-             AND decided_by_kid = ? AND updated_at = ?
+             AND decided_by_kid = ? AND updated_at = ?${policyGuardSql}
            ON CONFLICT(origin, device_id) DO UPDATE SET
              device_pubkey = excluded.device_pubkey,
              fingerprint = excluded.fingerprint,
@@ -2015,6 +2055,7 @@ function createRepository(rawDb, origin) {
              policy_id = CASE WHEN ? = 1 THEN excluded.policy_id ELSE __scanlatch_grants.policy_id END`,
           params.grantExp, params.actorId, params.now, params.now, params.policyId ?? null,
           origin, params.targetDeviceId, params.actorId, params.now,
+          ...policyGuardArgs,
           params.policyApply === true ? 1 : 0,
         ));
       } else if (params.decision === "block") {
@@ -3768,7 +3809,7 @@ return { isSafeWebhookUrl, sendWebhook, buildApplyNotification };
 /* ======================= edge/src/routes.js ======================= */
 const __m9 = (() => {
   const { buildPayload, bytesToHex, constantTimeEqual, cleanText, createBindCookie, deriveDeviceIdentity, deriveSessionId, hashBindCookie, randomToken, randomVerifyCode, sanitizeRemark, sha256, sha256B64url, signSessionCookie, utf8, validDeviceId, validNonce, validSid, verifyBindCookie, verifySessionCookie, verifySignature } = __m2;
-  const { sanitizeNext } = __m1;
+  const { acceptsHtml, sanitizeNext } = __m1;
   const { validPolicyId, validatePolicyMethods, validatePolicyPaths } = __m0;
   const { changesOf, scheduleCleanup, UniqueConstraintError } = __m5;
   const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, GRANT_POLICY_ACTION, GRANT_POLICY_PATH, POLICY_DELETE_ACTION, POLICY_DELETE_PATH, POLICY_LIST_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_ACTION, POLICY_UPSERT_PATH, SESSION_LIST_ACTION, SESSION_LIST_PATH, SESSION_REVOKE_ACTION, SESSION_REVOKE_PATH, isAuditCategory } = __m4;
@@ -4695,7 +4736,13 @@ async function handleAdminDecide(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "already_decided");
+  if (changesOf(results[0]) === 0) {
+    if (policyApply && policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    throw new ApiError(409, "already_decided");
+  }
 
   const response = {
     ok: true,
@@ -4986,6 +5033,14 @@ async function handleLogout(request, config, repo) {
   const headers = new Headers();
   headers.append("set-cookie", clearSessionCookieHeader());
   headers.append("set-cookie", clearBindCookieHeader());
+  if (acceptsHtml(request.headers.get("Accept"))) {
+    // A native same-origin form post: redirect the browser back to the
+    // scanner page instead of showing a JSON document.
+    headers.set("Location", "/__scanlatch/login");
+    headers.set("Cache-Control", "no-store");
+    headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(null, { status: 303, headers });
+  }
   return jsonResponse({ ok: true, serverNow: now }, 200, headers);
 }
 
@@ -5208,7 +5263,13 @@ async function handleAdminGrantPolicy(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+  if (changesOf(results[0]) === 0) {
+    if (policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    throw new ApiError(409, "grant_not_active");
+  }
   return jsonResponse({
     ok: true,
     target_device_id: body.target_device_id,
@@ -5675,7 +5736,7 @@ function policyForbiddenResponse(request, config, verdict, path) {
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
-        "referrer-policy": "no-referrer",
+        "referrer-policy": "same-origin",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
         "permissions-policy": "camera=(), microphone=(), geolocation=()",
@@ -5918,7 +5979,6 @@ return { __setNowProviderForTests, withScanLatch, onRequest, __scanLatchDispatch
 /* ======================= edge/examples/demo/worker.js ======================= */
 const __m12 = (() => {
   const { withScanLatch } = __m11;
-  const { ensureSchema } = __m5;
 /**
  * ScanLatch 单文件示例站（Cloudflare Workers 网页控制台粘贴测试用）。
  *
@@ -5934,10 +5994,9 @@ const __m12 = (() => {
  *   SCANLATCH_MODE            single（默认）| multi
  *   SCANLATCH_PUBLIC_PATHS    GET:/health（可选，验证白名单放行）
  *
- * 首次请求时 ensureSchema() 会在 D1 上幂等建表（每个 isolate 仅执行一次），
+ * 首次请求时 dispatch() 会在配置校验成功后用 ensureSchema() 幂等建表，
  * 因此不需要提前跑 wrangler d1 migrations apply。
  */
-
 
 
 
@@ -6206,27 +6265,7 @@ async function siteHandler(request, env) {
 const gatedFetch = withScanLatch(siteHandler);
 
 const __default = {
-  async fetch(request, env, ctx) {
-    if (env && env.SCANLATCH_DB) {
-      try {
-        await ensureSchema(env.SCANLATCH_DB);
-      } catch (error) {
-        // Fail-Closed: a schema that could not be migrated to v2 must never
-        // serve requests with a missing policy_id / last_seen_at column.
-        const code = error && error.code ? String(error.code) : "schema_migration_failed";
-        return new Response(JSON.stringify({ error: code }), {
-          status: 503,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-            "x-scanlatch-config-error": code,
-          },
-        });
-      }
-    }
-    return gatedFetch(request, env, ctx);
-  },
+  fetch: gatedFetch,
 };
 return { default: __default };
 })();

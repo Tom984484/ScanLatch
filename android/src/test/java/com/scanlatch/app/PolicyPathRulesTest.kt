@@ -33,6 +33,8 @@ class PolicyPathRulesTest {
             "/a%3fb",
             "/a%23b",
             "/a%ZZb",
+            "/%FF",
+            "/%C3%28",
             "/a\nb",
             "/" + "a".repeat(2048),
         )) {
@@ -47,5 +49,13 @@ class PolicyPathRulesTest {
         assertNull(PolicyPathRules.normalizeMethods(emptyList()))
         assertNull(PolicyPathRules.normalizeMethods(listOf("*", "GET")))
         assertNull(PolicyPathRules.normalizeMethods(listOf("FETCH")))
+    }
+
+    @Test
+    fun validEncodedUtf8AndLiteralPlusStillWork() {
+        assertEquals(
+            listOf("/docs/%E4%B8%AD%E6%96%87", "/a+b"),
+            PolicyPathRules.normalizePaths(listOf("/docs/%E4%B8%AD%E6%96%87", "/a+b")),
+        )
     }
 }

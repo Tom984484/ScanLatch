@@ -113,6 +113,22 @@ test("snippet wraps a Worker module object: only fetch is gated, every other pro
   assert.equal(healthRes.headers.get("x-host"), "1");
 });
 
+test("snippet invalid config fails before touching D1 (schema bootstrap lives in dispatch)", async () => {
+  const withScanLatch = loadSnippet();
+  const db = new MockD1();
+  const env = makeEnv(db, { SCANLATCH_ORIGIN: "not-a-valid-origin", SCANLATCH_ADMIN_KEYS: admin.spki });
+  const wrapped = withScanLatch(async () => new Response("SHOULD_NOT_RUN"));
+  const res = await wrapped(
+    new Request(`${ORIGIN}/health`, { headers: requestHeaders({ Accept: "application/json" }) }),
+    env,
+    makeCtx().ctx,
+  );
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("X-ScanLatch-Config-Error"), "invalid_origin_config");
+  assert.equal(db.batchCalls, 0);
+  assert.equal(db.queryCount, 0);
+});
+
 test("snippet wraps a plain fetch function and rejects invalid targets", async () => {
   const withScanLatch = loadSnippet();
   const env = snippetEnv();

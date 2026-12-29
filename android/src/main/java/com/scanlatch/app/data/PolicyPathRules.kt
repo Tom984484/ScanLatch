@@ -1,6 +1,10 @@
 package com.scanlatch.app.data
 
-import java.net.URLDecoder
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 /**
@@ -48,15 +52,43 @@ object PolicyPathRules {
         if (value.any { it.code <= 0x1f || it.code == 0x7f }) return false
         val lower = value.lowercase(Locale.ROOT)
         if (ENCODING_TRAPS.any { lower.contains(it) }) return false
-        val decoded = try {
-            // Like decodeURIComponent(), '+' must stay a literal plus, not become a space.
-            URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
-        } catch (_: Exception) {
-            return false
-        }
+        val decoded = decodeStrict(value) ?: return false
         if (decoded.contains("\\") || decoded.contains('\u0000')) return false
         if (decoded.any { it.code <= 0x1f || it.code == 0x7f }) return false
         if (decoded.split('/').any { it == "." || it == ".." }) return false
         return true
+    }
+
+    /**
+     * Percent-decode like decodeURIComponent(), then decode the bytes with a
+     * REPORT-on-error UTF-8 CharsetDecoder. URLDecoder would silently replace
+     * malformed bytes such as /%FF with U+FFFD; the Worker rejects those.
+     */
+    private fun decodeStrict(value: String): String? {
+        val bytes = ByteArrayOutputStream(value.length)
+        var i = 0
+        while (i < value.length) {
+            if (value[i] == '%') {
+                if (i + 2 >= value.length) return null
+                val hi = Character.digit(value[i + 1], 16)
+                val lo = Character.digit(value[i + 2], 16)
+                if (hi < 0 || lo < 0) return null
+                bytes.write(hi * 16 + lo)
+                i += 3
+            } else {
+                var j = i + 1
+                while (j < value.length && value[j] != '%') j++
+                bytes.write(value.substring(i, j).toByteArray(StandardCharsets.UTF_8))
+                i = j
+            }
+        }
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(ByteBuffer.wrap(bytes.toByteArray())).toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
     }
 }

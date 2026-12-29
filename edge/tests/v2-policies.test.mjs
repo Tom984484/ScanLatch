@@ -17,7 +17,7 @@ import {
   resetTestState,
 } from "./helpers/test-helpers.mjs";
 import { withScanLatch, __setNowProviderForTests } from "../src/index.js";
-import { ensureSchema } from "../src/db.js";
+import { changesOf, createRepository, ensureSchema } from "../src/db.js";
 import { ConfigError } from "../src/config.js";
 import {
   matchSegmentPrefix,
@@ -400,6 +400,7 @@ test("403 page: HTML when Accept has text/html, JSON otherwise; shows template +
   assert.equal(html.status, 403);
   assert.equal(html.headers.get("cache-control"), "no-store");
   assert.match(html.headers.get("content-type"), /^text\/html/);
+  assert.equal(html.headers.get("referrer-policy"), "same-origin");
   assert.equal(html.headers.get("cross-origin-opener-policy"), "same-origin");
   assert.equal(html.headers.get("cross-origin-resource-policy"), "same-origin");
   assert.equal(html.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()");
@@ -1155,4 +1156,152 @@ test("single mode: unauthenticated admin/member writes do not leak mode (401 bef
   const signedApply = await app.fetch(built.request, app.env, app.ctx);
   assert.equal(signedApply.status, 403);
   assert.equal((await signedApply.json()).error, "single_mode_only");
+});
+
+/* ------------------------- round-2 targeted regressions ------------------ */
+
+test("403 page logout form uses same-origin Referrer-Policy; HTML POST logout is 303 to login with cleared cookies", async () => {
+  const app = setup();
+  await upsertPolicy(app, { policy_id: "strict", name: "严格模板", allow_paths: ["/allowed"], deny_paths: [], methods: ["*"] });
+  const member = await createKeyIdentity(null);
+  const cookie = sessionCookie(await enrollMember(app, member, "strict"));
+
+  const forbidden = await app.fetch(new Request(`${ORIGIN}/intranet/reports`, {
+    headers: requestHeaders({ Accept: "text/html,application/xhtml+xml", ...cookie }),
+  }), app.env, app.ctx);
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.headers.get("referrer-policy"), "same-origin");
+
+  const logout = await app.fetch(new Request(`${ORIGIN}/__scanlatch/logout`, {
+    method: "POST",
+    headers: requestHeaders({
+      Origin: ORIGIN,
+      Accept: "text/html,application/xhtml+xml",
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: cookie.Cookie,
+    }),
+    body: "",
+  }), app.env, app.ctx);
+  assert.equal(logout.status, 303);
+  assert.equal(logout.headers.get("location"), "/__scanlatch/login");
+  assert.equal(logout.headers.get("cache-control"), "no-store");
+  const cleared = logout.headers.getSetCookie?.() ?? [];
+  assert.ok(cleared.some((c) => c.startsWith("__Host-scanlatch_session=;") && /Max-Age=0/.test(c)));
+  assert.ok(cleared.some((c) => c.startsWith("__Host-scanlatch_bind=;") && /Max-Age=0/.test(c)));
+  assert.equal((await getApp(app, "/x", cookie)).status, 401, "the logged-out session is revoked");
+});
+
+test("ensureSchema cold-start fast path avoids DDL on schema_version=2 and tolerates duplicate-column races", async () => {
+  const v2 = new MockD1();
+  v2.exec(loadSchema());
+  await ensureSchema(v2);
+  assert.equal(v2.batchCalls, 0, "completed v2 schema needs zero write batches");
+  assert.equal(v2.queryCount, 1, "only the schema_version read is issued");
+
+  const race = new MockD1();
+  race.exec(loadSchema());
+  race.exec("UPDATE __scanlatch_meta SET value = '1' WHERE key = 'schema_version'");
+  const originalPrepare = race.prepare.bind(race);
+  let hidePolicyColumnOnce = true;
+  race.prepare = (sql) => {
+    if (hidePolicyColumnOnce && /PRAGMA table_info\(__scanlatch_grants\)/.test(sql)) {
+      hidePolicyColumnOnce = false;
+      return { all: async () => ({ results: [{ name: "origin" }, { name: "device_id" }] }) };
+    }
+    if (/ALTER TABLE __scanlatch_grants ADD COLUMN policy_id/.test(sql)) {
+      throw new Error("SQLITE_ERROR: duplicate column name: policy_id");
+    }
+    return originalPrepare(sql);
+  };
+  await ensureSchema(race);
+  assert.equal(race.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "2");
+  assert.equal(race.batchCalls, 2);
+});
+
+function armPolicyDeleteAfterFirstRead(app, policyId) {
+  const originalPrepare = app.db.prepare.bind(app.db);
+  let armed = true;
+  app.db.prepare = (sql) => {
+    const stmt = originalPrepare(sql);
+    if (armed && /FROM __scanlatch_policies\s+WHERE origin = \? AND policy_id = \?/.test(sql)) {
+      armed = false;
+      const originalBind = stmt.bind.bind(stmt);
+      stmt.bind = (...params) => {
+        const bound = originalBind(...params);
+        const originalFirst = bound.first.bind(bound);
+        bound.first = async (...args) => {
+          const row = await originalFirst(...args);
+          if (row) {
+            app.db.sqlite.prepare("DELETE FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?").run(ORIGIN, policyId);
+          }
+          return row;
+        };
+        return bound;
+      };
+    }
+    return stmt;
+  };
+  return () => { app.db.prepare = originalPrepare; };
+}
+
+test("adminDecide TOCTOU: template deleted after precheck -> 404 policy_not_found, request stays pending", async () => {
+  const app = setup();
+  await upsertPolicy(app, { policy_id: "p-race", name: "race", allow_paths: ["/a"], deny_paths: [], methods: ["*"] });
+  const member = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, member)).status, 200);
+  armPolicyDeleteAfterFirstRead(app, "p-race");
+  const res = await decide(app, member.deviceId, "approve", "p-race");
+  assert.equal(res.status, 404);
+  assert.equal((await res.json()).error, "policy_not_found");
+  const request = app.db.sqlite.prepare("SELECT status FROM __scanlatch_requests WHERE origin = ? AND device_id = ?").get(ORIGIN, member.deviceId);
+  assert.equal(request.status, "pending");
+  assert.equal(app.db.sqlite.prepare("SELECT 1 AS x FROM __scanlatch_grants WHERE origin = ? AND device_id = ?").get(ORIGIN, member.deviceId), undefined);
+});
+
+test("adminGrantPolicy TOCTOU: template deleted after precheck -> 404 policy_not_found, old template kept", async () => {
+  const app = setup();
+  await upsertPolicy(app, { policy_id: "p1", name: "P1", allow_paths: ["/a"], deny_paths: [], methods: ["*"] });
+  await upsertPolicy(app, { policy_id: "p-race", name: "race", allow_paths: ["/b"], deny_paths: [], methods: ["*"] });
+  const member = await createKeyIdentity(null);
+  const cookie = sessionCookie(await enrollMember(app, member, "p1"));
+  void cookie;
+  armPolicyDeleteAfterFirstRead(app, "p-race");
+  const res = await adminAction(app, {
+    apiPath: "/__scanlatch/admin/grant/policy",
+    action: "admin_grant_policy",
+    extraBody: { target_device_id: member.deviceId, policy_id: "p-race" },
+    payloadFields: { targetDeviceId: member.deviceId, decision: "policy" },
+  });
+  assert.equal(res.status, 404);
+  assert.equal((await res.json()).error, "policy_not_found");
+  const grant = app.db.sqlite.prepare("SELECT policy_id FROM __scanlatch_grants WHERE origin = ? AND device_id = ?").get(ORIGIN, member.deviceId);
+  assert.equal(grant.policy_id, "p1");
+});
+
+test("adminSessionRevoke ignores expired sessions and does not duplicate audit on repeated revoke", async () => {
+  const app = setup();
+  const adminCookie = sessionCookie(await loginAdmin(app));
+  const now = Date.now();
+  app.db.sqlite.prepare(
+    `INSERT INTO __scanlatch_sessions
+      (origin, session_id, role, actor_id, grant_version, admin_keys_hash, expires_at, revoked_at, created_at, client_ip, client_ua, last_seen_at)
+     VALUES (?, 'expired-admin-session', 'admin', ?, 0, 'h', ?, NULL, ?, '1.1.1.1', 'UA', NULL)`,
+  ).run(ORIGIN, admin.kid, now - 1_000, now - 5_000);
+
+  const first = await revokeSession(app, { target_actor_id: admin.kid }, admin.kid, "actor");
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).revoked, 1);
+  assert.equal(
+    app.db.sqlite.prepare("SELECT revoked_at FROM __scanlatch_sessions WHERE origin = ? AND session_id = 'expired-admin-session'").get(ORIGIN).revoked_at,
+    null,
+    "an already-expired session is not counted as revoked",
+  );
+  const auditCount = () => app.db.sqlite.prepare(
+    "SELECT COUNT(*) AS c FROM __scanlatch_audit WHERE origin = ? AND event_type = 'session_revoked'",
+  ).get(ORIGIN).c;
+  assert.equal(Number(auditCount()), 1);
+  const again = await revokeSession(app, { target_actor_id: admin.kid }, admin.kid, "actor");
+  assert.equal(again.status, 404);
+  assert.equal(Number(auditCount()), 1, "second zero-change revoke adds no audit row");
+  assert.equal((await getApp(app, "/x", adminCookie)).status, 401);
 });

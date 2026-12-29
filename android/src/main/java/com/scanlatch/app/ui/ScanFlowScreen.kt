@@ -67,7 +67,6 @@ fun ScanFlowScreen(
     viewModel: MainViewModel,
     activity: FragmentActivity,
     onRescan: () -> Unit,
-    deepLink: Boolean = false,
 ) {
     val colors = LocalScanLatchColors.current
     // Approval and TOFU screens carry live challenge codes: block screenshots/recording.
@@ -104,7 +103,6 @@ fun ScanFlowScreen(
                     state = state,
                     activity = activity,
                     viewModel = viewModel,
-                    deepLink = deepLink,
                 )
                 is ScanUiState.Tofu -> TofuContent(state = state, activity = activity, viewModel = viewModel)
                 is ScanUiState.Pending -> ResultContent(
@@ -186,7 +184,6 @@ private fun ApprovalContent(
     state: ScanUiState.Approval,
     activity: FragmentActivity,
     viewModel: MainViewModel,
-    deepLink: Boolean = false,
 ) {
     val colors = LocalScanLatchColors.current
     val siteName = resolveSiteName(state.origin, state.site, state.probe.siteName)
@@ -233,7 +230,7 @@ private fun ApprovalContent(
         )
         Spacer(Modifier.height(16.dp))
 
-        if (deepLink) {
+        if (state.fromDeepLink) {
             // Deep links are only a payload transport: the site is re-probed and
             // the user must still confirm. Never trust the link itself.
             Card(

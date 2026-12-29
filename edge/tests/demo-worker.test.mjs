@@ -170,3 +170,12 @@ test("ensureSchema (edge/src/db.js) is idempotent and matches the SQL migration 
     1,
   );
 });
+
+test("demo bundle fails invalid config before touching D1 (no outer ensureSchema wrapper)", async () => {
+  const env = demoEnv({ SCANLATCH_ORIGIN: "not-a-valid-origin" });
+  const res = await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("X-ScanLatch-Config-Error"), "invalid_origin_config");
+  assert.equal(env.SCANLATCH_DB.batchCalls, 0);
+  assert.equal(env.SCANLATCH_DB.queryCount, 0);
+});

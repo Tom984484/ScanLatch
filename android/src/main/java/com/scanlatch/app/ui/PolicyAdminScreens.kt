@@ -118,7 +118,7 @@ internal fun splitPathInput(text: String): List<String> =
 internal fun splitMethodInput(text: String): List<String> {
     val raw = text.trim()
     if (raw.isEmpty() || raw == "*") return listOf("*")
-    return raw.split(',', '，', ' ').map { it.trim().uppercase() }.filter { it.isNotEmpty() }.distinct()
+    return raw.split(',', '，', ' ').map { it.trim().uppercase(Locale.ROOT) }.filter { it.isNotEmpty() }.distinct()
 }
 
 private fun nowText(ts: Long): String =
@@ -363,7 +363,7 @@ fun PolicyEditorDialog(
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = policyId,
-                    onValueChange = { if (!editing) policyId = it.filter { c -> c.isLetterOrDigit() || c == '_' || c == '-' }.lowercase() },
+                    onValueChange = { if (!editing) policyId = it.filter { c -> c.isLetterOrDigit() || c == '_' || c == '-' }.lowercase(Locale.ROOT) },
                     enabled = !editing,
                     label = { Text("模板 ID") },
                     placeholder = { Text("例如 team-readonly") },

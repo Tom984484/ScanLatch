@@ -13,12 +13,11 @@
  *   SCANLATCH_MODE            single（默认）| multi
  *   SCANLATCH_PUBLIC_PATHS    GET:/health（可选，验证白名单放行）
  *
- * 首次请求时 ensureSchema() 会在 D1 上幂等建表（每个 isolate 仅执行一次），
+ * 首次请求时 dispatch() 会在配置校验成功后用 ensureSchema() 幂等建表，
  * 因此不需要提前跑 wrangler d1 migrations apply。
  */
 
 import { withScanLatch } from "../../src/index.js";
-import { ensureSchema } from "../../src/db.js";
 
 const DEMO_NAME = "ScanLatch Demo Site";
 const DEMO_VERSION = "1.0.0";
@@ -285,25 +284,5 @@ async function siteHandler(request, env) {
 const gatedFetch = withScanLatch(siteHandler);
 
 export default {
-  async fetch(request, env, ctx) {
-    if (env && env.SCANLATCH_DB) {
-      try {
-        await ensureSchema(env.SCANLATCH_DB);
-      } catch (error) {
-        // Fail-Closed: a schema that could not be migrated to v2 must never
-        // serve requests with a missing policy_id / last_seen_at column.
-        const code = error && error.code ? String(error.code) : "schema_migration_failed";
-        return new Response(JSON.stringify({ error: code }), {
-          status: 503,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-            "x-scanlatch-config-error": code,
-          },
-        });
-      }
-    }
-    return gatedFetch(request, env, ctx);
-  },
+  fetch: gatedFetch,
 };

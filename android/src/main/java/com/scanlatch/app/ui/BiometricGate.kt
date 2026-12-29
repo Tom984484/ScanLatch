@@ -300,6 +300,14 @@ object BiometricGate {
             onError("页面已关闭，请重试")
             return
         }
+        // Build PromptInfo before acquiring the ActiveSystemPrompt handle so a
+        // builder exception cannot leak the lock count.
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButtonText("取消")
+            .build()
         val handle = ActiveSystemPrompt.acquire()
         val settled = AtomicBoolean(false)
         val destroyObserver = LifecycleEventObserver { _, event ->
@@ -340,12 +348,6 @@ object BiometricGate {
                 }
             },
         )
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
-            .setSubtitle(subtitle)
-            .setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("取消")
-            .build()
         try {
             prompt.authenticate(info, cryptoObject)
         } catch (_: Exception) {
