@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderScannerPage } from "../src/ui.js";
-import { MARK_SVG } from "../src/brand.js";
+import { FAVICON_DATA_URI, FAVICON_SVG, MARK_VIEWBOX } from "../src/brand.js";
 import { onRequest } from "../src/index.js";
 import { MockD1 } from "./helpers/mock-d1.mjs";
 import {
@@ -20,7 +20,8 @@ test("scanner page is self-contained and the embedded QR encoder produces a real
   const linkTags = html.match(/<link\b[^>]*>/gi) ?? [];
   assert.equal(linkTags.length, 1, "the inline brand favicon is the only <link>");
   assert.ok(linkTags[0].startsWith('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,'));
-  assert.ok(!/(?:src|href)\s*=\s*["']https?:\/\//i.test(html));
+  // Only resource-loading attributes count as external dependencies; the footer's static <a href> links are navigation, not loads.
+  assert.ok(!/<(?:script|link|img|iframe|source|video|audio|embed|object|track)\b[^>]*\b(?:src|href)\s*=\s*["']https?:\/\//i.test(html));
   assert.ok(!/@import\b/i.test(html));
   assert.ok(!/url\(\s*["']?https?:/i.test(html));
   assert.ok(html.includes('var ORIGIN = "https://panel.example.com";'));
@@ -129,16 +130,49 @@ test("scanner page countdown is calibrated against serverNow (clockOffset)", () 
   assert.ok(page.includes("clockOffset"));
 });
 
-test("scanner page embeds the inline SVG brand favicon as a data URI (no external request)", () => {
+test("scanner page embeds a self-contained inline SVG brand favicon (data URI, no external request)", () => {
   const html = renderScannerPage({ origin: ORIGIN, next: "/dashboard" });
   const match = /<link rel="icon" type="image\/svg\+xml" href="(data:image\/svg\+xml,[^"]+)">/.exec(html);
   assert.ok(match, "inline favicon link is present in <head>");
+  assert.equal(match[1], FAVICON_DATA_URI, "the favicon is the exported FAVICON_DATA_URI");
   assert.ok(match[1].startsWith("data:image/svg+xml,%3Csvg"), "favicon is an encoded inline SVG");
   const svg = decodeURIComponent(match[1].slice("data:image/svg+xml,".length));
-  assert.equal(svg, MARK_SVG, "the favicon is exactly the brand MARK_SVG");
+  assert.equal(svg, FAVICON_SVG, "the favicon is exactly the exported FAVICON_SVG");
+  assert.ok(svg.includes('xmlns="http://www.w3.org/2000/svg"'), "favicon declares its own SVG namespace");
+  assert.ok(
+    svg.includes(`viewBox="${MARK_VIEWBOX.x} ${MARK_VIEWBOX.y} ${MARK_VIEWBOX.size} ${MARK_VIEWBOX.size}"`),
+    "favicon keeps the square brand viewBox",
+  );
+  // Self-contained colours: literal hex fills on every path; no page CSS classes / vars.
+  const fills = [...svg.matchAll(/fill="(#[0-9a-fA-F]{3,8})"/g)].map((m) => m[1].toUpperCase());
+  assert.ok(fills.length >= 9, "every favicon path carries a literal hex fill");
+  for (const hex of ["#0198FC", "#0157F7", "#0B3FC4", "#FFFFFF"]) {
+    assert.ok(fills.includes(hex), `favicon bakes in the brand fill ${hex}`);
+  }
+  assert.ok(!/class="sl-/.test(svg), "favicon does not depend on page-level .sl-* classes");
+  assert.ok(!/var\(--/.test(svg), "favicon does not depend on CSS custom properties");
   assert.ok(html.indexOf(match[0]) < html.indexOf("</head>"), "link lives inside <head>");
-  assert.ok(!html.includes('href="https://') && !html.includes("href='https://"), "no external favicon URL");
   assert.ok(!html.includes("favicon.ico"), "the page does not touch the site's /favicon.ico route");
+});
+
+test("scanner page footer links to the client download and the GitHub repository", () => {
+  const html = renderScannerPage({ origin: ORIGIN });
+  const footer = /<footer class="gfoot">([\s\S]*?)<\/footer>/.exec(html);
+  assert.ok(footer, "footer exists under the gate card");
+  assert.ok(html.indexOf("</main>") < html.indexOf('<footer class="gfoot">'), "footer sits below the card");
+  assert.equal(footer[1].match(/<a\b/g)?.length, 2, "exactly two links");
+  assert.ok(
+    footer[1].includes(
+      '<a href="https://github.com/Tom984484/ScanLatch/releases" target="_blank" rel="noopener noreferrer">下载客户端</a>',
+    ),
+  );
+  assert.ok(
+    footer[1].includes(
+      '<a href="https://github.com/Tom984484/ScanLatch" target="_blank" rel="noopener noreferrer">GitHub</a>',
+    ),
+  );
+  assert.ok(footer[1].includes("</a> · <a"), "the two links are separated by ·");
+  assert.equal(footer[1].replace(/<[^>]+>/g, "").trim(), "下载客户端 · GitHub", "no extra footer text");
 });
 
 test("Pages onRequest(context): forwards authenticated context.next(request), serves scanner page when unauthenticated", async () => {

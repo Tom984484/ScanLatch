@@ -92,7 +92,7 @@ export async function buildWorkerMerger() {
 
   const replacements = [
     ["%%BRAND_SVG%%", brand.MARK_SVG],
-    ["%%FAVICON_SVG%%", encodeURIComponent(brand.MARK_SVG)],
+    ["%%FAVICON_DATA_URI%%", brand.FAVICON_DATA_URI],
     ["%%ACORN%%", acornSource],
     ["%%CORE%%", coreSource],
     ["%%SNIPPET_JSON%%", jsonForInlineScript(snippet)],

@@ -151,6 +151,12 @@ const crop = {
 const markSvgPaths = MARK.map((p) => `<path class="${p.cls}" d="${p.d}"/>`).join("");
 const MARK_SVG = `<svg class="brandlogo" viewBox="${crop.x} ${crop.y} ${crop.size} ${crop.size}" role="img" aria-label="ScanLatch">${markSvgPaths}</svg>`;
 
+// Favicon: fully self-contained — its own xmlns/viewBox and literal brand hex
+// fills (the page's .sl-* classes / CSS variables do not exist inside a browser
+// tab icon). Uses the white-plate palette so the blue/cyan shield and white
+// padlock stay legible on both light and dark tab bars.
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${crop.x} ${crop.y} ${crop.size} ${crop.size}">${MARK.map((p) => `<path fill="${p.canvas}"${p.evenOdd ? ' fill-rule="evenodd"' : ""} d="${p.d}"/>`).join("")}</svg>`;
+
 const MARK_PATHS = MARK.map((p) => ({
   cls: p.cls,
   fill: p.canvas,
@@ -179,6 +185,12 @@ export const MARK_PATHS = Object.freeze(${JSON.stringify(MARK_PATHS, null, 2)}.m
 
 /** Inline SVG mark (colours come from the page CSS variables via the sl-* classes). */
 export const MARK_SVG = ${JSON.stringify(MARK_SVG)};
+
+/** Fully self-contained favicon SVG: own xmlns + square viewBox + literal brand hex fills. */
+export const FAVICON_SVG = ${JSON.stringify(FAVICON_SVG)};
+
+/** data: URI for <link rel="icon"> — equal to "data:image/svg+xml," + encodeURIComponent(FAVICON_SVG). */
+export const FAVICON_DATA_URI = "data:image/svg+xml," + encodeURIComponent(FAVICON_SVG);
 `;
 
 const BRAND_JS = resolve(ROOT, "edge/src/brand.js");
@@ -268,7 +280,7 @@ writeFileSync(resolve(RES_DRAWABLE, "ic_brand_mark.xml"), brandMark, "utf8");
 /* --------------------------------- report --------------------------------- */
 
 console.log(`brand mark: ${MARK.length} paths, crop ${crop.x} ${crop.y} ${crop.size} ${crop.size}`);
-console.log(`wrote ${relative(ROOT, BRAND_JS).split("\\").join("/")} (${MARK_SVG.length} B inline svg)`);
+console.log(`wrote ${relative(ROOT, BRAND_JS).split("\\").join("/")} (${MARK_SVG.length} B inline svg, ${FAVICON_SVG.length} B favicon svg)`);
 console.log(`wrote android/src/main/res/drawable/{ic_launcher_foreground,ic_launcher_monochrome,ic_brand_mark}.xml`);
 console.log(`  launcher: scale=${fgScale} translate=(${fgTx}, ${fgTy})`);
 console.log(`  brand:    scale=${markScale} translate=(${markTx}, ${markTy})`);

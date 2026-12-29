@@ -110,7 +110,11 @@ test("unauthenticated split: GET+HTML gets zero-external-link scanner page witho
   assert.equal(linkTags.length, 1, "only the inline favicon link is allowed");
   assert.match(linkTags[0], /^<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
   assert.ok(!linkTags.some((tag) => /https?:\/\//i.test(tag)), "no external stylesheets/fonts");
-  assert.ok(!/(?:src|href)\s*=\s*["']https?:\/\//i.test(html), "no external asset/link URLs");
+  // Resource loads only — the footer's static <a href> links are navigation, not external assets.
+  assert.ok(
+    !/<(?:script|link|img|iframe|source|video|audio|embed|object|track)\b[^>]*\b(?:src|href)\s*=\s*["']https?:\/\//i.test(html),
+    "no external asset-loading URLs",
+  );
   assert.ok(!/@import\b/i.test(html));
   assert.ok(!/url\(\s*["']?https?:/i.test(html));
   assert.ok(!html.includes("__ORIGIN_JSON__") && !html.includes("__NEXT_JSON__"));

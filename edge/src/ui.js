@@ -3,14 +3,7 @@
  * QR encoder are all embedded. The page only talks to same-origin /__scanlatch/*.
  */
 
-import { MARK_PATHS, MARK_SVG, MARK_VIEWBOX } from "./brand.js";
-
-/**
- * Inline brand favicon: the mark as an encoded SVG data URI, embedded in the
- * scanner page only. The gate never intercepts or rewrites /favicon.ico, so the
- * protected site's own icon is untouched once the browser is let through.
- */
-const FAVICON_HREF = `data:image/svg+xml,${encodeURIComponent(MARK_SVG)}`;
+import { FAVICON_DATA_URI, MARK_PATHS, MARK_SVG, MARK_VIEWBOX } from "./brand.js";
 
 function scriptJson(value) {
   return JSON.stringify(value)
@@ -29,7 +22,7 @@ const HTML_HEAD = `<!doctype html>
 <meta name="color-scheme" content="dark light">
 <meta name="robots" content="noindex,nofollow">
 <title>扫闩 ScanLatch · 安全门禁</title>
-<link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
+<link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
 <style>
 :root{
   --bg:#050b18;--bg2:#081226;--card:#0b1730;--card2:#0f1f3d;--border:#1e3760;
@@ -90,6 +83,9 @@ button:disabled{opacity:.55;cursor:default}
 .btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
 .btn-ghost:hover{color:var(--text)}
 .center{text-align:center}
+.gfoot{margin:14px 0 2px;text-align:center;font-size:12px;line-height:1.6;color:var(--muted);opacity:.78}
+.gfoot a{color:inherit;text-decoration:none}
+.gfoot a:hover{color:var(--text);text-decoration:underline}
 .bigicon{width:64px;height:64px;border-radius:20px;display:inline-flex;align-items:center;justify-content:center;margin:6px auto 14px;font-size:30px;font-weight:800}
 .bigicon.ok{background:var(--soft);color:var(--accent-strong);border:1px solid var(--border)}
 .bigicon.warn{background:var(--danger-soft);color:var(--danger);border:1px solid rgba(255,143,163,.3)}
@@ -138,6 +134,7 @@ button:disabled{opacity:.55;cursor:default}
       <div class="actions"><button id="btn-retry" class="btn-primary" type="button">重新获取二维码</button></div>
     </section>
   </main>
+  <footer class="gfoot"><a href="https://github.com/Tom984484/ScanLatch/releases" target="_blank" rel="noopener noreferrer">下载客户端</a> · <a href="https://github.com/Tom984484/ScanLatch" target="_blank" rel="noopener noreferrer">GitHub</a></footer>
 </div>
 <script>
 /*
