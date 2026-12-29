@@ -35,6 +35,7 @@ class PolicyPathRulesTest {
             "/a%ZZb",
             "/%FF",
             "/%C3%28",
+            "/%４１",
             "/a\nb",
             "/" + "a".repeat(2048),
         )) {

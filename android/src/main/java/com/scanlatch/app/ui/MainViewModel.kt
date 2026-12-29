@@ -26,10 +26,12 @@ import com.scanlatch.app.data.SiteStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 data class KeyIdentity(
     val alias: String,
@@ -153,6 +155,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var scanJob: Job? = null
 
+    /**
+     * Monotonic scan generation. api.probe() is a blocking call, so cancel()
+     * alone cannot stop an old probe from writing its result: every write path
+     * compares its captured sequence against this value first.
+     */
+    private val scanSeq = AtomicLong(0L)
+
     fun requestScanner() {
         scannerRequest.value = scannerRequest.value + 1
     }
@@ -212,6 +221,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearScan() {
+        scanSeq.incrementAndGet()
         scanJob?.cancel()
         scanJob = null
         scanState.value = ScanUiState.Idle
@@ -825,11 +835,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 biometricSubtitle("保存权限模板", resolveSiteName(origin, site)),
             )
             api.adminPolicyUpsert(origin, signer, kid, policyId, name, description, allowPaths, denyPaths, methods)
-            try {
-                val items = api.adminPolicyList(origin, signer, kid)
-                policyState.value = policyState.value + (origin to PolicyUiState(items = items))
-            } catch (_: Exception) {
-                // The upsert succeeded; a failed list refresh must not keep the editor open.
+            // Optimistically apply the saved template so hardware-bound keys
+            // do not need a second BiometricPrompt just to re-read the list.
+            val now = api.calibratedNow(origin)
+            val current = policyState.value[origin]
+            val old = current?.items?.firstOrNull { it.policyId == policyId }
+            val saved = PolicyTemplate(
+                policyId = policyId,
+                name = name,
+                description = description,
+                allowPaths = allowPaths,
+                denyPaths = denyPaths,
+                methods = methods,
+                activeGrants = old?.activeGrants ?: 0,
+                createdAt = old?.createdAt ?: now,
+                updatedAt = now,
+            )
+            val optimistic = if (old == null) {
+                (current?.items ?: emptyList()) + saved
+            } else {
+                (current?.items ?: emptyList()).map { if (it.policyId == policyId) saved else it }
+            }
+            policyState.value = policyState.value + (
+                origin to (current ?: PolicyUiState()).copy(items = optimistic, loading = false, error = null)
+                )
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    val items = api.adminPolicyList(origin, signer, kid)
+                    policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+                } catch (_: Exception) {
+                    // The upsert succeeded; a failed list refresh must not keep the editor open.
+                }
             }
             notice.value = "权限模板已保存"
             null
@@ -1056,6 +1092,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun handleScan(raw: String, fromDeepLink: Boolean = false) {
+        scanSeq.incrementAndGet()
         scanJob?.cancel()
         scanJob = null
         val qr = parseQrPayload(raw)
@@ -1065,6 +1102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         scanState.value = ScanUiState.Loading(qr.origin)
         scanJob = viewModelScope.launch(Dispatchers.IO) {
+            val mySeq = scanSeq.incrementAndGet()
             val local = sites.value.firstOrNull { it.origin == qr.origin }
             try {
                 val identity = if (local != null) {
@@ -1074,6 +1112,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val adminKid = if (local?.role == SiteRole.ADMIN) local.kid else null
                 val probe = api.probe(qr.origin, qr.sid, identity.spkiB64, adminKid)
+                // A blocking probe cannot be interrupted by cancel(): after it
+                // returns, refuse to write unless this scan is still the newest.
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 // The site response must echo exactly what the QR encoded.
                 if (probe.origin != qr.origin || probe.verifyCode != qr.code) {
                     scanState.value = ScanUiState.Error(
@@ -1141,16 +1183,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DeviceKeyException) {
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 val role = sites.value.firstOrNull { it.origin == qr.origin }?.role ?: SiteRole.MEMBER
                 reportKeyProblem(qr.origin, role, e)
                 scanState.value = ScanUiState.Idle
             } catch (e: ApiException) {
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 scanState.value = if (e.code == "challenge_expired") {
                     ScanUiState.Error("二维码已失效", mapApiError(e))
                 } else {
                     ScanUiState.Error("扫码确认失败", mapApiError(e))
                 }
             } catch (_: Exception) {
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 scanState.value = ScanUiState.Error("扫码失败", "请稍后重试。")
             }
         }

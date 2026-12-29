@@ -181,29 +181,29 @@ object BiometricGate {
                 runCatching { activity.lifecycle.removeObserver(destroyObserver) }
             }
         }
-        val prompt = BiometricPrompt(
-            activity,
-            ContextCompat.getMainExecutor(activity),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    super.onAuthenticationSucceeded(result)
-                    settle()
-                    if (!activity.isFinishing && !activity.isDestroyed) onSuccess()
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    super.onAuthenticationError(errorCode, errString)
-                    settle()
-                    when (errorCode) {
-                        BiometricPrompt.ERROR_USER_CANCELED,
-                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
-                        BiometricPrompt.ERROR_CANCELED -> onError("已取消身份验证")
-                        else -> onError(errString.toString().ifBlank { "身份验证失败，请重试" })
-                    }
-                }
-            },
-        )
         try {
+            val prompt = BiometricPrompt(
+                activity,
+                ContextCompat.getMainExecutor(activity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        settle()
+                        if (!activity.isFinishing && !activity.isDestroyed) onSuccess()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        settle()
+                        when (errorCode) {
+                            BiometricPrompt.ERROR_USER_CANCELED,
+                            BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                            BiometricPrompt.ERROR_CANCELED -> onError("已取消身份验证")
+                            else -> onError(errString.toString().ifBlank { "身份验证失败，请重试" })
+                        }
+                    }
+                },
+            )
             prompt.authenticate(info)
         } catch (_: Exception) {
             settle()
@@ -322,33 +322,33 @@ object BiometricGate {
                 runCatching { activity.lifecycle.removeObserver(destroyObserver) }
             }
         }
-        val prompt = BiometricPrompt(
-            activity,
-            ContextCompat.getMainExecutor(activity),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    super.onAuthenticationSucceeded(result)
-                    settle()
-                    if (!activity.isFinishing && !activity.isDestroyed) {
-                        onSuccess(result.cryptoObject)
-                    } else {
-                        onError("页面已关闭，请重试")
-                    }
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    super.onAuthenticationError(errorCode, errString)
-                    settle()
-                    when (errorCode) {
-                        BiometricPrompt.ERROR_USER_CANCELED,
-                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
-                        BiometricPrompt.ERROR_CANCELED -> onError("已取消身份验证")
-                        else -> onError(errString.toString().ifBlank { "身份验证失败，请重试" })
-                    }
-                }
-            },
-        )
         try {
+            val prompt = BiometricPrompt(
+                activity,
+                ContextCompat.getMainExecutor(activity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        settle()
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            onSuccess(result.cryptoObject)
+                        } else {
+                            onError("页面已关闭，请重试")
+                        }
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        settle()
+                        when (errorCode) {
+                            BiometricPrompt.ERROR_USER_CANCELED,
+                            BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                            BiometricPrompt.ERROR_CANCELED -> onError("已取消身份验证")
+                            else -> onError(errString.toString().ifBlank { "身份验证失败，请重试" })
+                        }
+                    }
+                },
+            )
             prompt.authenticate(info, cryptoObject)
         } catch (_: Exception) {
             settle()

@@ -1184,7 +1184,8 @@ private fun AdminSiteScreen(
     }
 
     fun ensurePolicyTemplatesLoaded() {
-        if (viewModel.policyState.value[origin] == null) viewModel.loadPolicies(origin)
+        val s = viewModel.policyState.value[origin]
+        if (s == null || (s.error != null && !s.loading)) viewModel.loadPolicies(origin)
     }
 
     // While a secondary panel/dialog is open, back closes it first (the root
@@ -1243,10 +1244,10 @@ private fun AdminSiteScreen(
     }
     val tabKey = tabs[safeTab]
     val hasAdminData = data != null
-    // Wait for admin_list before the tab-driven reads, otherwise the first
-    // frame fires a second BiometricPrompt alongside loadAdminData.
-    LaunchedEffect(tabKey, origin, hasAdminData) {
-        if (hasAdminData) {
+    // Wait for admin_list (and its in-flight load) before the tab-driven reads,
+    // otherwise a cache-hit first frame fires a second BiometricPrompt.
+    LaunchedEffect(tabKey, origin, hasAdminData, loading) {
+        if (hasAdminData && !loading) {
             when (tabKey) {
                 "权限模板" -> viewModel.loadPolicies(origin)
                 "在线会话" -> viewModel.loadSessions(origin)
@@ -1255,7 +1256,13 @@ private fun AdminSiteScreen(
         }
     }
     val refreshCurrentTab: () -> Unit = {
-        viewModel.loadAdminData(origin)
+        val tabHasOwnApi = tabKey == "权限模板" || tabKey == "在线会话" || tabKey == "审计"
+        // Hardware-bound admin keys pop a BiometricPrompt per signed call, so a
+        // self-refreshing tab only reloads its own endpoint. Legacy keys keep
+        // the original both-endpoints refresh.
+        if (!tabHasOwnApi || !viewModel.isHardwareBiometricBound(origin)) {
+            viewModel.loadAdminData(origin)
+        }
         when (tabKey) {
             "权限模板" -> viewModel.loadPolicies(origin)
             "在线会话" -> viewModel.loadSessions(origin)

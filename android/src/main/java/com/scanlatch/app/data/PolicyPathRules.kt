@@ -70,8 +70,8 @@ object PolicyPathRules {
         while (i < value.length) {
             if (value[i] == '%') {
                 if (i + 2 >= value.length) return null
-                val hi = Character.digit(value[i + 1], 16)
-                val lo = Character.digit(value[i + 2], 16)
+                val hi = asciiHexDigit(value[i + 1])
+                val lo = asciiHexDigit(value[i + 2])
                 if (hi < 0 || lo < 0) return null
                 bytes.write(hi * 16 + lo)
                 i += 3
@@ -90,5 +90,13 @@ object PolicyPathRules {
         } catch (_: CharacterCodingException) {
             null
         }
+    }
+
+    /** ASCII-only hex digit, so full-width lookalikes such as `４１` are rejected. */
+    private fun asciiHexDigit(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> -1
     }
 }

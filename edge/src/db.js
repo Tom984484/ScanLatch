@@ -382,12 +382,9 @@ export function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_sessions
-           WHERE origin = ? AND session_id = ? AND revoked_at = ?
-         )`,
+         WHERE changes() = 1`,
         origin, params.actorId, params.sessionId, JSON.stringify({ reason: "logout" }),
-        params.clientIp, params.now, origin, params.sessionId, params.now,
+        params.clientIp, params.now,
       );
       return batch([s1, s2]);
     },
@@ -727,12 +724,8 @@ export function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_grants
-           WHERE origin = ? AND device_id = ? AND status = 'active' AND updated_at = ?
-         )`,
+         WHERE changes() = 1`,
         origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        origin, params.targetDeviceId, params.now,
       );
       const s3 = stmt(
         db,

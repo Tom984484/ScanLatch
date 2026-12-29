@@ -29,6 +29,7 @@ import {
   validatePolicyPaths,
   validPolicyId,
 } from "../src/path-policy.js";
+import { acceptsHtml } from "../src/origin.js";
 import { auditCategoryPredicate } from "../src/protocol.js";
 
 const admin = await createKeyIdentity("admin-v2");
@@ -1304,4 +1305,65 @@ test("adminSessionRevoke ignores expired sessions and does not duplicate audit o
   assert.equal(again.status, 404);
   assert.equal(Number(auditCount()), 1, "second zero-change revoke adds no audit row");
   assert.equal((await getApp(app, "/x", adminCookie)).status, 401);
+});
+
+test("same-millisecond writes: changes()=1 records one session_revoked and no false grant_decided audit", async () => {
+  const app = setup();
+  void sessionCookie(await loginAdmin(app));
+  const fixed = Date.now() + 1_000;
+  __setNowProviderForTests(() => fixed);
+
+  const [a, b] = await Promise.all([
+    revokeSession(app, { target_actor_id: admin.kid }, admin.kid, "actor"),
+    revokeSession(app, { target_actor_id: admin.kid }, admin.kid, "actor"),
+  ]);
+  assert.deepEqual([a.status, b.status].sort((x, y) => x - y), [200, 404]);
+  const countAudit = (type, targetId) => Number(app.db.sqlite.prepare(
+    "SELECT COUNT(*) AS c FROM __scanlatch_audit WHERE origin = ? AND event_type = ? AND target_id = ?",
+  ).get(ORIGIN, type, targetId).c);
+  assert.equal(countAudit("session_revoked", admin.kid), 1, "same-ms concurrent revoke records one audit");
+
+  await upsertPolicy(app, { policy_id: "p1", name: "P1", allow_paths: ["/a"], deny_paths: [], methods: ["*"] });
+  await upsertPolicy(app, { policy_id: "p2", name: "P2", allow_paths: ["/b"], deny_paths: [], methods: ["*"] });
+  const member = await createKeyIdentity(null);
+  await enrollMember(app, member, "p1");
+
+  const grantPolicy = (policyId) => adminAction(app, {
+    apiPath: "/__scanlatch/admin/grant/policy",
+    action: "admin_grant_policy",
+    extraBody: { target_device_id: member.deviceId, policy_id: policyId },
+    payloadFields: { targetDeviceId: member.deviceId, decision: "policy" },
+  });
+
+  assert.equal((await grantPolicy("p2")).status, 200);
+  const afterSuccess = countAudit("grant_decided", member.deviceId);
+  assert.equal(afterSuccess, 2, "approve + template switch each audit once");
+
+  // p1 is deleted right after the existence precheck passes: the guarded
+  // UPDATE writes 0 rows although the grant's updated_at still equals `fixed`.
+  armPolicyDeleteAfterFirstRead(app, "p1");
+  const zero = await grantPolicy("p1");
+  assert.equal(zero.status, 404);
+  assert.equal(
+    countAudit("grant_decided", member.deviceId),
+    afterSuccess,
+    "a zero-row same-ms write adds no grant_decided audit",
+  );
+
+  __setNowProviderForTests(null);
+});
+
+test("acceptsHtml honours q weights: text/html must be acceptable and not rank below application/json", () => {
+  assert.equal(acceptsHtml("text/html"), true);
+  assert.equal(acceptsHtml("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"), true);
+  assert.equal(acceptsHtml("text/html;q=0.9, application/json;q=0.8"), true);
+  assert.equal(acceptsHtml("text/html;q=0.8, application/json;q=0.8"), true);
+  assert.equal(acceptsHtml("text/html;q=0.5, application/json;q=0.9"), false);
+  assert.equal(acceptsHtml("application/json, text/html;q=0.1"), false);
+  assert.equal(acceptsHtml("application/json"), false);
+  assert.equal(acceptsHtml("text/html;q=0"), false);
+  assert.equal(acceptsHtml("text/html;q=0.000"), false);
+  assert.equal(acceptsHtml("text/html;q=not-a-number"), false);
+  assert.equal(acceptsHtml("text/html;q=1.5"), false);
+  assert.equal(acceptsHtml(undefined), false);
 });

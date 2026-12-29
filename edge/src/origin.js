@@ -171,12 +171,32 @@ export function sanitizeNext(next, origin) {
   return out;
 }
 
+/**
+ * True when the client prefers an HTML response over JSON. A text/html entry
+ * needs a valid q > 0 (missing q defaults to 1; an invalid or <= 0 weight is
+ * not acceptable) and must not rank below application/json.
+ */
 export function acceptsHtml(acceptHeader) {
   if (typeof acceptHeader !== "string") return false;
-  return acceptHeader.toLowerCase().split(",").some((part) => {
-    const media = part.split(";")[0].trim();
-    return media === "text/html";
-  });
+  let htmlQ = 0;
+  let jsonQ = 0;
+  for (const part of acceptHeader.split(",")) {
+    const segments = part.split(";");
+    const media = segments[0].trim().toLowerCase();
+    if (media !== "text/html" && media !== "application/json") continue;
+    let q = 1;
+    for (const param of segments.slice(1)) {
+      const eq = param.indexOf("=");
+      if (eq < 0) continue;
+      if (param.slice(0, eq).trim().toLowerCase() !== "q") continue;
+      const value = Number(param.slice(eq + 1).trim());
+      q = Number.isFinite(value) && value > 0 && value <= 1 ? value : 0;
+      break;
+    }
+    if (media === "text/html") htmlQ = Math.max(htmlQ, q);
+    else jsonQ = Math.max(jsonQ, q);
+  }
+  return htmlQ > 0 && htmlQ >= jsonQ;
 }
 
 export function isUpgradeRequest(request) {
