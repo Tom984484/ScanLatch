@@ -390,7 +390,8 @@ export function createRepository(rawDb, origin) {
              EXISTS (SELECT 1 FROM __scanlatch_requests r
                      WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending')
              OR EXISTS (SELECT 1 FROM __scanlatch_grants g
-                        WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active')
+                        WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'
+                          AND (g.expires_at IS NULL OR g.expires_at > ?))
              OR (SELECT COUNT(*) FROM __scanlatch_requests q
                  WHERE q.origin = ? AND q.status = 'pending') < ?
            )
@@ -404,7 +405,8 @@ export function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN excluded.remark
              ELSE __scanlatch_requests.remark
            END,
@@ -414,7 +416,8 @@ export function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN 'pending'
              ELSE __scanlatch_requests.status
            END,
@@ -424,7 +427,8 @@ export function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN NULL
              ELSE __scanlatch_requests.decided_by_kid
            END,
@@ -434,16 +438,19 @@ export function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN excluded.updated_at
              ELSE __scanlatch_requests.updated_at
-           END`,
+           END,
+           client_ip = excluded.client_ip`,
         origin, params.deviceId, params.devicePubkey, params.fingerprint, params.remark,
         params.clientIp, params.now, params.now,
         origin, params.clientIp, params.rateSince, params.maxApplies,
         origin, params.deviceId,
-        origin, params.deviceId,
+        origin, params.deviceId, params.now,
         origin, params.maxPending,
+        params.now, params.now, params.now, params.now,
       );
       // Rate-limit ledger: only recorded when the conditional INSERT above
       // actually admitted this application (same guard as the audit row), so a
@@ -720,6 +727,15 @@ export function createRepository(rawDb, origin) {
          WHERE origin = ? AND status IN ('pending', 'approved')`,
         params.now, origin,
       );
+      // Close every unconsumed challenge too: an already approved (but not yet
+      // polled) challenge would otherwise still mint a brand-new session.
+      const sChallenges = stmt(
+        db,
+        `UPDATE __scanlatch_challenges
+         SET status = 'denied'
+         WHERE origin = ? AND status IN ('pending', 'approved')`,
+        origin,
+      );
       const sSessions = stmt(
         db,
         `UPDATE __scanlatch_sessions
@@ -741,7 +757,7 @@ export function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([sGrants, sRequests, sSessions, sAudit, sNonce]);
+      return batch([sGrants, sRequests, sChallenges, sSessions, sAudit, sNonce]);
     },
 
     /**

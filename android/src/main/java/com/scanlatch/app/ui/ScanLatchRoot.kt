@@ -145,6 +145,9 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
     var locked by rememberSaveable { mutableStateOf(true) }
     var unlocking by remember { mutableStateOf(false) }
     var autoPromptBlocked by remember { mutableStateOf(false) }
+    // The one-time SCANLATCH_SESSION_SECRET stays in memory while the lock screen
+    // is shown: keep FLAG_SECURE on at the root, not only while the panel composes.
+    SecureScreenFlag(setup != null)
 
     val requestUnlock: () -> Unit = {
         if (!unlocking) {
@@ -177,8 +180,11 @@ fun ScanLatchRoot(viewModel: MainViewModel, activity: FragmentActivity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
-                    // BiometricPrompt's own system UI may fire ON_STOP while a prompt is in flight.
-                    if (!unlocking) {
+                    // BiometricPrompt / camera permission / keyguard confirm all fire
+                    // ON_STOP while their system dialog is on screen. Only a real
+                    // background stop (or a rotation that is recreating the activity)
+                    // locks the app.
+                    if (!unlocking && !ActiveSystemPrompt.isActive && !activity.isChangingConfigurations) {
                         locked = true
                         autoPromptBlocked = false
                     }
@@ -827,8 +833,6 @@ private fun SetupPanelScreen(setup: AdminSetup, onDone: () -> Unit) {
     var confirmExit by remember { mutableStateOf(false) }
     // System back asks for the same one-time-secret confirmation as the top-bar back arrow.
     BackHandler { confirmExit = true }
-    // One-time SCANLATCH_SESSION_SECRET is on screen: block screenshots and screen recording.
-    SecureScreenFlag(true)
     Scaffold(
         containerColor = colors.background,
         topBar = {
@@ -1268,7 +1272,7 @@ private fun AdminSiteScreen(
 
                     tab == 1 -> GrantsTab(
                         data = data,
-                        now = viewModel.calibratedNow(),
+                        now = viewModel.calibratedNow(origin),
                         onRenew = { renewTarget = it },
                         onRevoke = { revokeTarget = it },
                     )

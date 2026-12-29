@@ -248,6 +248,106 @@ test("export default function foo() keeps the declaration (hoisting) and wraps b
   assert.equal(merger.strip(anonResult.code).code, anon);
 });
 
+test("anonymous export default function gets a trailing semicolon so ASI never eats the next statement", () => {
+  // Without the ";" this becomes const x = function(){}<newline>(function(){})()
+  // i.e. an immediate call of the worker entry instead of a separate statement.
+  const iifeNext = "export default async function (request) { return new Response(\"a\"); }\n(function(){})();";
+  const merged = mergeOk(iifeNext);
+  assert.equal(merged.form, "expression");
+  assert.ok(
+    merged.code.includes("const __scanlatch_upstream__ = async function (request) { return new Response(\"a\"); };"),
+    "the const binding is terminated by an explicit semicolon",
+  );
+  const body = parse(merged.code).body;
+  const binding = body.find(
+    (node) => node.type === "VariableDeclaration" &&
+      node.declarations.some((item) => item.id.type === "Identifier" && item.id.name === "__scanlatch_upstream__"),
+  );
+  assert.ok(binding, "temporary binding exists");
+  assert.equal(binding.declarations[0].init.type, "FunctionExpression");
+  const afterBinding = body[body.indexOf(binding) + 1];
+  assert.equal(afterBinding.type, "ExpressionStatement", "the following IIFE stays a separate statement");
+  assert.equal(
+    afterBinding.expression.type,
+    "CallExpression",
+    "the IIFE is not glued into the function initializer",
+  );
+  assert.equal(defaultsOf(merged.code).length, 1);
+  assert.equal(merger.strip(merged.code).code, iifeNext);
+  assert.equal(merger.merge(merged.code, { snippet: STUB_V1 }).code, merged.code);
+
+  // An array literal after the default export is just as dangerous for ASI.
+  const arrayNext = "export default function () {}\n[1, 2].forEach(function () {});";
+  const arrayMerged = mergeOk(arrayNext);
+  assert.ok(arrayMerged.code.includes("const __scanlatch_upstream__ = function () {};\n[1, 2].forEach(function () {});"));
+  assert.equal(merger.strip(arrayMerged.code).code, arrayNext);
+
+  // Followed by `export const` the statement must stay valid / separate too.
+  const exportConst = "export default function (request) { return new Response(\"b\"); }\nexport const CONFIG = 1;";
+  const exportMerged = mergeOk(exportConst);
+  assert.ok(
+    exportMerged.code.includes(
+      "const __scanlatch_upstream__ = function (request) { return new Response(\"b\"); };\nexport const CONFIG = 1;",
+    ),
+  );
+  assert.equal(defaultsOf(exportMerged.code).length, 1);
+  assert.equal(merger.strip(exportMerged.code).code, exportConst);
+
+  // Same for top insertion (snippet placed before the rewritten binding).
+  const topMerged = merger.merge(iifeNext, { snippet: STUB_V1, position: "top" });
+  assert.equal(topMerged.ok, true);
+  assert.ok(topMerged.code.includes("const __scanlatch_upstream__ = async function (request) { return new Response(\"a\"); };\n(function(){})();"));
+  assert.equal(merger.strip(topMerged.code).code, iifeNext);
+});
+
+test("export { MyWorkerClass as default } is rejected exactly like export default class", () => {
+  const source = [
+    "class MyWorkerClass {",
+    "  async fetch() { return new Response(\"x\"); }",
+    "}",
+    "export { MyWorkerClass as default };",
+  ].join("\n");
+  const analysis = merger.analyze(source);
+  assert.equal(analysis.status, "blocked");
+  assert.equal(analysis.code, "class_default_export");
+  assert.match(analysis.message, /MyWorkerClass/);
+  const merged = merger.merge(source, { snippet: STUB_V1 });
+  assert.equal(merged.ok, false);
+  assert.equal(merged.error.code, "class_default_export");
+
+  // The class check only rejects classes: a plain object exported the same way still merges.
+  const ok = "const app = { fetch() { return new Response(\"ok\"); } };\nexport { app as default };";
+  assert.equal(mergeOk(ok).ok, true);
+});
+
+test("Windows CRLF files: merge, re-merge, strip and analyze stay byte-exact and idempotent", () => {
+  const source = [
+    "export default {",
+    "  async fetch() {",
+    "    return new Response(\"ok\");",
+    "  },",
+    "};",
+    "",
+  ].join("\r\n");
+  assert.ok(source.includes("\r\n"));
+  const merged = mergeOk(source);
+  assert.ok(!/[^\r]\n/.test(merged.code), "merged CRLF output must not contain bare LF line endings");
+  assert.ok(merged.code.includes(`\r\n;${SNIPPET_BEGIN}\r\n`), "snippet block uses CRLF guards");
+  assert.ok(merged.code.includes(`\r\n;${WRAP_BEGIN}\r\n`), "wrap block uses CRLF guards");
+  assert.equal(defaultsOf(merged.code).length, 1);
+  assert.equal(merger.strip(merged.code).code, source, "strip restores the CRLF source byte-exactly");
+  const again = merger.merge(merged.code, { snippet: STUB_V1 });
+  assert.equal(again.ok, true);
+  assert.equal(again.code, merged.code, "re-merging a CRLF merged file is byte-idempotent");
+  assert.equal(merger.analyze(merged.code).status, "merged");
+  assert.equal(merger.strip(source).changed, false);
+  const upgraded = merger.merge(merged.code, { snippet: STUB_V2 });
+  assert.equal(upgraded.ok, true);
+  assert.ok(upgraded.code.includes("scanlatch-stub v2"));
+  assert.ok(!upgraded.code.includes("scanlatch-stub v1"));
+  assert.equal(merger.strip(upgraded.code).code, source);
+});
+
 test("re-pasting a merged file is idempotent, upgrades in place and never nests withScanLatch", () => {
   const source = "const worker = { fetch() { return new Response(\"ok\"); } };\nexport default worker;";
   const once = merger.merge(source, { snippet: STUB_V1 });

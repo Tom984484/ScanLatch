@@ -6,13 +6,19 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+/** Largest accepted JSON response body from a site (1 MB). */
+private const val MAX_RESPONSE_BYTES = 1024 * 1024
 
 /**
  * Minimal OkHttp/JSON client for the /__scanlatch/ endpoints.
@@ -33,19 +39,29 @@ class ScanLatchApi {
         .followSslRedirects(false)
         .build()
 
-    @Volatile
-    private var clockOffsetMs: Long = 0L
+    /** One site's clock calibration: offset to add to the local wall clock. */
+    private data class ClockCalibration(val offsetMs: Long, val fromServer: Boolean)
+
+    // Calibration is per origin: a skewed site (or a wrong serverNow from one
+    // origin) must never shift the signed timestamps of every other site.
+    private val clocks = ConcurrentHashMap<String, ClockCalibration>()
 
     @Volatile
-    private var calibratedFromServer = false
+    private var lastClockOrigin: String? = null
 
-    fun calibratedNow(): Long = System.currentTimeMillis() + clockOffsetMs
+    private fun offsetFor(origin: String): Long = clocks[origin]?.offsetMs ?: 0L
+
+    /** Calibrated clock for the most recently contacted origin (UI countdowns). */
+    fun calibratedNow(): Long = System.currentTimeMillis() + offsetFor(lastClockOrigin ?: "")
+
+    /** Calibrated clock for one specific site. */
+    fun calibratedNow(origin: String): Long = System.currentTimeMillis() + offsetFor(origin)
 
     fun probe(origin: String, sid: String, devicePubkey: String?, adminKid: String?): ProbeInfo {
         val body = JSONObject().put("sid", sid)
         if (devicePubkey != null) body.put("device_pubkey", devicePubkey)
         if (adminKid != null) body.put("admin_kid", adminKid)
-        val json = executeJson("$origin/__scanlatch/probe", body.toString(), null)
+        val json = executeJson(origin, "$origin/__scanlatch/probe", body.toString(), null)
         return ProbeInfo(
             origin = json.optString("origin", origin),
             sid = json.optString("sid", sid),
@@ -293,7 +309,7 @@ class ScanLatchApi {
         // first HTTP Date header just calibrated us.
         repeat(2) { attempt ->
             val nonce = CryptoCodec.randomNonce()
-            val expMs = calibratedNow() + 55_000L
+            val expMs = calibratedNow(origin) + 55_000L
             val body = JSONObject().put("actor_id", actorId)
             for ((key, value) in extra) {
                 if (value != null) body.put(key, value)
@@ -321,7 +337,7 @@ class ScanLatchApi {
             val p1363 = CryptoCodec.derEcdsaToP1363(der)
             val signature = CryptoCodec.encodeBase64Url(p1363)
             try {
-                return executeJson("$origin$apiPath", bodyString, signature)
+                return executeJson(origin, "$origin$apiPath", bodyString, signature)
             } catch (e: ApiException) {
                 lastError = e
                 if (attempt == 0 && e.statusCode == 401 && e.code == "invalid_signature") {
@@ -334,7 +350,7 @@ class ScanLatchApi {
         throw lastError ?: ApiException(0, "network_error", "无法连接站点")
     }
 
-    private fun executeJson(url: String, bodyString: String, signature: String?): JSONObject {
+    private fun executeJson(origin: String, url: String, bodyString: String, signature: String?): JSONObject {
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
@@ -349,7 +365,7 @@ class ScanLatchApi {
             throw ApiException(0, "invalid_url", "站点地址无效")
         }
         response.use { res ->
-            val text = res.body?.string().orEmpty()
+            val text = readBoundedBody(res.body)
             val json = try {
                 if (text.isBlank()) JSONObject() else JSONObject(text)
             } catch (_: Exception) {
@@ -361,12 +377,19 @@ class ScanLatchApi {
                 -1L
             }
             if (serverNow > 0) {
-                clockOffsetMs = serverNow - System.currentTimeMillis()
-                calibratedFromServer = true
-            } else if (!calibratedFromServer) {
-                // The HTTP Date header is seconds precision. It is only a first-resort
-                // fallback and must never overwrite a millisecond serverNow calibration.
-                res.header("Date")?.let { calibrateFromHttpDate(it) }
+                clocks[origin] = ClockCalibration(serverNow - System.currentTimeMillis(), true)
+                lastClockOrigin = origin
+            } else {
+                val existing = clocks[origin]
+                // A 401 invalid_signature without serverNow is proof that the current
+                // offset is wrong: allow the HTTP Date header to re-calibrate (so the
+                // single retry in postSigned uses a fresh clock).
+                val signatureRejected = res.code == 401 && json.optString("error", "") == "invalid_signature"
+                if (existing == null || !existing.fromServer || signatureRejected) {
+                    // The HTTP Date header is seconds precision: first-resort fallback,
+                    // and forced re-calibration only on a rejected signature.
+                    res.header("Date")?.let { calibrateFromHttpDate(origin, it) }
+                }
             }
             if (!res.isSuccessful) {
                 val code = if (json.has("error")) json.optString("error", "http_${res.code}") else "http_${res.code}"
@@ -379,12 +402,31 @@ class ScanLatchApi {
         }
     }
 
-    private fun calibrateFromHttpDate(header: String) {
+    /** Hard cap on a JSON response body; a runaway response can never OOM the app. */
+    private fun readBoundedBody(body: ResponseBody?): String {
+        if (body == null) return ""
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        body.byteStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                if (out.size() + read > MAX_RESPONSE_BYTES) {
+                    throw ApiException(413, "response_too_large", "站点响应过大")
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    private fun calibrateFromHttpDate(origin: String, header: String) {
         try {
             val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
             format.timeZone = TimeZone.getTimeZone("GMT")
             val parsed = format.parse(header) ?: return
-            clockOffsetMs = parsed.time - System.currentTimeMillis()
+            clocks[origin] = ClockCalibration(parsed.time - System.currentTimeMillis(), false)
+            lastClockOrigin = origin
         } catch (_: Exception) {
             // Date header is only a fallback calibration source.
         }

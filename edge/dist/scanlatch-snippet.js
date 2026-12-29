@@ -271,6 +271,8 @@ function parseProtectPaths(raw) {
  *   - matches BOTH the raw path and its single decodeURIComponent() form
  *     (either one hitting a protected prefix marks the request protected), so
  *     "/%61dmin" and "/%61dmin/users" can never slip past "/admin";
+ *   - the CONFIGURED PREFIX is decoded the same way, so a prefix written as
+ *     "/%61dmin" still protects "/admin" (and "/%61dmin" itself);
  *   - comparisons are case-insensitive (".toLowerCase()"), so "/ADMIN" and
  *     "/Admin/panel" are protected too.
  * Double-encoded input (containing "%25") never reaches this function: it is
@@ -289,13 +291,22 @@ function matchesProtectPath(rawPath, protectPaths) {
     // Malformed percent-encoding: only the raw form is compared.
   }
 
-  for (const candidate of candidates) {
-    for (const prefix of protectPaths) {
-      if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
-      const lowered = prefix.toLowerCase();
+  const candidateSet = new Set(candidates);
+  for (const prefix of protectPaths) {
+    if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
+    const prefixForms = new Set([prefix.toLowerCase()]);
+    try {
+      const decodedPrefix = decodeURIComponent(prefix);
+      if (typeof decodedPrefix === "string") prefixForms.add(decodedPrefix.toLowerCase());
+    } catch {
+      // Malformed prefix encoding: only the literal form is compared.
+    }
+    for (const lowered of prefixForms) {
       if (lowered === "/") return true;
-      if (candidate === lowered) return true;
-      if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
+      for (const candidate of candidateSet) {
+        if (candidate === lowered) return true;
+        if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
+      }
     }
   }
   return false;
@@ -1285,7 +1296,8 @@ function createRepository(rawDb, origin) {
              EXISTS (SELECT 1 FROM __scanlatch_requests r
                      WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending')
              OR EXISTS (SELECT 1 FROM __scanlatch_grants g
-                        WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active')
+                        WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'
+                          AND (g.expires_at IS NULL OR g.expires_at > ?))
              OR (SELECT COUNT(*) FROM __scanlatch_requests q
                  WHERE q.origin = ? AND q.status = 'pending') < ?
            )
@@ -1299,7 +1311,8 @@ function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN excluded.remark
              ELSE __scanlatch_requests.remark
            END,
@@ -1309,7 +1322,8 @@ function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN 'pending'
              ELSE __scanlatch_requests.status
            END,
@@ -1319,7 +1333,8 @@ function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN NULL
              ELSE __scanlatch_requests.decided_by_kid
            END,
@@ -1329,16 +1344,19 @@ function createRepository(rawDb, origin) {
                   AND NOT EXISTS (SELECT 1 FROM __scanlatch_grants g2
                                   WHERE g2.origin = excluded.origin
                                     AND g2.device_id = excluded.device_id
-                                    AND g2.status = 'active')
+                                    AND g2.status = 'active'
+                                    AND (g2.expires_at IS NULL OR g2.expires_at > ?))
                THEN excluded.updated_at
              ELSE __scanlatch_requests.updated_at
-           END`,
+           END,
+           client_ip = excluded.client_ip`,
         origin, params.deviceId, params.devicePubkey, params.fingerprint, params.remark,
         params.clientIp, params.now, params.now,
         origin, params.clientIp, params.rateSince, params.maxApplies,
         origin, params.deviceId,
-        origin, params.deviceId,
+        origin, params.deviceId, params.now,
         origin, params.maxPending,
+        params.now, params.now, params.now, params.now,
       );
       // Rate-limit ledger: only recorded when the conditional INSERT above
       // actually admitted this application (same guard as the audit row), so a
@@ -1615,6 +1633,15 @@ function createRepository(rawDb, origin) {
          WHERE origin = ? AND status IN ('pending', 'approved')`,
         params.now, origin,
       );
+      // Close every unconsumed challenge too: an already approved (but not yet
+      // polled) challenge would otherwise still mint a brand-new session.
+      const sChallenges = stmt(
+        db,
+        `UPDATE __scanlatch_challenges
+         SET status = 'denied'
+         WHERE origin = ? AND status IN ('pending', 'approved')`,
+        origin,
+      );
       const sSessions = stmt(
         db,
         `UPDATE __scanlatch_sessions
@@ -1636,7 +1663,7 @@ function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([sGrants, sRequests, sSessions, sAudit, sNonce]);
+      return batch([sGrants, sRequests, sChallenges, sSessions, sAudit, sNonce]);
     },
 
     /**
@@ -2782,6 +2809,8 @@ var qrcodegen;
   var sid = "";
   var state = "idle";
   var expiresAt = 0;
+  // serverNow - local clock: countdowns stay right even when the device clock is fast.
+  var clockOffset = 0;
   var pollTimer = null;
   var countdownTimer = null;
   var redirectTimer = null;
@@ -2898,7 +2927,7 @@ var qrcodegen;
   }
   function pad(n){ return n < 10 ? "0" + n : String(n); }
   function updateCountdown(){
-    var left = Math.max(0, expiresAt - Date.now());
+    var left = Math.max(0, expiresAt - (Date.now() + clockOffset));
     var total = Math.ceil(left / 1000);
     el("timer").textContent = pad(Math.floor(total / 60)) + ":" + pad(total % 60);
     el("timer").classList.toggle("low", left <= 20000);
@@ -2939,6 +2968,9 @@ var qrcodegen;
       }
       sid = data.sid;
       expiresAt = data.exp;
+      // Calibrate against the server clock so a fast local clock never shows
+      // "expired" early (or a slow one after the real expiry).
+      clockOffset = typeof data.serverNow === "number" ? data.serverNow - Date.now() : 0;
       if(data.next){ NEXT = data.next; }
       el("verify-code").textContent = data.verify_code || "--";
       renderQr(JSON.stringify(data.qr));
@@ -3018,10 +3050,12 @@ var qrcodegen;
 </html>`;
 
 function renderScannerPage({ origin, next = "/", siteName = "" }) {
+  // Callback replacers: a JSON payload containing "$'" / "$`" / "$$" must be
+  // inserted literally, never interpreted as a String.replace() pattern.
   return HTML_HEAD
-    .replace("__ORIGIN_JSON__", scriptJson(origin))
-    .replace("__NEXT_JSON__", scriptJson(next))
-    .replace("__SITE_NAME_JSON__", scriptJson(typeof siteName === "string" ? siteName : ""));
+    .replace("__ORIGIN_JSON__", () => scriptJson(origin))
+    .replace("__NEXT_JSON__", () => scriptJson(next))
+    .replace("__SITE_NAME_JSON__", () => scriptJson(typeof siteName === "string" ? siteName : ""));
 }
 return { renderScannerPage };
 })();
@@ -3620,6 +3654,8 @@ async function handlePoll(request, config, repo) {
   if (role === "admin") {
     if (!config.adminKeysMap.has(actorId)) throw new ApiError(403, "access_denied");
   } else if (role === "member") {
+    // single mode is admin-only: never issue a member session.
+    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
     const grant = await repo.getGrant(actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -3726,9 +3762,13 @@ async function handleProbe(request, config, repo) {
     ]);
     if (grant?.status === "blocked" || pendingRequest?.status === "blocked") {
       status = "blocked";
-    } else if (grant?.status === "active" && (grant.expires_at === null || grant.expires_at === undefined || grant.expires_at > now)) {
+    } else if (
+      config.mode === "multi" &&
+      grant?.status === "active" &&
+      (grant.expires_at === null || grant.expires_at === undefined || grant.expires_at > now)
+    ) {
       status = "member";
-    } else if (pendingRequest?.status === "pending") {
+    } else if (config.mode === "multi" && pendingRequest?.status === "pending") {
       status = "pending";
     } else {
       status = "none";
@@ -3777,6 +3817,8 @@ async function handleApprove(request, config, repo, configCtx) {
   let grantVersion = null;
   let grantExp = null;
   if (signed.signer.role === "member") {
+    // single mode is admin-only: a member key must not approve a login.
+    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
     const grant = await repo.getGrant(signed.actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -3852,7 +3894,9 @@ async function handleApply(request, config, ctx, repo) {
   // The grant row is the single source of truth for "still has access".
   // `approved` request rows left over from a previously revoked grant must not
   // count as active.
-  const alreadyActive = existingGrant?.status === "active";
+  // An expired grant is no longer "active": the member must be able to re-apply.
+  const alreadyActive = existingGrant?.status === "active" &&
+    (existingGrant.expires_at === null || existingGrant.expires_at === undefined || existingGrant.expires_at > now);
 
   const remark = sanitizeRemark(body.remark);
   const rateSince = now - APPLY_RATE_WINDOW_MS;
@@ -4459,6 +4503,9 @@ async function authenticateSession(rawCookie, config, repo, now) {
     return { role: "admin", actorId: session.actor_id, grantExp: null, sessionId };
   }
   if (session.role === "member") {
+    // single mode is admin-only: a member session minted before the mode switch
+    // (or from a stale grant) must never authenticate again.
+    if (config.mode !== "multi") return null;
     const grant = await repo.getGrant(session.actor_id);
     if (!grant) return null;
     if (grant.status !== "active") return null;
@@ -4492,8 +4539,18 @@ async function dispatch(request, env, ctx, handler, next) {
       return failureResponse(400, "invalid_request");
     }
 
-    const expectedHost = new URL(config.origin).host;
-    const hostHeader = request.headers.get("Host");
+    const configUrl = new URL(config.origin);
+    const expectedHost = configUrl.host;
+    const defaultPort = configUrl.protocol === "https:" ? "443" : "80";
+    let hostHeader = request.headers.get("Host");
+    if (hostHeader) {
+      hostHeader = hostHeader.trim().toLowerCase();
+      // A Host header may spell out the protocol's default port (:443 / :80)
+      // even though URL.host omits it; both forms are the same origin.
+      if (hostHeader.endsWith(`:${defaultPort}`)) {
+        hostHeader = hostHeader.slice(0, -(defaultPort.length + 1));
+      }
+    }
     if (url.origin !== config.origin || (hostHeader && hostHeader.toLowerCase() !== expectedHost)) {
       return originMismatch();
     }
@@ -4508,8 +4565,20 @@ async function dispatch(request, env, ctx, handler, next) {
 
     const repo = createRepository(config.db, config.origin);
 
-    // Reserved gate namespace is never forwarded to the protected app.
-    if (path === "/__scanlatch" || path.startsWith("/__scanlatch/")) {
+    // Reserved gate namespace is never forwarded to the protected app. Match it
+    // case-insensitively and after one decodeURIComponent pass so variants such
+    // as /__ScanLatch/login or /%5f_scanlatch/login cannot slip through to the
+    // upstream handler; anything that hits the reserved prefix but is not the
+    // exact canonical lowercase path is rejected outright.
+    let reservedPath = path;
+    try {
+      reservedPath = decodeURIComponent(path);
+    } catch {
+      // Malformed percent-encoding is already rejected by validatePath().
+    }
+    const reservedLower = reservedPath.toLowerCase();
+    if (reservedLower === "/__scanlatch" || reservedLower.startsWith("/__scanlatch/")) {
+      if (path !== reservedLower) return failureResponse(400, "invalid_path");
       return await handleInternal(request, ctx, config, repo, path);
     }
 

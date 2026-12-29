@@ -276,6 +276,9 @@ CREATE INDEX IF NOT EXISTS idx_sl_apply_rate ON __scanlatch_apply_rate (origin, 
 - **未登录分流**：
   - `GET` 且 `Accept` 含 `text/html`（非 WebSocket Upgrade）：返回内置单文件扫码页（**GET 不写 D1**，由前端 JS 主动 POST 创建 `challenge`）。
   - 其余请求（API / `POST` / `fetch` / WebSocket Upgrade）：直接返回 `401 JSON { error: "auth_required", login_url: "/__scanlatch/login" }`。
+- **`SCANLATCH_MODE=single` 仅管理员**：成员会话鉴权一律返回未登录；`/probe` 不把历史授权报成 `member`/`pending`；`/approve` 拒绝成员签名、`/poll` 拒绝为成员签发会话（即使 challenge 早已 `approved`）。
+- **续申不死锁**：所有「授权是否仍有效」判定都带 `expires_at IS NULL OR expires_at > now`；临时授权过期后 `/probe` 回落 `none`，成员可再次 `/apply`（`approved` 请求重置为 `pending` 并刷新 `client_ip`）。
+- **保留命名空间**：`/__scanlatch` 与 `/__scanlatch/*` 在大小写与单次 `decodeURIComponent` 之后匹配；命中保留前缀但非规范小写路径直接 `400 invalid_path`，永不转发给上游。
 
 ### 5.3 下游透传可信身份头
 
@@ -298,7 +301,7 @@ CREATE INDEX IF NOT EXISTS idx_sl_apply_rate ON __scanlatch_apply_rate (origin, 
 | `/__scanlatch/admin/list` | `POST` | Android App | 验证管理员 `kid` + `action=admin_list` + `nonce` → 返回待审列表、已授权列表与近期审计摘要 |
 | `/__scanlatch/admin/decide` | `POST` | Android App | 验证管理员 `kid` + `action=admin_decide`（绑定 `target_device_id`、`decision`、`grant_exp`）+ `nonce` → 单 `batch()` 条件更新待审状态、写/更新 `grants` 并记审计 |
 | `/__scanlatch/admin/revoke` | `POST` | Android App | 验证管理员 `kid` + `action=admin_revoke`（绑定 `target_device_id`）+ `nonce` → 单 `batch()` 吊销 `grant`、递增 `grant_version`、立刻吊销关联 `sessions` 并记审计 |
-| `/__scanlatch/admin/purge` | `POST` | Android App | 验证管理员 `kid` + `action=admin_purge` + `nonce` → 单 `batch()` 将该 `origin` 下所有 `grants` 置 `revoked` 并 `grant_version+1`、`pending`/`approved` 的 `requests` 置 `revoked`、全部未吊销 `sessions` 写 `revoked_at = now`，并记 `site_purged` 审计 |
+| `/__scanlatch/admin/purge` | `POST` | Android App | 验证管理员 `kid` + `action=admin_purge` + `nonce` → 单 `batch()` 将该 `origin` 下所有 `grants` 置 `revoked` 并 `grant_version+1`、`pending`/`approved` 的 `requests` 置 `revoked`、`pending`/`approved` 的 `challenges` 置 `denied`（清站后不能借未消费挑战换会话）、全部未吊销 `sessions` 写 `revoked_at = now`，并记 `site_purged` 审计 |
 | `/__scanlatch/admin/audit` | `POST` | Android App | 验证 `action=admin_audit_list` + `nonce`；参数 `before_id`、`limit`（默认 30，最大 100）、`category`（`all`/`login`/`access`/`admin`/`security`）→ 返回 `items`、`has_more`、`next_before_id`（按 `id DESC` 游标，无 `COUNT(*)`） |
 | `/__scanlatch/admin/audit/delete` | `POST` | Android App | 验证 `action=admin_audit_delete` + `nonce`；支持 `ids`（1–100 条）或 `clear_all` 或 `category` → 同 `batch()` 内删除当前 `origin` 对应审计行并消费 nonce，返回 `deleted_count` |
 

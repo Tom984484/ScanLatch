@@ -290,6 +290,21 @@ export function createWorkerMerger(acorn) {
 
   function inspectProgram(source, ast) {
     const body = ast.body;
+    /** Throw the shared class_default_export error when `name` is a class declaration. */
+    const rejectClassDefault = (name, node) => {
+      const classDecl = body.find(
+        (item) => item.type === "ClassDeclaration" && item.id && item.id.name === name,
+      );
+      if (!classDecl) return;
+      const superText = classDecl.superClass
+        ? source.slice(classDecl.superClass.start, classDecl.superClass.end)
+        : "";
+      throw new MergerError(
+        "class_default_export",
+        `默认导出标识符 ${name} 指向 class${superText ? ` extends ${superText}` : ""}，不是普通 { fetch } 对象；请改为 export default { fetch } 或导出 fetch 函数。`,
+        { line: node.loc.start.line, column: node.loc.start.column + 1 },
+      );
+    };
     const importNodes = body.filter((node) => node.type === "ImportDeclaration");
     const relative = [];
     const bare = [];
@@ -347,24 +362,24 @@ export function createWorkerMerger(acorn) {
         );
       }
       if (decl.type === "Identifier") {
-        const classDecl = body.find(
-          (item) => item.type === "ClassDeclaration" && item.id && item.id.name === decl.name,
-        );
-        if (classDecl) {
-          const superText = classDecl.superClass
-            ? source.slice(classDecl.superClass.start, classDecl.superClass.end)
-            : "";
-          throw new MergerError(
-            "class_default_export",
-            `默认导出标识符 ${decl.name} 指向 class${superText ? ` extends ${superText}` : ""}，不是普通 { fetch } 对象；请改为 export default { fetch } 或导出 fetch 函数。`,
-            { line: node.loc.start.line, column: node.loc.start.column + 1 },
-          );
-        }
+        rejectClassDefault(decl.name, node);
       }
       if (decl.type === "FunctionDeclaration" && decl.id) {
         return { ...common, form: "function", local: decl.id.name, defaultNode: node, exportDeclNode: null, specNode: null };
       }
-      return { ...common, form: "expression", local: null, defaultNode: node, exportDeclNode: null, specNode: null };
+      // `export default [async] function (...) {}`: anonymous function declaration.
+      // It is rewritten as a const binding (expression form), but the written
+      // code needs an explicit trailing ";" (see merge) so the next statement
+      // can never be glued onto the initializer by ASI.
+      return {
+        ...common,
+        form: "expression",
+        anonymousFunction: decl.type === "FunctionDeclaration",
+        local: null,
+        defaultNode: node,
+        exportDeclNode: null,
+        specNode: null,
+      };
     }
 
     for (const node of body) {
@@ -377,6 +392,9 @@ export function createWorkerMerger(acorn) {
         if (!localName || localName === "default") {
           throw new MergerError("unsupported_export", `第 ${node.loc.start.line} 行 export { … as default } 的本地绑定无法识别，请改用 export default <表达式>`);
         }
+        // export { MyWorkerClass as default } is just as unsupported as
+        // `export default class` — both hand withScanLatch a class, not fetch.
+        rejectClassDefault(localName, node);
         return {
           ...common,
           form: "specifier",
@@ -414,7 +432,10 @@ export function createWorkerMerger(acorn) {
       if (endMarkerPos === -1) return { error: "unterminated markers" };
       let start = begin;
       let end = endMarkerPos + endMarker.length;
-      if (source.slice(begin - 2, begin) === "\n;") start = begin - 2;
+      // Accept both LF and CRLF line endings: a merged file saved by a Windows
+      // editor (or git autocrlf) has "\r\n;" before the marker.
+      if (source.slice(begin - 3, begin) === "\r\n;") start = begin - 3;
+      else if (source.slice(begin - 2, begin) === "\n;") start = begin - 2;
       for (const pattern of trailingPatterns) {
         if (source.slice(end, end + pattern.length) === pattern) {
           end += pattern.length;
@@ -486,7 +507,13 @@ export function createWorkerMerger(acorn) {
         if (declarator && declarator.init) {
           const eq = code.indexOf("=", decl.start);
           if (eq !== -1 && eq < declarator.init.start) {
-            return code.slice(0, decl.start) + "export default" + code.slice(eq + 1);
+            let restored = code;
+            if (meta.semi === true) {
+              // Undo the ";" added after an anonymous default function expression.
+              const tail = declarator.init.end;
+              if (restored[tail] === ";") restored = restored.slice(0, tail) + restored.slice(tail + 1);
+            }
+            return restored.slice(0, decl.start) + "export default" + restored.slice(eq + 1);
           }
         }
       }
@@ -521,11 +548,11 @@ export function createWorkerMerger(acorn) {
 
   function stripInternal(source, cacheHint) {
     const warnings = [];
-    const snippetScan = findBlockSpans(source, SNIPPET_BEGIN, SNIPPET_END, ["\n;"]);
+    const snippetScan = findBlockSpans(source, SNIPPET_BEGIN, SNIPPET_END, ["\r\n;", "\n;"]);
     if (snippetScan.error) {
       return { ok: false, error: { code: "unterminated_marker", message: "检测到 SCANLATCH_SNIPPET_BEGIN 但缺少结束标记，无法安全还原" } };
     }
-    const wrapScan = findBlockSpans(source, WRAP_BEGIN, WRAP_END, ["\n;", "\n"]);
+    const wrapScan = findBlockSpans(source, WRAP_BEGIN, WRAP_END, ["\r\n;", "\n;", "\r\n", "\n"]);
     if (wrapScan.error) {
       return { ok: false, error: { code: "unterminated_marker", message: "检测到 SCANLATCH_WRAP_BEGIN 但缺少结束标记，无法安全还原" } };
     }
@@ -776,9 +803,18 @@ export function createWorkerMerger(acorn) {
         // Keep whatever spacing/comments followed `default` so strip() can restore byte-exactly.
         const added = `const ${upstream} =`;
         edits.push({ start: node.start, end: kwEnd, text: added });
+        if (info.anonymousFunction) {
+          // `const x = function () {}` on a line before `(function(){})()` or
+          // `[1].forEach(...)` would be glued into a call / member access by ASI.
+          // The original `export default function () {}` statement needed no
+          // semicolon; the rewritten const declaration does.
+          edits.push({ start: node.declaration.end, end: node.declaration.end, text: ";" });
+        }
         kwRewriteLabel(node, before, added, "改写默认导出：绑定临时入口变量");
         wrapArg = upstream;
-        meta = { v: 1, form: "expression", upstream, wrapper };
+        meta = info.anonymousFunction
+          ? { v: 1, form: "expression", upstream, wrapper, semi: true }
+          : { v: 1, form: "expression", upstream, wrapper };
       } else if (info.form === "function") {
         const node = info.defaultNode;
         const declStart = node.declaration.start;
@@ -838,9 +874,13 @@ export function createWorkerMerger(acorn) {
           : `const ${wrapper} = (() => {\n${snippet}\nreturn ${snippetDeclared};\n})();`;
 
       const snippetIndex = position === "top" ? topInsertIndexForEdits(working, ast, edits) : text1.length;
-      const snippetBlock = `\n;${SNIPPET_BEGIN}\n${payload}\n${SNIPPET_END}\n;`;
+      // Keep a CRLF file CRLF: injected blocks use the file's own line ending,
+      // so re-merging / stripping a Windows-saved file stays byte-exact.
+      const eol = source.includes("\r\n") ? "\r\n" : "\n";
+      const withEol = (text) => (eol === "\n" ? text : text.replace(/\r\n/g, "\n").replace(/\n/g, eol));
+      const snippetBlock = withEol(`\n;${SNIPPET_BEGIN}\n${payload}\n${SNIPPET_END}\n;`);
       const metaLine = `${WRAP_META_PREFIX}${safeJsonForComment(meta)}${WRAP_META_SUFFIX}`;
-      const wrapBlock = `\n;${WRAP_BEGIN}\n${metaLine}\nexport default ${wrapper}(${wrapArg});\n${WRAP_END}\n`;
+      const wrapBlock = withEol(`\n;${WRAP_BEGIN}\n${metaLine}\nexport default ${wrapper}(${wrapArg});\n${WRAP_END}\n`);
       const finalCode = text1.slice(0, snippetIndex) + snippetBlock + text1.slice(snippetIndex) + wrapBlock;
 
       changes.push({

@@ -84,6 +84,9 @@ async function authenticateSession(rawCookie, config, repo, now) {
     return { role: "admin", actorId: session.actor_id, grantExp: null, sessionId };
   }
   if (session.role === "member") {
+    // single mode is admin-only: a member session minted before the mode switch
+    // (or from a stale grant) must never authenticate again.
+    if (config.mode !== "multi") return null;
     const grant = await repo.getGrant(session.actor_id);
     if (!grant) return null;
     if (grant.status !== "active") return null;
@@ -117,8 +120,18 @@ async function dispatch(request, env, ctx, handler, next) {
       return failureResponse(400, "invalid_request");
     }
 
-    const expectedHost = new URL(config.origin).host;
-    const hostHeader = request.headers.get("Host");
+    const configUrl = new URL(config.origin);
+    const expectedHost = configUrl.host;
+    const defaultPort = configUrl.protocol === "https:" ? "443" : "80";
+    let hostHeader = request.headers.get("Host");
+    if (hostHeader) {
+      hostHeader = hostHeader.trim().toLowerCase();
+      // A Host header may spell out the protocol's default port (:443 / :80)
+      // even though URL.host omits it; both forms are the same origin.
+      if (hostHeader.endsWith(`:${defaultPort}`)) {
+        hostHeader = hostHeader.slice(0, -(defaultPort.length + 1));
+      }
+    }
     if (url.origin !== config.origin || (hostHeader && hostHeader.toLowerCase() !== expectedHost)) {
       return originMismatch();
     }
@@ -133,8 +146,20 @@ async function dispatch(request, env, ctx, handler, next) {
 
     const repo = createRepository(config.db, config.origin);
 
-    // Reserved gate namespace is never forwarded to the protected app.
-    if (path === "/__scanlatch" || path.startsWith("/__scanlatch/")) {
+    // Reserved gate namespace is never forwarded to the protected app. Match it
+    // case-insensitively and after one decodeURIComponent pass so variants such
+    // as /__ScanLatch/login or /%5f_scanlatch/login cannot slip through to the
+    // upstream handler; anything that hits the reserved prefix but is not the
+    // exact canonical lowercase path is rejected outright.
+    let reservedPath = path;
+    try {
+      reservedPath = decodeURIComponent(path);
+    } catch {
+      // Malformed percent-encoding is already rejected by validatePath().
+    }
+    const reservedLower = reservedPath.toLowerCase();
+    if (reservedLower === "/__scanlatch" || reservedLower.startsWith("/__scanlatch/")) {
+      if (path !== reservedLower) return failureResponse(400, "invalid_path");
       return await handleInternal(request, ctx, config, repo, path);
     }
 

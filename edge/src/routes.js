@@ -454,6 +454,8 @@ async function handlePoll(request, config, repo) {
   if (role === "admin") {
     if (!config.adminKeysMap.has(actorId)) throw new ApiError(403, "access_denied");
   } else if (role === "member") {
+    // single mode is admin-only: never issue a member session.
+    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
     const grant = await repo.getGrant(actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -560,9 +562,13 @@ async function handleProbe(request, config, repo) {
     ]);
     if (grant?.status === "blocked" || pendingRequest?.status === "blocked") {
       status = "blocked";
-    } else if (grant?.status === "active" && (grant.expires_at === null || grant.expires_at === undefined || grant.expires_at > now)) {
+    } else if (
+      config.mode === "multi" &&
+      grant?.status === "active" &&
+      (grant.expires_at === null || grant.expires_at === undefined || grant.expires_at > now)
+    ) {
       status = "member";
-    } else if (pendingRequest?.status === "pending") {
+    } else if (config.mode === "multi" && pendingRequest?.status === "pending") {
       status = "pending";
     } else {
       status = "none";
@@ -611,6 +617,8 @@ async function handleApprove(request, config, repo, configCtx) {
   let grantVersion = null;
   let grantExp = null;
   if (signed.signer.role === "member") {
+    // single mode is admin-only: a member key must not approve a login.
+    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
     const grant = await repo.getGrant(signed.actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -686,7 +694,9 @@ async function handleApply(request, config, ctx, repo) {
   // The grant row is the single source of truth for "still has access".
   // `approved` request rows left over from a previously revoked grant must not
   // count as active.
-  const alreadyActive = existingGrant?.status === "active";
+  // An expired grant is no longer "active": the member must be able to re-apply.
+  const alreadyActive = existingGrant?.status === "active" &&
+    (existingGrant.expires_at === null || existingGrant.expires_at === undefined || existingGrant.expires_at > now);
 
   const remark = sanitizeRemark(body.remark);
   const rateSince = now - APPLY_RATE_WINDOW_MS;

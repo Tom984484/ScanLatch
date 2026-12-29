@@ -240,6 +240,8 @@ export function parseProtectPaths(raw) {
  *   - matches BOTH the raw path and its single decodeURIComponent() form
  *     (either one hitting a protected prefix marks the request protected), so
  *     "/%61dmin" and "/%61dmin/users" can never slip past "/admin";
+ *   - the CONFIGURED PREFIX is decoded the same way, so a prefix written as
+ *     "/%61dmin" still protects "/admin" (and "/%61dmin" itself);
  *   - comparisons are case-insensitive (".toLowerCase()"), so "/ADMIN" and
  *     "/Admin/panel" are protected too.
  * Double-encoded input (containing "%25") never reaches this function: it is
@@ -258,13 +260,22 @@ export function matchesProtectPath(rawPath, protectPaths) {
     // Malformed percent-encoding: only the raw form is compared.
   }
 
-  for (const candidate of candidates) {
-    for (const prefix of protectPaths) {
-      if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
-      const lowered = prefix.toLowerCase();
+  const candidateSet = new Set(candidates);
+  for (const prefix of protectPaths) {
+    if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
+    const prefixForms = new Set([prefix.toLowerCase()]);
+    try {
+      const decodedPrefix = decodeURIComponent(prefix);
+      if (typeof decodedPrefix === "string") prefixForms.add(decodedPrefix.toLowerCase());
+    } catch {
+      // Malformed prefix encoding: only the literal form is compared.
+    }
+    for (const lowered of prefixForms) {
       if (lowered === "/") return true;
-      if (candidate === lowered) return true;
-      if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
+      for (const candidate of candidateSet) {
+        if (candidate === lowered) return true;
+        if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
+      }
     }
   }
   return false;

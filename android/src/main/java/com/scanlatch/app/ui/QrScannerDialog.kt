@@ -101,12 +101,25 @@ fun QrScannerDialog(
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        // The permission dialog pauses the activity; it is no longer in flight.
+        ActiveSystemPrompt.end()
         hasPermission = granted
         permissionDenied = !granted
     }
 
+    fun requestCameraPermission() {
+        // A system dialog is about to cover the activity (fires ON_STOP): count it
+        // so the app lock does not trigger and re-prompt when the dialog closes.
+        ActiveSystemPrompt.begin()
+        try {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        } catch (_: Exception) {
+            ActiveSystemPrompt.end()
+        }
+    }
+
     LaunchedEffect(Unit) {
-        if (!hasPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+        if (!hasPermission) requestCameraPermission()
     }
 
     DisposableEffect(Unit) {
@@ -250,7 +263,7 @@ fun QrScannerDialog(
                     )
                     Spacer(Modifier.height(4.dp))
                     Button(
-                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                        onClick = { requestCameraPermission() },
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accent,

@@ -285,6 +285,32 @@ test("SCANLATCH_PROTECT_PATHS=/admin is not bypassable via percent-encoding or l
   assert.equal(app.captured.length, 1);
 });
 
+test("a percent-encoded configured prefix still protects its decoded path", () => {
+  // Both the literal prefix and its decoded form are compared.
+  assert.equal(matchesProtectPath("/admin", ["/%61dmin"]), true);
+  assert.equal(matchesProtectPath("/admin/users", ["/%61dmin"]), true);
+  assert.equal(matchesProtectPath("/ADMIN/users", ["/%61dmin"]), true);
+  assert.equal(matchesProtectPath("/%61dmin/users", ["/%61dmin"]), true);
+  assert.equal(matchesProtectPath("/administrator", ["/%61dmin"]), false);
+  assert.equal(matchesProtectPath("/adminpanel", ["/%61dmin"]), false);
+});
+
+test("SCANLATCH_PROTECT_PATHS=/%61dmin gates /admin and still lets /administrator through", async () => {
+  const app = setup({ SCANLATCH_PROTECT_PATHS: "/%61dmin" });
+  const gated = await request(app, "/admin/users");
+  assert.equal(gated.status, 200);
+  assert.ok((await gated.text()).includes("/__scanlatch/challenge"));
+  const api = await request(app, "/admin", { headers: { Accept: "application/json" } });
+  assert.equal(api.status, 401);
+  assert.equal((await api.json()).error, "auth_required");
+  assert.equal(app.captured.length, 0);
+
+  const lookalike = await request(app, "/administrator");
+  assert.equal(lookalike.status, 200);
+  assert.equal(await lookalike.text(), "UPSTREAM_OK");
+  assert.equal(app.captured.length, 1);
+});
+
 test("invalid SCANLATCH_PROTECT_PATHS fails closed with 503 invalid_protect_paths", async () => {
   const badValues = ["admin", "/admin?x=1", "/admin#f", "/a\\b", "/a/../b", "/%2e%2e/x", "/a\u0000b", "/a//b", "/admin,", ",/admin"];
   for (const value of badValues) {

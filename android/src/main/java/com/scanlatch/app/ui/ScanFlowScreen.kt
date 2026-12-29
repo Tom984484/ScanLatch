@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +58,7 @@ import androidx.fragment.app.FragmentActivity
 import com.scanlatch.app.crypto.CryptoCodec
 import com.scanlatch.app.ui.theme.LocalScanLatchColors
 import com.scanlatch.app.ui.theme.MonoNumeric
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,7 +109,7 @@ fun ScanFlowScreen(
                     icon = Icons.Outlined.Lock,
                     iconTint = colors.accent,
                     iconBg = colors.accentSoft,
-                    title = "已提交申请",
+                    title = state.title,
                     message = state.message,
                     origin = state.origin,
                     primaryLabel = "返回首页",
@@ -189,6 +191,16 @@ private fun ApprovalContent(
         .filter { it.isNotBlank() }
         .joinToString(" · ")
         .ifBlank { "未知" }
+    // Live countdown against the site's own server-calibrated clock; once the
+    // challenge expires the approve button is disabled instead of failing late.
+    var nowMs by remember(state.probe.expiresAt) { mutableStateOf(viewModel.calibratedNow(state.origin)) }
+    LaunchedEffect(state.probe.expiresAt) {
+        while (true) {
+            nowMs = viewModel.calibratedNow(state.origin)
+            delay(1000L)
+        }
+    }
+    val expired = state.probe.expiresAt <= nowMs
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -207,15 +219,14 @@ private fun ApprovalContent(
                 .basicMarquee(),
         )
         Spacer(Modifier.height(2.dp))
+        // Full origin, wrapped over as many lines as needed: a long host must be
+        // readable on the very first frame (no single-line marquee truncation).
         Text(
             text = state.origin,
-            style = MonoNumeric.copy(fontSize = 12.sp),
-            color = colors.textSecondary,
+            style = MonoNumeric.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+            color = colors.textPrimary,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            modifier = Modifier
-                .fillMaxWidth()
-                .basicMarquee(),
+            modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
 
@@ -243,9 +254,9 @@ private fun ApprovalContent(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = formatScanRemaining(state.probe.expiresAt, viewModel.calibratedNow()),
+                    text = if (expired) "二维码已过期，请刷新后重扫" else formatScanRemaining(state.probe.expiresAt, nowMs),
                     style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
+                    color = if (expired) colors.danger else colors.textSecondary,
                 )
             }
         }
@@ -270,6 +281,8 @@ private fun ApprovalContent(
                 InfoRow(label = "IP", value = location)
                 InfoDivider()
                 InfoRow(label = "短指纹", value = state.identity.fingerprint, mono = true)
+                InfoDivider()
+                InfoRow(label = "浏览器 UA", value = state.probe.clientUa.ifBlank { "未知" })
             }
         }
 
@@ -285,6 +298,7 @@ private fun ApprovalContent(
                     }
                 }
             },
+            enabled = !expired,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp),
@@ -334,15 +348,13 @@ private fun TofuContent(state: ScanUiState.Tofu, activity: FragmentActivity, vie
                 .basicMarquee(),
         )
         Spacer(Modifier.height(2.dp))
+        // Same rule as the approval screen: the real origin wraps, never truncates.
         Text(
             text = state.origin,
-            style = MonoNumeric.copy(fontSize = 12.sp),
-            color = colors.textSecondary,
+            style = MonoNumeric.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+            color = colors.textPrimary,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            modifier = Modifier
-                .fillMaxWidth()
-                .basicMarquee(),
+            modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
 

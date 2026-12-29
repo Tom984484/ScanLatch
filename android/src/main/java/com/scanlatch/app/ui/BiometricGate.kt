@@ -1,5 +1,7 @@
 package com.scanlatch.app.ui
 
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import androidx.biometric.BiometricManager
@@ -7,6 +9,30 @@ import androidx.biometric.BiometricManager.Authenticators
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Counts the system dialogs that pause the hosting activity while they are on
+ * screen: BiometricPrompt (unlock gate, write-action confirmations and the
+ * CryptoObject signer), the camera permission dialog, and the keyguard
+ * credential confirmation. MainActivity/Lifecycle ON_STOP must not lock the app
+ * while one of these is still in flight — the prompt itself fires ON_STOP.
+ */
+object ActiveSystemPrompt {
+    private val active = AtomicInteger(0)
+
+    fun begin() {
+        active.incrementAndGet()
+    }
+
+    fun end() {
+        active.updateAndGet { if (it > 0) it - 1 else 0 }
+    }
+
+    val isActive: Boolean
+        get() = active.get() > 0
+}
 
 /**
  * Thin BiometricPrompt gate for high-risk operations (permanent grants, revoke,
@@ -19,8 +45,33 @@ import androidx.fragment.app.FragmentActivity
  *    because hardware auth-bound keys are unlocked by BiometricPrompt.CryptoObject.
  */
 object BiometricGate {
+    private const val CREDENTIAL_REQUEST_CODE = 0x5CA7
+
+    private class PendingCredential(
+        val onSuccess: () -> Unit,
+        val onError: (String) -> Unit,
+    )
+
+    private var pendingCredential: PendingCredential? = null
+
+    private fun keyguardManager(context: Context): KeyguardManager? =
+        context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+
+    /** True when a device credential (PIN / pattern / password) is configured. */
+    fun isDeviceSecure(context: Context): Boolean {
+        return try {
+            keyguardManager(context)?.isDeviceSecure == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** API 30+ is the first version where BiometricPrompt accepts DEVICE_CREDENTIAL. */
+    private fun promptSupportsDeviceCredential(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
     private fun allowedAuthenticators(): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (promptSupportsDeviceCredential()) {
             Authenticators.BIOMETRIC_STRONG or Authenticators.DEVICE_CREDENTIAL
         } else {
             Authenticators.BIOMETRIC_STRONG
@@ -29,8 +80,15 @@ object BiometricGate {
     /** Any allowed authenticator (strong biometric or device credential) is enrolled. */
     fun isAvailable(context: Context): Boolean {
         return try {
-            BiometricManager.from(context).canAuthenticate(allowedAuthenticators()) ==
+            if (BiometricManager.from(context).canAuthenticate(allowedAuthenticators()) ==
                 BiometricManager.BIOMETRIC_SUCCESS
+            ) {
+                true
+            } else {
+                // API 26-29 has no BiometricPrompt device-credential mode; a secure
+                // keyguard is still a valid gate (confirmed via KeyguardManager).
+                !promptSupportsDeviceCredential() && isDeviceSecure(context)
+            }
         } catch (_: Exception) {
             false
         }
@@ -65,17 +123,30 @@ object BiometricGate {
             onError("页面已关闭，请重试")
             return
         }
+        // API 26-29: BiometricPrompt cannot combine with DEVICE_CREDENTIAL, so a
+        // device secured only by PIN/pattern/password confirms through the
+        // Keyguard credential screen instead of being locked out of every action.
+        if (!promptSupportsDeviceCredential() && !isBiometricAvailable(activity)) {
+            if (!confirmDeviceCredential(activity, title, subtitle, onSuccess, onError)) {
+                onError("本机未设置可用的强生物识别或设备凭据")
+            }
+            return
+        }
+        val settled = AtomicBoolean(false)
+        val settle: () -> Unit = { if (settled.compareAndSet(false, true)) ActiveSystemPrompt.end() }
         val prompt = BiometricPrompt(
             activity,
             ContextCompat.getMainExecutor(activity),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     super.onAuthenticationSucceeded(result)
+                    settle()
                     if (!activity.isFinishing && !activity.isDestroyed) onSuccess()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     super.onAuthenticationError(errorCode, errString)
+                    settle()
                     when (errorCode) {
                         BiometricPrompt.ERROR_USER_CANCELED,
                         BiometricPrompt.ERROR_NEGATIVE_BUTTON,
@@ -97,11 +168,50 @@ object BiometricGate {
                 }
             }
             .build()
+        ActiveSystemPrompt.begin()
         try {
             prompt.authenticate(info)
         } catch (_: Exception) {
+            settle()
             onError("无法启动生物识别验证")
         }
+    }
+
+    /**
+     * Keyguard device-credential confirmation (API 26-29 fallback). The result
+     * is routed back by MainActivity.onActivityResult -> onActivityResult().
+     */
+    private fun confirmDeviceCredential(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit,
+    ): Boolean {
+        var begun = false
+        return try {
+            val km = keyguardManager(activity) ?: return false
+            if (!km.isDeviceSecure) return false
+            val intent = km.createConfirmDeviceCredentialIntent(title, subtitle) ?: return false
+            pendingCredential = PendingCredential(onSuccess, onError)
+            ActiveSystemPrompt.begin()
+            begun = true
+            activity.startActivityForResult(intent, CREDENTIAL_REQUEST_CODE)
+            true
+        } catch (_: Exception) {
+            pendingCredential = null
+            if (begun) ActiveSystemPrompt.end()
+            false
+        }
+    }
+
+    /** Called from FragmentActivity.onActivityResult after super. */
+    fun onActivityResult(requestCode: Int, resultCode: Int) {
+        if (requestCode != CREDENTIAL_REQUEST_CODE) return
+        val pending = pendingCredential ?: return
+        pendingCredential = null
+        ActiveSystemPrompt.end()
+        if (resultCode == Activity.RESULT_OK) pending.onSuccess() else pending.onError("已取消身份验证")
     }
 
     /**
@@ -129,12 +239,15 @@ object BiometricGate {
             onError("页面已关闭，请重试")
             return
         }
+        val settled = AtomicBoolean(false)
+        val settle: () -> Unit = { if (settled.compareAndSet(false, true)) ActiveSystemPrompt.end() }
         val prompt = BiometricPrompt(
             activity,
             ContextCompat.getMainExecutor(activity),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     super.onAuthenticationSucceeded(result)
+                    settle()
                     if (!activity.isFinishing && !activity.isDestroyed) {
                         onSuccess(result.cryptoObject)
                     } else {
@@ -144,6 +257,7 @@ object BiometricGate {
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     super.onAuthenticationError(errorCode, errString)
+                    settle()
                     when (errorCode) {
                         BiometricPrompt.ERROR_USER_CANCELED,
                         BiometricPrompt.ERROR_NEGATIVE_BUTTON,
@@ -159,9 +273,11 @@ object BiometricGate {
             .setAllowedAuthenticators(Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText("取消")
             .build()
+        ActiveSystemPrompt.begin()
         try {
             prompt.authenticate(info, cryptoObject)
         } catch (_: Exception) {
+            settle()
             onError("无法启动生物识别验证")
         }
     }

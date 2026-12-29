@@ -76,6 +76,43 @@ test("scanner page is self-contained and the embedded QR encoder produces a real
   assert.ok(!/https?:\/\//.test(withoutConfiguredOrigin), "page JS contains no external URLs");
 });
 
+test("renderScannerPage: $-sequences in the payload are inserted literally (no String.replace patterns)", () => {
+  // "$'" inserts the template tail, "$`" the head and "$$" a single "$" when a
+  // string replacement is used; a callback keeps every payload byte intact.
+  const trickyNext = "/dash?q=$'$$$`$&$1";
+  const trickyName = "Ops $$ $' $` $&";
+  const lit = (v) => JSON.stringify(v)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+  const html = renderScannerPage({ origin: ORIGIN, next: trickyNext, siteName: trickyName });
+  assert.ok(html.startsWith("<!doctype html>"), "page head intact");
+  assert.ok(html.endsWith("</html>"), "page tail intact");
+  assert.ok(html.includes(`var NEXT = ${lit(trickyNext)};`), "next payload is byte-exact");
+  assert.ok(
+    html.includes(`var SITE_NAME = ${lit(trickyName)};`),
+    "site name payload is byte-exact",
+  );
+  assert.equal(html.split("<script>").length - 1, 2, "no duplicated template blocks from $' / $`");
+  // The inline page script still parses after the payload is spliced in.
+  const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
+  new Function(scripts[1]);
+});
+
+test("scanner page countdown is calibrated against serverNow (clockOffset)", () => {
+  const html = renderScannerPage({ origin: ORIGIN });
+  const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
+  const page = scripts[1];
+  assert.match(page, /var clockOffset = 0;/);
+  assert.match(page, /var left = Math\.max\(0, expiresAt - \(Date\.now\(\) \+ clockOffset\)\);/);
+  assert.ok(
+    page.includes("clockOffset = typeof data.serverNow === \"number\" ? data.serverNow - Date.now() : 0;"),
+    "refreshQr calibrates the local clock against the challenge serverNow",
+  );
+  // serverNow is part of the challenge response contract.
+  assert.ok(page.includes("clockOffset"));
+});
+
 test("Pages onRequest(context): forwards authenticated context.next(request), serves scanner page when unauthenticated", async () => {
   const db = new MockD1();
   db.exec(loadSchema());

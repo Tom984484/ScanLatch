@@ -659,6 +659,222 @@ test("single mode rejects member apply and probe reports single mode", async () 
   assert.equal(app.db.sqlite.prepare("SELECT COUNT(*) AS c FROM __scanlatch_requests").get().c, 0);
 });
 
+test("single mode blocks historic member sessions, member approvals and member session issuance", async () => {
+  const app = setup();
+  const challenge = await createChallenge(app);
+  const sid = challenge.data.sid;
+  const code = challenge.data.verify_code;
+
+  // Build up a fully approved, logged-in member while the site is still multi.
+  const apply = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, remark: "historic member" },
+  });
+  assert.equal((await app.fetch(apply.request, app.env, app.ctx)).status, 200);
+  const decide = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/decide",
+    action: "admin_decide",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: device.deviceId, decision: "approve" },
+    payloadFields: { targetDeviceId: device.deviceId, decision: "approve" },
+  });
+  assert.equal((await app.fetch(decide.request, app.env, app.ctx)).status, 200);
+  const approveMember = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, sid, verify_code: code },
+    payloadFields: { sid, verifyCode: code },
+  });
+  assert.equal((await app.fetch(approveMember.request, app.env, app.ctx)).status, 200);
+  const polled = await poll(app, { sid, cookies: challenge.cookies });
+  assert.equal(polled.res.status, 200);
+  assert.equal(polled.data.role, "member");
+  const memberCookie = `__Host-scanlatch_session=${polled.session}`;
+  assert.equal((await getProtected(app, "/dashboard", { Cookie: memberCookie })).status, 200);
+
+  // A second challenge is already approved by that member but not polled yet.
+  const staged = await createChallenge(app);
+  const stageApprove = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, sid: staged.data.sid, verify_code: staged.data.verify_code },
+    payloadFields: { sid: staged.data.sid, verifyCode: staged.data.verify_code },
+  });
+  assert.equal((await app.fetch(stageApprove.request, app.env, app.ctx)).status, 200);
+
+  // Flip the site to single mode (admin-only).
+  app.env = makeEnv(app.db, { SCANLATCH_ADMIN_KEYS: admin.spki, SCANLATCH_MODE: "single" });
+
+  // 1. The historic member session no longer authenticates.
+  const afterSwitch = await getProtected(app, "/dashboard", { Cookie: memberCookie });
+  assert.equal(afterSwitch.status, 401);
+  assert.equal((await afterSwitch.json()).error, "auth_required");
+
+  // 2. Probe no longer reports the historic grant as member.
+  const probe = await postJson(app, "/__scanlatch/probe", {
+    sid: staged.data.sid,
+    device_pubkey: device.spkiB64,
+  });
+  assert.equal(probe.status, 200);
+  assert.equal((await probe.json()).status, "none");
+
+  // 3. Polling the pre-approved challenge cannot mint a member session.
+  const blockedPoll = await poll(app, { sid: staged.data.sid, cookies: staged.cookies });
+  assert.equal(blockedPoll.res.status, 403);
+  assert.equal(blockedPoll.data.error, "access_denied");
+  assert.equal(blockedPoll.session, null);
+
+  // 4. A member key cannot approve a login challenge in single mode.
+  const fresh = await createChallenge(app);
+  const memberApprove = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: device.deviceId,
+    privateKey: device.privateKey,
+    extraBody: { device_pubkey: device.spkiB64, sid: fresh.data.sid, verify_code: fresh.data.verify_code },
+    payloadFields: { sid: fresh.data.sid, verifyCode: fresh.data.verify_code },
+  });
+  const memberApproveRes = await app.fetch(memberApprove.request, app.env, app.ctx);
+  assert.equal(memberApproveRes.status, 403);
+  assert.equal((await memberApproveRes.json()).error, "access_denied");
+
+  // 5. Admin login still works in single mode.
+  const adminChallenge = await createChallenge(app);
+  const adminApprove = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { sid: adminChallenge.data.sid, verify_code: adminChallenge.data.verify_code },
+    payloadFields: { sid: adminChallenge.data.sid, verifyCode: adminChallenge.data.verify_code },
+  });
+  assert.equal((await app.fetch(adminApprove.request, app.env, app.ctx)).status, 200);
+  const adminPoll = await poll(app, { sid: adminChallenge.data.sid, cookies: adminChallenge.cookies });
+  assert.equal(adminPoll.res.status, 200);
+  assert.equal(adminPoll.data.role, "admin");
+  assert.equal(
+    (await getProtected(app, "/dashboard", { Cookie: `__Host-scanlatch_session=${adminPoll.session}` })).status,
+    200,
+  );
+});
+
+test("expired member grant: probe drops to none and /apply re-opens a pending request (no deadlock)", async () => {
+  const app = setup();
+  const applicant = await createKeyIdentity(null);
+
+  const firstApply = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: applicant.deviceId,
+    privateKey: applicant.privateKey,
+    extraBody: { device_pubkey: applicant.spkiB64, remark: "first" },
+    headers: { "CF-Connecting-IP": "203.0.113.70" },
+  });
+  assert.equal((await app.fetch(firstApply.request, app.env, app.ctx)).status, 200);
+
+  const decide = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/decide",
+    action: "admin_decide",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: applicant.deviceId, decision: "approve" },
+    payloadFields: { targetDeviceId: applicant.deviceId, decision: "approve" },
+  });
+  assert.equal((await app.fetch(decide.request, app.env, app.ctx)).status, 200);
+
+  // Simulate the temporary grant running out (same row a time-based expiry leaves).
+  app.db.sqlite
+    .prepare("UPDATE __scanlatch_grants SET expires_at = ? WHERE origin = ? AND device_id = ?")
+    .run(Date.now() - 1000, ORIGIN, applicant.deviceId);
+
+  const probeChallenge = await createChallenge(app);
+  const probe = await postJson(app, "/__scanlatch/probe", {
+    sid: probeChallenge.data.sid,
+    device_pubkey: applicant.spkiB64,
+  });
+  assert.equal(probe.status, 200);
+  assert.equal((await probe.json()).status, "none", "an expired grant is not an active membership");
+
+  const reapply = await buildSignedRequest({
+    apiPath: "/__scanlatch/apply",
+    action: "access_apply",
+    actorId: applicant.deviceId,
+    privateKey: applicant.privateKey,
+    extraBody: { device_pubkey: applicant.spkiB64, remark: "renew me" },
+    headers: { "CF-Connecting-IP": "203.0.113.71" },
+  });
+  const reapplyRes = await app.fetch(reapply.request, app.env, app.ctx);
+  assert.equal(reapplyRes.status, 200, JSON.stringify(await reapplyRes.clone().json()));
+  assert.equal((await reapplyRes.json()).status, "pending", "an expired grant must not keep the request approved");
+
+  const row = app.db.sqlite
+    .prepare("SELECT status, client_ip, decided_by_kid, remark FROM __scanlatch_requests WHERE origin = ? AND device_id = ?")
+    .get(ORIGIN, applicant.deviceId);
+  assert.equal(row.status, "pending");
+  assert.equal(row.client_ip, "203.0.113.71", "client_ip is refreshed on conflict");
+  assert.equal(row.decided_by_kid, null);
+  assert.equal(row.remark, "renew me");
+
+  // The admin can approve the re-application and the member is active again.
+  const decideAgain = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/decide",
+    action: "admin_decide",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: applicant.deviceId, decision: "approve" },
+    payloadFields: { targetDeviceId: applicant.deviceId, decision: "approve" },
+  });
+  assert.equal((await app.fetch(decideAgain.request, app.env, app.ctx)).status, 200);
+  const grant = app.db.sqlite
+    .prepare("SELECT status, expires_at FROM __scanlatch_grants WHERE origin = ? AND device_id = ?")
+    .get(ORIGIN, applicant.deviceId);
+  assert.equal(grant.status, "active");
+  assert.equal(grant.expires_at, null);
+  const probeAfter = await postJson(app, "/__scanlatch/probe", {
+    sid: probeChallenge.data.sid,
+    device_pubkey: applicant.spkiB64,
+  });
+  assert.equal((await probeAfter.json()).status, "member");
+});
+
+test("reserved /__scanlatch namespace cannot be reached through letter case or percent-encoding", async () => {
+  const app = setup();
+  for (const path of [
+    "/__ScanLatch/login",
+    "/__SCANLATCH/login",
+    "/%5f_scanlatch/login",
+    "/%5f%5fscanlatch/poll",
+    "/__scanLatch",
+  ]) {
+    const res = await app.fetch(
+      new Request(`${ORIGIN}${path}`, {
+        method: "POST",
+        headers: requestHeaders({ Accept: "application/json", "Content-Type": "application/json" }),
+        body: "{}",
+      }),
+      app.env,
+      app.ctx,
+    );
+    assert.equal(res.status, 400, `${path} must be rejected outright`);
+    assert.equal((await res.json()).error, "invalid_path");
+  }
+  assert.equal(app.captured.length, 0, "no variant of the reserved namespace may reach upstream");
+
+  // The canonical lowercase path still works (and is handled by the gate, not upstream).
+  const canonical = await postJson(app, "/__scanlatch/probe", { sid: "bad" });
+  assert.equal(canonical.status, 400);
+  assert.equal((await canonical.json()).error, "invalid_request");
+  assert.equal(app.captured.length, 0);
+});
+
 test("logout is POST+same-origin, revokes session server-side, and GET logout is rejected", async () => {
   const app = setup();
   const challenge = await createChallenge(app);
@@ -781,6 +997,24 @@ test("admin purge: atomic site-wide revoke kills member and admin browser sessio
   const adminCookie = `__Host-scanlatch_session=${adminPoll.session}`;
   assert.equal((await getProtected(app, "/dashboard", { Cookie: adminCookie })).status, 200);
 
+  // An approved-but-unconsumed challenge is a live session grant until polled.
+  const orphan = await createChallenge(app);
+  const approveOrphan = await buildSignedRequest({
+    apiPath: "/__scanlatch/approve",
+    action: "login_approve",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { sid: orphan.data.sid, verify_code: orphan.data.verify_code },
+    payloadFields: { sid: orphan.data.sid, verifyCode: orphan.data.verify_code },
+  });
+  assert.equal((await app.fetch(approveOrphan.request, app.env, app.ctx)).status, 200);
+  assert.equal(
+    app.db.sqlite
+      .prepare("SELECT status FROM __scanlatch_challenges WHERE origin = ? AND sid = ?")
+      .get(ORIGIN, orphan.data.sid).status,
+    "approved",
+  );
+
   // A member-signed purge is rejected: only admin kids may purge.
   const roguePurge = await buildSignedRequest({
     apiPath: "/__scanlatch/admin/purge",
@@ -840,6 +1074,21 @@ test("admin purge: atomic site-wide revoke kills member and admin browser sessio
   assert.equal((await kickedMember.json()).error, "auth_required");
   const kickedAdmin = await getProtected(app, "/dashboard", { Cookie: adminCookie });
   assert.equal(kickedAdmin.status, 401);
+
+  // Every pending/approved challenge is denied by the purge, so polling an
+  // already-approved challenge can never mint a fresh session.
+  const orphanRow = app.db.sqlite
+    .prepare("SELECT status FROM __scanlatch_challenges WHERE origin = ? AND sid = ?")
+    .get(ORIGIN, orphan.data.sid);
+  assert.equal(orphanRow.status, "denied");
+  const orphanPoll = await poll(app, { sid: orphan.data.sid, cookies: orphan.cookies });
+  assert.equal(orphanPoll.res.status, 403);
+  assert.equal(orphanPoll.data.error, "access_denied");
+  assert.equal(orphanPoll.session, null, "no session cookie may be issued after a purge");
+  const liveChallengeStatuses = app.db.sqlite
+    .prepare("SELECT status FROM __scanlatch_challenges WHERE origin = ? AND status IN ('pending', 'approved')")
+    .all(ORIGIN);
+  assert.equal(liveChallengeStatuses.length, 0);
 
   // The revoked member lost authorization: cannot approve a new login.
   const fresh = await createChallenge(app);

@@ -152,6 +152,28 @@ test("origin/host bypass attempts return 403 origin_mismatch (preview, workers.d
   assert.equal(spoofedHostRes.status, 403);
 });
 
+test("Host header may spell out the origin's default port; other hosts or ports stay rejected", async () => {
+  const env = goodEnv();
+  const withDefaultPort = await call(env, "/", {
+    headers: requestHeaders({ Accept: "text/html", Host: "panel.example.com:443" }),
+  });
+  assert.equal(withDefaultPort.status, 200);
+  assert.match(withDefaultPort.headers.get("content-type"), /^text\/html/);
+
+  for (const host of [
+    "panel.example.com:80",
+    "panel.example.com:8443",
+    "panel.example.com.evil.example:443",
+    "evil.example:443",
+  ]) {
+    const res = await call(env, "/", {
+      headers: requestHeaders({ Accept: "text/html", Host: host }),
+    });
+    assert.equal(res.status, 403, `Host ${host} must be rejected`);
+    assert.equal((await res.json()).error, "origin_mismatch");
+  }
+});
+
 test("preview environment with missing env stays 503, not 403/200", async () => {
   const env = goodEnv({ SCANLATCH_ORIGIN: undefined });
   const app = makeApp(env);

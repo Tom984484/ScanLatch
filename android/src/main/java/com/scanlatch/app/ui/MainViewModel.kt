@@ -60,7 +60,11 @@ sealed interface ScanUiState {
         val probe: ProbeInfo,
     ) : ScanUiState
 
-    data class Pending(val origin: String, val message: String) : ScanUiState
+    data class Pending(
+        val origin: String,
+        val message: String,
+        val title: String = "已提交申请",
+    ) : ScanUiState
     data class Rejected(val origin: String, val message: String) : ScanUiState
     data class Success(val origin: String, val role: String) : ScanUiState
     data class Error(val title: String, val message: String) : ScanUiState
@@ -123,6 +127,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Server-calibrated millisecond clock; UI countdowns and grant expiry checks use this. */
     fun calibratedNow(): Long = api.calibratedNow()
+
+    /** Same clock, isolated to one site's calibration (clocks are tracked per origin). */
+    fun calibratedNow(origin: String): Long = api.calibratedNow(origin)
 
     /** True when this origin's signing key is hardware-bound to biometric authentication. */
     fun isHardwareBiometricBound(origin: String): Boolean =
@@ -624,7 +631,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val kid = site.kid ?: return
         runAdminAction(origin, "审批申请") { signer ->
             val grantExp = if (decision == "approve") {
-                if (durationMs == null) null else api.calibratedNow() + durationMs
+                if (durationMs == null) null else api.calibratedNow(origin) + durationMs
             } else {
                 null
             }
@@ -646,7 +653,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
         val kid = site.kid ?: return
         runAdminAction(origin, "续期设备") { signer ->
-            val grantExp = if (durationMs == null) null else api.calibratedNow() + durationMs
+            val grantExp = if (durationMs == null) null else api.calibratedNow(origin) + durationMs
             api.adminRenew(origin, signer, kid, targetDeviceId, grantExp)
             markGrantRenewedLocally(origin, targetDeviceId, grantExp)
         }
@@ -664,7 +671,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val grants = if (decision == "block") {
             current.grants.map {
                 if (it.deviceId == targetDeviceId) {
-                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow())
+                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow(origin))
                 } else {
                     it
                 }
@@ -682,7 +689,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = adminData.value[origin] ?: return
         val grants = current.grants.map {
             if (it.deviceId == targetDeviceId) {
-                it.copy(status = "revoked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow())
+                it.copy(status = "revoked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow(origin))
             } else {
                 it
             }
@@ -694,7 +701,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = adminData.value[origin] ?: return
         val grants = current.grants.map {
             if (it.deviceId == targetDeviceId) {
-                it.copy(expiresAt = grantExpMs, updatedAt = api.calibratedNow())
+                it.copy(expiresAt = grantExpMs, updatedAt = api.calibratedNow(origin))
             } else {
                 it
             }
@@ -883,7 +890,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val updated = sites.value.filterNot { it.origin == current.origin } + record
                 saveSites(updated)
                 scanState.value = if (status == "approved") {
-                    ScanUiState.Success(current.origin, "member")
+                    // This device already holds an active grant: nothing was queued
+                    // for approval — it has to rescan the browser QR to sign in.
+                    ScanUiState.Pending(
+                        current.origin,
+                        "该设备已获授权，请重新扫码登录",
+                        title = "设备已获授权",
+                    )
                 } else {
                     ScanUiState.Pending(
                         current.origin,

@@ -980,6 +980,8 @@ var qrcodegen;
   var sid = "";
   var state = "idle";
   var expiresAt = 0;
+  // serverNow - local clock: countdowns stay right even when the device clock is fast.
+  var clockOffset = 0;
   var pollTimer = null;
   var countdownTimer = null;
   var redirectTimer = null;
@@ -1096,7 +1098,7 @@ var qrcodegen;
   }
   function pad(n){ return n < 10 ? "0" + n : String(n); }
   function updateCountdown(){
-    var left = Math.max(0, expiresAt - Date.now());
+    var left = Math.max(0, expiresAt - (Date.now() + clockOffset));
     var total = Math.ceil(left / 1000);
     el("timer").textContent = pad(Math.floor(total / 60)) + ":" + pad(total % 60);
     el("timer").classList.toggle("low", left <= 20000);
@@ -1137,6 +1139,9 @@ var qrcodegen;
       }
       sid = data.sid;
       expiresAt = data.exp;
+      // Calibrate against the server clock so a fast local clock never shows
+      // "expired" early (or a slow one after the real expiry).
+      clockOffset = typeof data.serverNow === "number" ? data.serverNow - Date.now() : 0;
       if(data.next){ NEXT = data.next; }
       el("verify-code").textContent = data.verify_code || "--";
       renderQr(JSON.stringify(data.qr));
@@ -1216,8 +1221,10 @@ var qrcodegen;
 </html>`;
 
 export function renderScannerPage({ origin, next = "/", siteName = "" }) {
+  // Callback replacers: a JSON payload containing "$'" / "$`" / "$$" must be
+  // inserted literally, never interpreted as a String.replace() pattern.
   return HTML_HEAD
-    .replace("__ORIGIN_JSON__", scriptJson(origin))
-    .replace("__NEXT_JSON__", scriptJson(next))
-    .replace("__SITE_NAME_JSON__", scriptJson(typeof siteName === "string" ? siteName : ""));
+    .replace("__ORIGIN_JSON__", () => scriptJson(origin))
+    .replace("__NEXT_JSON__", () => scriptJson(next))
+    .replace("__SITE_NAME_JSON__", () => scriptJson(typeof siteName === "string" ? siteName : ""));
 }
