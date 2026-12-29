@@ -1835,6 +1835,13 @@ const __m6 = (() => {
 
 
 
+/**
+ * Inline brand favicon: the mark as an encoded SVG data URI, embedded in the
+ * scanner page only. The gate never intercepts or rewrites /favicon.ico, so the
+ * protected site's own icon is untouched once the browser is let through.
+ */
+const FAVICON_HREF = `data:image/svg+xml,${encodeURIComponent(MARK_SVG)}`;
+
 function scriptJson(value) {
   return JSON.stringify(value)
     .replace(/</g, "\\u003c")
@@ -1852,6 +1859,7 @@ const HTML_HEAD = `<!doctype html>
 <meta name="color-scheme" content="dark light">
 <meta name="robots" content="noindex,nofollow">
 <title>扫闩 ScanLatch · 安全门禁</title>
+<link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
 <style>
 :root{
   --bg:#050b18;--bg2:#081226;--card:#0b1730;--card2:#0f1f3d;--border:#1e3760;

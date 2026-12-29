@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderScannerPage } from "../src/ui.js";
+import { MARK_SVG } from "../src/brand.js";
 import { onRequest } from "../src/index.js";
 import { MockD1 } from "./helpers/mock-d1.mjs";
 import {
@@ -16,7 +17,9 @@ const admin = await createKeyIdentity("admin-ui");
 
 test("scanner page is self-contained and the embedded QR encoder produces a real symbol", () => {
   const html = renderScannerPage({ origin: ORIGIN, next: "/dashboard?tab=2" });
-  assert.ok(!/<link\b/i.test(html));
+  const linkTags = html.match(/<link\b[^>]*>/gi) ?? [];
+  assert.equal(linkTags.length, 1, "the inline brand favicon is the only <link>");
+  assert.ok(linkTags[0].startsWith('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,'));
   assert.ok(!/(?:src|href)\s*=\s*["']https?:\/\//i.test(html));
   assert.ok(!/@import\b/i.test(html));
   assert.ok(!/url\(\s*["']?https?:/i.test(html));
@@ -124,6 +127,18 @@ test("scanner page countdown is calibrated against serverNow (clockOffset)", () 
   );
   // serverNow is part of the challenge response contract.
   assert.ok(page.includes("clockOffset"));
+});
+
+test("scanner page embeds the inline SVG brand favicon as a data URI (no external request)", () => {
+  const html = renderScannerPage({ origin: ORIGIN, next: "/dashboard" });
+  const match = /<link rel="icon" type="image\/svg\+xml" href="(data:image\/svg\+xml,[^"]+)">/.exec(html);
+  assert.ok(match, "inline favicon link is present in <head>");
+  assert.ok(match[1].startsWith("data:image/svg+xml,%3Csvg"), "favicon is an encoded inline SVG");
+  const svg = decodeURIComponent(match[1].slice("data:image/svg+xml,".length));
+  assert.equal(svg, MARK_SVG, "the favicon is exactly the brand MARK_SVG");
+  assert.ok(html.indexOf(match[0]) < html.indexOf("</head>"), "link lives inside <head>");
+  assert.ok(!html.includes('href="https://') && !html.includes("href='https://"), "no external favicon URL");
+  assert.ok(!html.includes("favicon.ico"), "the page does not touch the site's /favicon.ico route");
 });
 
 test("Pages onRequest(context): forwards authenticated context.next(request), serves scanner page when unauthenticated", async () => {

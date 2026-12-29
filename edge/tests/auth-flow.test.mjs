@@ -106,7 +106,10 @@ test("unauthenticated split: GET+HTML gets zero-external-link scanner page witho
   const html = await page.text();
   assert.ok(html.includes("扫闩"));
   assert.ok(html.includes("qrcodegen"));
-  assert.ok(!/<link\b/i.test(html), "no external stylesheets/fonts");
+  const linkTags = html.match(/<link\b[^>]*>/gi) ?? [];
+  assert.equal(linkTags.length, 1, "only the inline favicon link is allowed");
+  assert.match(linkTags[0], /^<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+  assert.ok(!linkTags.some((tag) => /https?:\/\//i.test(tag)), "no external stylesheets/fonts");
   assert.ok(!/(?:src|href)\s*=\s*["']https?:\/\//i.test(html), "no external asset/link URLs");
   assert.ok(!/@import\b/i.test(html));
   assert.ok(!/url\(\s*["']?https?:/i.test(html));

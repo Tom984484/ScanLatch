@@ -74,7 +74,10 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   assert.match(gateRes.headers.get("content-type"), /^text\/html/);
   const gateHtml = await gateRes.text();
   assert.ok(gateHtml.includes("/__scanlatch/challenge"));
-  assert.ok(!/<link\b/i.test(gateHtml), "scanner page stays self-contained (zero external links)");
+  const linkTags = gateHtml.match(/<link\b[^>]*>/gi) ?? [];
+  assert.equal(linkTags.length, 1, "only the inline favicon link is allowed");
+  assert.match(linkTags[0], /^<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+  assert.ok(!linkTags.some((tag) => /https?:\/\//i.test(tag)), "scanner page stays self-contained (zero external links)");
 });
 
 test("demo worker bundle: authenticated status page exposes trusted headers, /api/me is 200, logout re-gates immediately", async () => {
