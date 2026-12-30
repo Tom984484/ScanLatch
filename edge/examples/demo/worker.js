@@ -13,15 +13,14 @@
  *   SCANLATCH_MODE            single（默认）| multi
  *   SCANLATCH_PUBLIC_PATHS    GET:/health（可选，验证白名单放行）
  *
- * 首次请求时 ensureSchema() 会在 D1 上幂等建表（每个 isolate 仅执行一次），
+ * 首次请求时 dispatch() 会在配置校验成功后用 ensureSchema() 幂等建表，
  * 因此不需要提前跑 wrangler d1 migrations apply。
  */
 
 import { withScanLatch } from "../../src/index.js";
-import { ensureSchema } from "../../src/db.js";
 
 const DEMO_NAME = "ScanLatch Demo Site";
-const DEMO_VERSION = "1.0.0";
+const DEMO_VERSION = "2.0.0";
 
 function jsonResponse(data, status = 200, extraHeaders = null) {
   const headers = new Headers({
@@ -100,11 +99,13 @@ async function d1Status(env) {
 function readIdentity(request) {
   const role = request.headers.get("X-ScanLatch-Role") || "";
   const actorId = request.headers.get("X-ScanLatch-Actor-Id") || "";
+  const policyLabel = request.headers.get("X-ScanLatch-Policy") || "";
   const grantExpRaw = request.headers.get("X-ScanLatch-Grant-Exp");
   const grantExp = grantExpRaw === null || grantExpRaw === "" ? null : Number(grantExpRaw);
   return {
     role,
     actorId,
+    policyLabel,
     grantExpRaw: grantExpRaw === null ? "" : grantExpRaw,
     grantExp: Number.isFinite(grantExp) ? grantExp : null,
   };
@@ -134,6 +135,7 @@ async function handleMe(request, env) {
     message: "受保护 API 放行：以下身份字段由 ScanLatch 中间件写入并已剥离伪造值。",
     role: identity.role,
     actor_id: identity.actorId,
+    policy: identity.policyLabel,
     grant_exp: identity.grantExp,
     grant_exp_raw: identity.grantExpRaw,
     grant_exp_iso: identity.grantExp === null ? null : new Date(identity.grantExp).toISOString(),
@@ -149,6 +151,7 @@ function renderHomePage(request, d1) {
   const now = Date.now();
   const role = identity.role || "—";
   const actor = identity.actorId || "—";
+  const policyLabel = identity.policyLabel || "—";
   const grantExpText = identity.grantExpRaw === "" ? "（空：管理员会话无授权到期）" : identity.grantExpRaw;
   const grantExpDate = identity.grantExp === null ? "—" : formatClock(identity.grantExp);
   const d1Label = d1.ok
@@ -197,7 +200,7 @@ function renderHomePage(request, d1) {
 </head>
 <body>
 <main>
-  <span class="badge">门禁已放行 · ScanLatch v1.0</span>
+  <span class="badge">门禁已放行 · ScanLatch v2.0.0</span>
   <h1>你已经通过扫码验证进入示例受保护站点</h1>
   <p class="lead">下面每一行都来自请求被中间件重写后的真实请求头。可以继续点按钮验证受保护 API、白名单公开接口与退出后是否立刻重新拦回扫码页。</p>
 
@@ -206,6 +209,7 @@ function renderHomePage(request, d1) {
     <table>
       <tr><td class="k">X-ScanLatch-Role</td><td><span class="pill">${escapeHtml(roleLabel)}</span> <code>${escapeHtml(role)}</code></td></tr>
       <tr><td class="k">X-ScanLatch-Actor-Id</td><td><code>${escapeHtml(actor)}</code></td></tr>
+      <tr><td class="k">X-ScanLatch-Policy</td><td><code>${escapeHtml(policyLabel)}</code></td></tr>
       <tr><td class="k">X-ScanLatch-Grant-Exp</td><td><code>${escapeHtml(grantExpText)}</code><br /><span class="hint">${escapeHtml(grantExpDate)}</span></td></tr>
       <tr><td class="k">页面渲染时服务器时间</td><td><code>${escapeHtml(formatClock(now))}</code><br /><span class="hint">毫秒时间戳 <code>${now}</code></span></td></tr>
       <tr><td class="k">浏览器当前时间</td><td><code id="client-clock">—</code></td></tr>
@@ -285,14 +289,5 @@ async function siteHandler(request, env) {
 const gatedFetch = withScanLatch(siteHandler);
 
 export default {
-  async fetch(request, env, ctx) {
-    if (env && env.SCANLATCH_DB) {
-      try {
-        await ensureSchema(env.SCANLATCH_DB);
-      } catch {
-        // The gate's own health check reports db_unavailable as a 503.
-      }
-    }
-    return gatedFetch(request, env, ctx);
-  },
+  fetch: gatedFetch,
 };

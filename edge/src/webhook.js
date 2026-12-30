@@ -151,3 +151,39 @@ export function buildApplyNotification({ origin, fingerprint, remark, createdAt 
     `时间(UTC): ${new Date(createdAt).toISOString()}`,
   ].join("\n");
 }
+
+function safeNoticeRemark(remark) {
+  return String(remark ?? "").replace(/[\r\n\t\u0000-\u001f\u007f]/g, " ").slice(0, 100);
+}
+
+/**
+ * Member-initiated leave / application withdrawal notification.
+ * `priorStatus` is "active" (leaving an authorized site) or "pending"
+ * (withdrawing a request that is still in the admin queue).
+ */
+export function buildMemberLeaveNotification({ origin, priorStatus, fingerprint, remark, at }) {
+  const safeRemark = safeNoticeRemark(remark);
+  const kind = priorStatus === "pending" ? "撤回待审批申请" : "主动退出站点";
+  const priorLabel = priorStatus === "pending" ? "pending（待审批）" : "active（已授权）";
+  return [
+    "ScanLatch: 成员主动退出站点 / 撤回申请通知",
+    `类型: ${kind}`,
+    `站点: ${origin}`,
+    `退前状态: ${priorLabel}`,
+    `设备短指纹: ${fingerprint}`,
+    `备注: ${safeRemark || "(无)"}`,
+    `时间(UTC): ${new Date(at).toISOString()}`,
+  ].join("\n");
+}
+
+/** Member-initiated browser logout notification (never includes raw session_id). */
+export function buildMemberLogoutNotification({ origin, memberId, sessionHandle, ip, at }) {
+  return [
+    "ScanLatch: 成员主动退出登录",
+    `站点: ${origin}`,
+    `成员 ID: ${memberId}`,
+    `会话句柄: ${sessionHandle}`,
+    `IP: ${ip || "(未知)"}`,
+    `时间(UTC): ${new Date(at).toISOString()}`,
+  ].join("\n");
+}

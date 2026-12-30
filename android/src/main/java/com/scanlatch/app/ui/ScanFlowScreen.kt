@@ -230,6 +230,33 @@ private fun ApprovalContent(
         )
         Spacer(Modifier.height(16.dp))
 
+        if (state.fromDeepLink) {
+            // Deep links are only a payload transport: the site is re-probed and
+            // the user must still confirm. Never trust the link itself.
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = colors.dangerSoft),
+                border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "请核验：若非本机刚刚发起，请拒绝",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.danger,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "此确认页由外部链接打开，仅用于本次登录请求的载荷传递。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
         Card(
             shape = RoundedCornerShape(22.dp),
             colors = CardDefaults.cardColors(containerColor = colors.card),

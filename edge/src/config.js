@@ -4,6 +4,7 @@
  */
 
 import { canonicalizeOrigin, parseProtectPaths, parsePublicPaths } from "./origin.js";
+import { matchesPathPrefix, parseCommaPaths } from "./path-policy.js";
 import { parseAdminKeys, utf8, sha256B64url } from "./crypto.js";
 
 export const CONFIG_ERROR_HEADER = "X-ScanLatch-Config-Error";
@@ -107,7 +108,10 @@ export async function loadConfig(env) {
 
   const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
-  const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  const notifyWebhook = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  // SCANLATCH_WEBHOOK_URL is an accepted alias for the documented variable.
+  const aliasWebhook = typeof source.SCANLATCH_WEBHOOK_URL === "string" ? source.SCANLATCH_WEBHOOK_URL.trim() : "";
+  const webhookRaw = notifyWebhook || aliasWebhook;
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
   const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
@@ -121,6 +125,32 @@ export async function loadConfig(env) {
     throw new ConfigError("invalid_protect_paths");
   }
 
+  // SCANLATCH_ADMIN_ONLY_PATHS: optional comma-separated pure path prefixes
+  // (no METHOD:, no ?query). Same strict Fail-Closed rules as PROTECT_PATHS:
+  // any malformed entry -> 503 invalid_admin_only_paths.
+  let adminOnlyPaths;
+  try {
+    adminOnlyPaths = parseCommaPaths(source.SCANLATCH_ADMIN_ONLY_PATHS, {
+      code: "invalid_admin_only_paths",
+    });
+  } catch {
+    throw new ConfigError("invalid_admin_only_paths");
+  }
+
+  const publicPaths = parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS);
+
+  // A public whitelist entry that hits an admin-only prefix is a contradictory
+  // configuration: refuse to boot rather than guess which rule wins.
+  if (adminOnlyPaths && adminOnlyPaths.length > 0) {
+    for (const entry of publicPaths) {
+      const colon = entry.indexOf(":");
+      const publicPath = colon >= 0 ? entry.slice(colon + 1) : entry;
+      if (matchesPathPrefix(publicPath, adminOnlyPaths)) {
+        throw new ConfigError("conflicting_path_config");
+      }
+    }
+  }
+
   return Object.freeze({
     origin,
     adminEntries: admin.entries,
@@ -130,8 +160,9 @@ export async function loadConfig(env) {
     sessionSecretBytes: utf8(sessionSecret),
     db,
     mode: modeRaw,
-    publicPaths: parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS),
+    publicPaths,
     protectPaths,
+    adminOnlyPaths,
     sessionTtlSeconds: ttlSeconds,
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,

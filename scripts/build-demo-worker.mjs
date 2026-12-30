@@ -276,36 +276,15 @@ const SNIPPET_HEADER = `/**
 function buildSnippetBundle() {
   const graph = collectModules(GATE_ENTRY);
   const gateId = moduleIdFor(graph, "edge/src/index.js");
-  const dbId = moduleIdFor(graph, "edge/src/db.js");
   const wrapper = `/* ======================= public wrapper: withScanLatch(target) ======================= */
 const __scanlatchGate = __m${gateId}.withScanLatch;
-const __scanlatchEnsureSchema = __m${dbId}.ensureSchema;
-
-function __scanlatchBoot(env) {
-  var db = env && env.SCANLATCH_DB;
-  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") return null;
-  try {
-    return __scanlatchEnsureSchema(db);
-  } catch (_) {
-    return null;
-  }
-}
-
-function __scanlatchGuard(guarded, request, env, ctx) {
-  var ready = __scanlatchBoot(env);
-  if (!ready) return guarded(request, env, ctx);
-  return Promise.resolve(ready).then(
-    function () { return guarded(request, env, ctx); },
-    function () { return guarded(request, env, ctx); },
-  );
-}
 
 function __scanlatchWrapFetch(owner, fetchImpl) {
   var guarded = __scanlatchGate(function (request, env, ctx) {
     return fetchImpl.call(owner, request, env, ctx);
   });
   return function scanlatchFetch(request, env, ctx) {
-    return __scanlatchGuard(guarded, request, env, ctx);
+    return guarded(request, env, ctx);
   };
 }
 

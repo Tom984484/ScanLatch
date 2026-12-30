@@ -70,6 +70,14 @@ class SiteListTest {
     }
 
     @Test
+    fun pinnedSitesSortAboveUnpinnedRegardlessOfAddedAt() {
+        val pinnedOld = oldest.copy(pinned = true)
+        val order = sortSitesByAddedAtDesc(listOf(newest, middle, pinnedOld))
+        assertEquals("pinned site is on top", pinnedOld.origin, order.first().origin)
+        assertEquals(listOf(newest.origin, middle.origin), order.drop(1).map { it.origin })
+    }
+
+    @Test
     fun stateUpdatesKeepAddedAtSoOrderNeverChanges() {
         val renamed = middle.copy(displayName = "重命名", isCustomName = true)
         val refreshed = middle.copy(pendingCount = 4)

@@ -82,6 +82,7 @@ button:disabled{opacity:.55;cursor:default}
 .btn-primary{background:linear-gradient(145deg,var(--accent-strong),var(--accent));color:var(--accent-ink);flex:1;box-shadow:0 8px 22px rgba(1,87,247,.24)}
 .btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
 .btn-ghost:hover{color:var(--text)}
+.actions a.btn-ghost{text-decoration:none;display:inline-flex;align-items:center;white-space:nowrap}
 .center{text-align:center}
 .gfoot{margin:14px 0 2px;text-align:center;font-size:12px;line-height:1.6;color:var(--muted);opacity:.78}
 .gfoot a{color:inherit;text-decoration:none}
@@ -118,7 +119,7 @@ button:disabled{opacity:.55;cursor:default}
         </div>
         <div class="statusrow" aria-live="polite"><span class="spinner" id="wait-spinner"></span><span id="status-text">请使用扫闩 App 扫码</span><span>·</span><span id="timer" class="timer">02:00</span></div>
       </div>
-      <div class="actions"><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
+      <div class="actions"><a id="btn-open-app" class="btn-ghost hidden" href="#" rel="noopener">在本机 App 中确认</a><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
     </section>
 
     <section id="panel-success" class="panel center hidden" aria-live="assertive">
@@ -1019,6 +1020,7 @@ var qrcodegen;
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
        code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths" ||
+       code === "invalid_admin_only_paths" || code === "conflicting_path_config" || code === "schema_migration_failed" ||
        code === "invalid_session_ttl" || code === "invalid_audit_retention_days"){
       return ["站点门禁未就绪", "错误码：" + code];
     }
@@ -1030,6 +1032,15 @@ var qrcodegen;
     }
     if(code === "challenge_expired"){
       return ["二维码已过期", "请点击刷新。"];
+    }
+    if(code === "device_revoked"){
+      return ["设备授权已吊销", "请联系管理员重新授予访问权限。"];
+    }
+    if(code === "access_denied"){
+      return ["没有访问权限", "当前设备无权访问该站点。"];
+    }
+    if(code === "single_mode_only"){
+      return ["站点未开放成员访问", "该站点仅允许管理员访问。"];
     }
     return ["无法继续", "请求失败（" + code + "）"];
   }
@@ -1113,6 +1124,7 @@ var qrcodegen;
       el("status-text").textContent = "二维码已过期，点击刷新";
       el("wait-spinner").classList.add("hidden");
       el("btn-refresh").classList.remove("hidden");
+      el("btn-open-app").classList.add("hidden");
     }
   }
   function startWaiting(){
@@ -1150,12 +1162,32 @@ var qrcodegen;
       if(data.next){ NEXT = data.next; }
       el("verify-code").textContent = data.verify_code || "--";
       renderQr(JSON.stringify(data.qr));
+      setDeepLink(data.qr);
       show("panel-qr");
       startWaiting();
     } catch(err){
       showError("无法连接站点", "请检查网络后重试。", "", true);
     }
   }
+  // Deep link to the Android app: same fields as the QR payload (v, origin,
+  // sid, code, exp). The app re-probes the site and still requires a final
+  // on-device confirmation, so the link itself is never trusted.
+  function setDeepLink(qr){
+    var link = el("btn-open-app");
+    if(!link || !qr) return;
+    if(typeof qr.origin !== "string" || typeof qr.sid !== "string" || typeof qr.code !== "string" || typeof qr.exp !== "number") return;
+    // The scanlatch:// deep link button is offered to Android mobile browsers
+    // only. Desktop browsers and non-Android devices keep it hidden.
+    var isAndroid = /Android/i.test(navigator.userAgent || "");
+    if(!isAndroid){ link.classList.add("hidden"); return; }
+    link.setAttribute("href", "scanlatch://approve?v=" + encodeURIComponent(String(qr.v)) +
+      "&origin=" + encodeURIComponent(qr.origin) +
+      "&sid=" + encodeURIComponent(qr.sid) +
+      "&code=" + encodeURIComponent(qr.code) +
+      "&exp=" + encodeURIComponent(String(qr.exp)));
+    link.classList.remove("hidden");
+  }
+
   async function poll(){
     if(state !== "waiting" || !sid) return;
     pollTimer = null;
@@ -1187,6 +1219,7 @@ var qrcodegen;
           el("status-text").textContent = res.status === 410 ? "二维码已过期，点击刷新" : "浏览器绑定失效，请刷新";
           el("wait-spinner").classList.add("hidden");
           el("btn-refresh").classList.remove("hidden");
+          el("btn-open-app").classList.add("hidden");
           if(res.status === 403){
             var m = apiMessage(res.status, data);
             el("status-text").textContent = m[1];
@@ -1234,4 +1267,12 @@ export function renderScannerPage({ origin, next = "/", siteName = "" }) {
     __SITE_NAME_JSON__: scriptJson(typeof siteName === "string" ? siteName : ""),
   };
   return HTML_HEAD.replace(/__(?:ORIGIN|NEXT|SITE_NAME)_JSON__/g, (token) => values[token]);
+}
+
+/**
+ * Whether the scanner page should reveal the "在本机 App 中确认" deep-link
+ * button for this User-Agent: Android mobile browsers only.
+ */
+export function shouldOfferAppDeepLink(userAgent) {
+  return /Android/i.test(typeof userAgent === "string" ? userAgent : "");
 }

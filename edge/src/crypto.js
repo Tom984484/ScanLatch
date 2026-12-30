@@ -132,8 +132,8 @@ export async function deriveDeviceIdentity(spkiB64url) {
 }
 
 export async function fingerprintFromSpki(spkiB64url) {
-  const { spkiBytes } = await importSpkiPublicKey(spkiB64url);
-  const digest = await sha256(spkiBytes);
+  const { bytes } = await importSpkiPublicKey(spkiB64url);
+  const digest = await sha256(bytes);
   return `${bytesToHex(digest.slice(0, 2)).toUpperCase()}-${bytesToHex(digest.slice(2, 4)).toUpperCase()}`;
 }
 

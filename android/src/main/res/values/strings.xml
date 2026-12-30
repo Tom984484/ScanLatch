@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">扫闩 ScanLatch</string>
+    <string name="shortcut_scan_short">扫一扫</string>
+    <string name="shortcut_scan_long">扫一扫 · 批准登录</string>
+    <string name="shortcut_scan_disabled">已停用</string>
+    <string name="tile_scan_label">扫一扫</string>
 </resources>

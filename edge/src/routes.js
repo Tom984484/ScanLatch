@@ -15,10 +15,25 @@
  *   - admin_audit_list: category (all|login|access|admin|security), optional
  *                       before_id + limit (default 30, max 100)
  *   - admin_audit_delete: ids[] (1..100) | clear_all=true | category (not all)
+ *   - admin_policy_list: no extra fields (templates + active grant counts)
+ *   - admin_policy_upsert: policy_id, name, description?, allow_paths[],
+ *                          deny_paths[], methods[] (default ["*"])
+ *   - admin_policy_delete: policy_id (409 policy_in_use while active grants exist)
+ *   - admin_grant_policy: target_device_id, policy_id (null = clear)
+ *   - admin_grant_remark: target_device_id, remark ("" clears; control chars or
+ *                         > 100 chars are 400 invalid_remark)
+ *   - admin_grant_delete: target_device_id (only status='revoked'; active ->
+ *                         409 grant_not_active, blocked -> 409 grant_blocked)
+ *   - admin_session_list: no extra fields (masked session_handle, never session_id)
+ *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
+ *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
+ *   - member_status: device_pubkey (read-only status of the signing device)
+ *   - member_leave: device_pubkey (leave the site / withdraw a pending request)
  */
 
 import {
   buildPayload,
+  bytesToHex,
   constantTimeEqual,
   cleanText,
   createBindCookie,
@@ -28,8 +43,10 @@ import {
   randomToken,
   randomVerifyCode,
   sanitizeRemark,
+  sha256,
   sha256B64url,
   signSessionCookie,
+  utf8,
   validDeviceId,
   validNonce,
   validSid,
@@ -37,7 +54,8 @@ import {
   verifySessionCookie,
   verifySignature,
 } from "./crypto.js";
-import { sanitizeNext } from "./origin.js";
+import { acceptsHtml, sanitizeNext } from "./origin.js";
+import { validPolicyId, validatePolicyMethods, validatePolicyPaths } from "./path-policy.js";
 import { changesOf, scheduleCleanup, UniqueConstraintError } from "./db.js";
 import {
   AUDIT_DELETE_ACTION,
@@ -47,10 +65,35 @@ import {
   AUDIT_LIST_PATH,
   AUDIT_PAGE_DEFAULT_LIMIT,
   AUDIT_PAGE_MAX_LIMIT,
+  GRANT_DELETE_ACTION,
+  GRANT_DELETE_PATH,
+  GRANT_POLICY_ACTION,
+  GRANT_POLICY_PATH,
+  GRANT_REMARK_ACTION,
+  GRANT_REMARK_PATH,
+  MEMBER_LEAVE_ACTION,
+  MEMBER_LEAVE_PATH,
+  MEMBER_STATUS_ACTION,
+  MEMBER_STATUS_PATH,
+  POLICY_DELETE_ACTION,
+  POLICY_DELETE_PATH,
+  POLICY_LIST_ACTION,
+  POLICY_LIST_PATH,
+  POLICY_UPSERT_ACTION,
+  POLICY_UPSERT_PATH,
+  SESSION_LIST_ACTION,
+  SESSION_LIST_PATH,
+  SESSION_REVOKE_ACTION,
+  SESSION_REVOKE_PATH,
   isAuditCategory,
 } from "./protocol.js";
 import { renderScannerPage } from "./ui.js";
-import { buildApplyNotification, sendWebhook } from "./webhook.js";
+import {
+  buildApplyNotification,
+  buildMemberLeaveNotification,
+  buildMemberLogoutNotification,
+  sendWebhook,
+} from "./webhook.js";
 
 export const SESSION_COOKIE = "__Host-scanlatch_session";
 export const BIND_COOKIE = "__Host-scanlatch_bind";
@@ -64,6 +107,28 @@ const MAX_EXP_AHEAD_MS = 60_000 + CLOCK_SKEW_MS;
 const MAX_PENDING_REQUESTS = 50;
 const APPLY_RATE_WINDOW_MS = 10 * 60 * 1000;
 const APPLY_RATE_MAX = 5;
+
+/**
+ * Every admin action is its own signature domain: the signed payload binds
+ * `action` + `apiPath`, and only these exact names may be verified against
+ * config.adminKeysMap. Unknown actions fall through to 401 invalid_signature.
+ */
+const ADMIN_SIGNED_ACTIONS = new Set([
+  "admin_list",
+  "admin_decide",
+  "admin_revoke",
+  "admin_purge",
+  AUDIT_LIST_ACTION,
+  AUDIT_DELETE_ACTION,
+  POLICY_LIST_ACTION,
+  POLICY_UPSERT_ACTION,
+  POLICY_DELETE_ACTION,
+  SESSION_LIST_ACTION,
+  SESSION_REVOKE_ACTION,
+  GRANT_POLICY_ACTION,
+  GRANT_REMARK_ACTION,
+  GRANT_DELETE_ACTION,
+]);
 
 const LOGIN_CSP =
   "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'";
@@ -191,6 +256,18 @@ async function readJsonBody(request) {
   }
   if (bytes.length > MAX_BODY_BYTES) throw new ApiError(413, "payload_too_large");
   if (bytes.length === 0) return { bytes, body: {} };
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    pathname = "";
+  }
+  if (request.method === "POST" && pathname.startsWith("/__scanlatch/admin/")) {
+    const contentType = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      throw new ApiError(415, "invalid_content_type");
+    }
+  }
   let parsed;
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes));
@@ -223,6 +300,24 @@ function requireString(value, code = "invalid_request") {
 
 function validTargetId(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(value);
+}
+
+/** Same 100-char cap and whitespace normalisation as sanitizeRemark(). */
+const MAX_REMARK_CHARS = 100;
+
+/**
+ * Explicit admin remark edit. Unlike access_apply (where a member's free text
+ * is silently cleaned) an admin edit must never be silently truncated or have
+ * control characters stripped: both are rejected with 400 invalid_remark.
+ * Normalisation / length are the same as the stored v1 remark; "" clears it.
+ */
+function parseAdminRemark(raw) {
+  if (typeof raw !== "string") throw new ApiError(400, "invalid_remark");
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new ApiError(400, "invalid_remark");
+  if (raw.replace(/\s+/g, " ").trim().length > MAX_REMARK_CHARS) {
+    throw new ApiError(400, "invalid_remark");
+  }
+  return sanitizeRemark(raw);
 }
 
 function expireWindowValid(expMs, now) {
@@ -267,19 +362,12 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
 
   let key;
   let signer;
-  if (
-    action === "admin_list" ||
-    action === "admin_decide" ||
-    action === "admin_revoke" ||
-    action === "admin_purge" ||
-    action === AUDIT_LIST_ACTION ||
-    action === AUDIT_DELETE_ACTION
-  ) {
+  if (ADMIN_SIGNED_ACTIONS.has(action)) {
     const admin = config.adminKeysMap.get(actorId);
     if (!admin) throw new ApiError(401, "invalid_signature");
     key = admin.key;
     signer = { role: "admin", actorId };
-  } else if (action === "access_apply") {
+  } else if (action === "access_apply" || action === MEMBER_STATUS_ACTION || action === MEMBER_LEAVE_ACTION) {
     if (typeof body.device_pubkey !== "string" || !body.device_pubkey) {
       throw new ApiError(401, "invalid_signature");
     }
@@ -455,7 +543,7 @@ async function handlePoll(request, config, repo) {
     if (!config.adminKeysMap.has(actorId)) throw new ApiError(403, "access_denied");
   } else if (role === "member") {
     // single mode is admin-only: never issue a member session.
-    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
+    if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
     const grant = await repo.getGrant(actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -480,6 +568,7 @@ async function handlePoll(request, config, repo) {
   }
 
   const sessionId = await deriveSessionId(config.sessionSecretBytes, config.origin, sid);
+  const sessionHandle = await sessionHandleOf(config.origin, sessionId);
   const cookieValue = await signSessionCookie(sessionId, config.sessionSecretBytes, config.origin);
   const ttlSeconds = Math.max(1, Math.floor((sessionExpiresAt - now) / 1000));
   const currentIp = clientIpOf(request) || challenge.client_ip;
@@ -490,6 +579,7 @@ async function handlePoll(request, config, repo) {
     bindHash,
     now,
     sessionId,
+    sessionHandle,
     role,
     actorId,
     grantVersion,
@@ -618,7 +708,7 @@ async function handleApprove(request, config, repo, configCtx) {
   let grantExp = null;
   if (signed.signer.role === "member") {
     // single mode is admin-only: a member key must not approve a login.
-    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
+    if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
     const grant = await repo.getGrant(signed.actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -663,7 +753,6 @@ async function handleApprove(request, config, repo, configCtx) {
 }
 
 async function handleApply(request, config, ctx, repo) {
-  if (config.mode !== "multi") throw new ApiError(403, "access_denied");
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
   const now = Date.now();
@@ -678,6 +767,9 @@ async function handleApply(request, config, ctx, repo) {
     fields: {},
     now,
   });
+  // Mode checks run only after authentication, so single mode is never an
+  // unauthenticated oracle.
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   if (signed.signer.role !== "member") throw new ApiError(403, "access_denied");
 
   const deviceId = signed.actorId;
@@ -750,6 +842,162 @@ async function handleApply(request, config, ctx, repo) {
   return jsonResponse({ ok: true, status: finalStatus, serverNow: now });
 }
 
+/* ---------------------- v2: member self-service --------------------------- */
+
+/**
+ * Derive the member-facing status from the grant + request rows. The enum is
+ * fixed: active | pending | rejected | revoked | blocked | unknown.
+ */
+function memberStatusOf(grant, requestRow, now, mode) {
+  const grantStatus = typeof grant?.status === "string" ? grant.status : "";
+  const requestStatus = typeof requestRow?.status === "string" ? requestRow.status : "";
+  const policyId = grant?.policy_id ?? null;
+  const expiresAt = grant?.expires_at ?? null;
+  const base = { policyId, expiresAt };
+  if (grantStatus === "blocked" || requestStatus === "blocked") return { status: "blocked", ...base };
+  const grantUnexpired = expiresAt === null || expiresAt === undefined || Number(expiresAt) > now;
+  if (mode === "multi" && grantStatus === "active" && grantUnexpired) {
+    return { status: "active", ...base };
+  }
+  // Everything below only applies to multi mode (single mode is admin-only:
+  // a historical pending/rejected request must never read as a live state —
+  // same rule as /probe).
+  if (mode === "multi") {
+    if (requestStatus === "pending") return { status: "pending", ...base };
+    if (requestStatus === "rejected") return { status: "rejected", ...base };
+  }
+  // An expired active grant is no longer usable: report it as revoked.
+  if ((grantStatus === "active" && !grantUnexpired) || grantStatus === "revoked" || requestStatus === "revoked") {
+    return { status: "revoked", ...base };
+  }
+  return { status: "unknown", ...base };
+}
+
+/**
+ * Hardware-signed read-only status for the signer's own device. Uses the same
+ * scanlatch-v1 envelope (member signature over actor_id === derived device_id)
+ * and burns the nonce so a captured request cannot be replayed.
+ */
+async function handleMemberStatus(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: MEMBER_STATUS_ACTION,
+    apiPath: MEMBER_STATUS_PATH,
+    fields: {},
+    now,
+  });
+  if (signed.signer.role !== "member") throw new ApiError(401, "invalid_signature");
+
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  const [grant, requestRow] = await Promise.all([
+    repo.getGrant(signed.actorId),
+    repo.getRequest(signed.actorId),
+  ]);
+  const state = memberStatusOf(grant, requestRow, now, config.mode);
+  const policy = state.policyId ? await repo.getPolicy(state.policyId) : null;
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    mode: config.mode,
+    device_id: signed.actorId,
+    fingerprint: signed.signer.fingerprint,
+    status: state.status,
+    policy_id: state.policyId,
+    policy_name: policy ? policy.name : null,
+    expires_at: state.expiresAt,
+    serverNow: now,
+  });
+}
+
+/**
+ * Member-initiated leave (active grant) or application withdrawal (pending
+ * request). One D1 batch performs every state change, the audit insert and the
+ * nonce consumption. An optional admin webhook is sent asynchronously.
+ */
+async function handleMemberLeave(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: MEMBER_LEAVE_ACTION,
+    apiPath: MEMBER_LEAVE_PATH,
+    fields: {},
+    now,
+  });
+  if (signed.signer.role !== "member") throw new ApiError(401, "invalid_signature");
+  const deviceId = signed.actorId;
+
+  // Read-only hints for the webhook text and the response. The batch itself
+  // re-checks the row state in SQL, so a concurrent decision cannot cause a
+  // wrong transition.
+  const [grantBefore, requestBefore] = await Promise.all([
+    repo.getGrant(deviceId),
+    repo.getRequest(deviceId),
+  ]);
+  // Hint only: an expired active grant is not a live authorisation, so the
+  // webhook text must not say prior_status "active" for it. The batch repeats
+  // the same expiry guard in SQL.
+  const grantUnexpiredActive = grantBefore?.status === "active" &&
+    (grantBefore.expires_at === null || grantBefore.expires_at === undefined ||
+      Number(grantBefore.expires_at) > now);
+  const hintStatus = grantUnexpiredActive
+    ? "active"
+    : requestBefore?.status === "pending" ? "pending" : "none";
+  const hintRemark = String(
+    (hintStatus === "active" ? grantBefore?.remark : requestBefore?.remark) ?? "",
+  ).slice(0, 200);
+
+  const results = await runBatch(repo.memberLeave({
+    deviceId,
+    fingerprint: signed.signer.fingerprint,
+    clientIp: clientIpOf(request),
+    now,
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results: [auditLeave, grant, sessions, requestFromActive, auditWithdraw, requestPending, nonce]
+  const revokedGrant = changesOf(results[1]) > 0;
+  const withdrew = changesOf(results[5]) > 0;
+  const priorStatus = revokedGrant ? "active" : withdrew ? "pending" : "none";
+
+  if (priorStatus !== "none") {
+    scheduleAdminWebhook(ctx, config, buildMemberLeaveNotification({
+      origin: config.origin,
+      priorStatus,
+      fingerprint: signed.signer.fingerprint,
+      remark: hintRemark,
+      at: now,
+    }));
+  }
+
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    mode: config.mode,
+    device_id: deviceId,
+    fingerprint: signed.signer.fingerprint,
+    prior_status: priorStatus,
+    changed: priorStatus !== "none",
+    serverNow: now,
+  });
+}
+
 function publicAuditRow(row) {
   let detail = {};
   try {
@@ -807,6 +1055,7 @@ async function handleAdminList(request, config, ctx, repo) {
       client_ip: row.client_ip,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      policy_id: row.policy_id ?? null,
     })),
     pending_count: pendingRows.length,
     grants: grantRows.map((row) => ({
@@ -819,6 +1068,7 @@ async function handleAdminList(request, config, ctx, repo) {
       granted_by_kid: row.granted_by_kid,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      policy_id: row.policy_id ?? null,
     })),
     audit: auditRows.map(publicAuditRow),
   });
@@ -851,6 +1101,25 @@ async function handleAdminDecide(request, config, repo) {
   const grantExpLine = grantExpRaw === null ? "" : String(grantExpRaw);
   const decidedStatus = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "blocked";
 
+  // policy_id compatibility contract (v1.0.0 clients omit the field):
+  //   undefined  -> leave the grant's template untouched (never clear it)
+  //   null / ""  -> normalize to SQL NULL (back to v1 compatible access)
+  //   non-empty  -> must be a valid existing template id (checked below)
+  let policyApply = false;
+  let policyId = null;
+  if (body.policy_id !== undefined) {
+    if (body.policy_id === null || body.policy_id === "") {
+      policyApply = true;
+      policyId = null;
+    } else if (typeof body.policy_id === "string" && validPolicyId(body.policy_id)) {
+      policyApply = true;
+      policyId = body.policy_id;
+    } else {
+      throw new ApiError(400, "invalid_policy_id");
+    }
+    if (decision !== "approve") throw new ApiError(400, "invalid_request");
+  }
+
   const signed = await verifySignedRequest({
     request,
     bytes,
@@ -866,6 +1135,10 @@ async function handleAdminDecide(request, config, repo) {
     },
     now,
   });
+  if (policyApply && config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+
+  const detail = { decision, grant_exp_ms: grantExpRaw };
+  if (policyApply) detail.policy_id = policyId;
 
   const results = await runBatch(repo.adminDecide({
     decision,
@@ -874,20 +1147,30 @@ async function handleAdminDecide(request, config, repo) {
     actorId: signed.actorId,
     now,
     grantExp: grantExpRaw,
-    detailJson: JSON.stringify({ decision, grant_exp_ms: grantExpRaw }),
+    policyApply,
+    policyId,
+    detailJson: JSON.stringify(detail),
     clientIp: clientIpOf(request),
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "already_decided");
+  if (changesOf(results[0]) === 0) {
+    if (policyApply && policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    throw new ApiError(409, "already_decided");
+  }
 
-  return jsonResponse({
+  const response = {
     ok: true,
     decision,
     target_device_id: body.target_device_id,
     grant_exp_ms: grantExpRaw,
     serverNow: now,
-  });
+  };
+  if (policyApply) response.policy_id = policyId;
+  return jsonResponse(response);
 }
 
 async function handleAdminRevoke(request, config, repo) {
@@ -927,9 +1210,15 @@ async function handleAdminRevoke(request, config, repo) {
     now,
   });
 
-  const grant = await repo.getGrant(body.target_device_id);
-  if (!grant) throw new ApiError(404, "grant_not_found");
-  if (grant.status !== "active") throw new ApiError(409, "grant_not_active");
+  // No pre-read: the batch (grant UPDATE + audit + nonce INSERT) always runs,
+  // so a verified 404/409 also consumes the nonce. A captured request can
+  // therefore never be replayed. Only when the UPDATE matched 0 rows do we
+  // re-read the grant to tell "missing" apart from "not active".
+  const classifyGrantMiss = async () => {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    throw new ApiError(409, "grant_not_active");
+  };
 
   if (isRenew) {
     const results = await runBatch(repo.adminRenew({
@@ -942,7 +1231,7 @@ async function handleAdminRevoke(request, config, repo) {
       nonce: signed.nonce,
       nonceExpiresAt: signed.nonceExpiresAt,
     }));
-    if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+    if (changesOf(results[0]) === 0) await classifyGrantMiss();
     return jsonResponse({
       ok: true,
       action: "renew",
@@ -961,7 +1250,7 @@ async function handleAdminRevoke(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+  if (changesOf(results[0]) === 0) await classifyGrantMiss();
   return jsonResponse({
     ok: true,
     action: "revoke",
@@ -1146,7 +1435,15 @@ async function handleAdminAuditDelete(request, config, repo) {
   });
 }
 
-async function handleLogout(request, config, repo) {
+/** Fire-and-forget admin notification; webhook failure never blocks the caller. */
+function scheduleAdminWebhook(ctx, config, text) {
+  if (!config.notifyWebhook) return;
+  const task = sendWebhook(config.notifyWebhook, text).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+  else void task;
+}
+
+async function handleLogout(request, config, ctx, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
   const now = Date.now();
@@ -1156,19 +1453,479 @@ async function handleLogout(request, config, repo) {
   if (sessionId) {
     const session = await repo.getSession(sessionId);
     if (session && session.revoked_at === null) {
-      await runBatch(repo.revokeSession({
+      const sessionHandle = await sessionHandleOf(config.origin, sessionId);
+      const ip = clientIpOf(request);
+      const results = await runBatch(repo.revokeSession({
         sessionId,
+        sessionHandle,
         actorId: session.actor_id,
         now,
-        clientIp: clientIpOf(request),
+        clientIp: ip,
       }));
+      // Keep the existing session_revoked audit; additionally tell the admin
+      // when a member logs out of a browser session (16-hex handle only).
+      if (
+        changesOf(results[0]) > 0 &&
+        session.role === "member" &&
+        config.notifyWebhook
+      ) {
+        scheduleAdminWebhook(ctx, config, buildMemberLogoutNotification({
+          origin: config.origin,
+          memberId: session.actor_id,
+          sessionHandle,
+          ip,
+          at: now,
+        }));
+      }
     }
   }
 
   const headers = new Headers();
   headers.append("set-cookie", clearSessionCookieHeader());
   headers.append("set-cookie", clearBindCookieHeader());
+  if (acceptsHtml(request.headers.get("Accept"))) {
+    // A native same-origin form post: redirect the browser back to the
+    // scanner page instead of showing a JSON document.
+    headers.set("Location", "/__scanlatch/login");
+    headers.set("Cache-Control", "no-store");
+    headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(null, { status: 303, headers });
+  }
   return jsonResponse({ ok: true, serverNow: now }, 200, headers);
+}
+
+/* -------------------- v2: policy templates & sessions -------------------- */
+
+/** Compact, whitelisted device hint derived from the raw User-Agent (<= 48 chars). */
+function uaHintOf(rawUa) {
+  const ua = typeof rawUa === "string" ? rawUa : "";
+  if (!ua.trim()) return "未知设备";
+  let browser = "客户端";
+  if (/Edg\//i.test(ua) || /EdgA\//i.test(ua) || /EdgiOS\//i.test(ua)) browser = "Edge";
+  else if (/OPR\//i.test(ua)) browser = "Opera";
+  else if (/Firefox\//i.test(ua) || /FxiOS\//i.test(ua)) browser = "Firefox";
+  else if (/Chrome\//i.test(ua) || /CriOS\//i.test(ua)) browser = "Chrome";
+  else if (/Safari\//i.test(ua)) browser = "Safari";
+  let platform = "未知平台";
+  if (/iPhone|iPad|iPod/i.test(ua)) platform = "iOS";
+  else if (/Android/i.test(ua)) platform = "Android";
+  else if (/Windows/i.test(ua)) platform = "Windows";
+  else if (/Mac OS X|Macintosh/i.test(ua)) platform = "macOS";
+  else if (/Linux/i.test(ua)) platform = "Linux";
+  return cleanText(`${browser} · ${platform}`, 48) || "未知设备";
+}
+
+/** One-way session handle: sha256(origin + ":" + session_id) hex, first 16 chars. */
+async function sessionHandleOf(origin, sessionId) {
+  const digest = await sha256(utf8(`${origin}:${sessionId}`));
+  return bytesToHex(digest).slice(0, 16);
+}
+
+function parseStoredStringList(text) {
+  try {
+    const value = JSON.parse(String(text ?? "[]"));
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function publicPolicyRow(row) {
+  return {
+    policy_id: row.policy_id,
+    name: row.name,
+    description: row.description || "",
+    allow_paths: parseStoredStringList(row.allow_paths_json),
+    deny_paths: parseStoredStringList(row.deny_paths_json),
+    methods: parseStoredStringList(row.methods_json),
+    active_grants: Number(row.active_grants ?? 0),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function handleAdminPolicyList(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: POLICY_LIST_ACTION,
+    apiPath: POLICY_LIST_PATH,
+    fields: {},
+    now,
+  });
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+  const rows = await repo.listPolicies();
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    mode: config.mode,
+    serverNow: now,
+    policies: rows.map(publicPolicyRow),
+    count: rows.length,
+  });
+}
+
+async function handleAdminPolicyUpsert(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const policyId = body.policy_id;
+  if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
+  const name = typeof body.name === "string" ? cleanText(body.name, 60) : "";
+  if (!name) throw new ApiError(400, "invalid_request");
+  const description = typeof body.description === "string" ? cleanText(body.description, 200) : "";
+  if (body.description !== undefined && body.description !== null && typeof body.description !== "string") {
+    throw new ApiError(400, "invalid_request");
+  }
+  const allow = validatePolicyPaths(body.allow_paths === undefined ? [] : body.allow_paths);
+  if (!allow.ok) throw new ApiError(400, "invalid_path");
+  const deny = validatePolicyPaths(body.deny_paths === undefined ? [] : body.deny_paths);
+  if (!deny.ok) throw new ApiError(400, "invalid_path");
+  const methods = validatePolicyMethods(body.methods === undefined ? ["*"] : body.methods);
+  if (!methods.ok) throw new ApiError(400, "invalid_method");
+
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: POLICY_UPSERT_ACTION,
+    apiPath: POLICY_UPSERT_PATH,
+    fields: { targetDeviceId: policyId },
+    now,
+  });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+  const existing = await repo.getPolicy(policyId);
+  await runBatch(repo.adminPolicyUpsert({
+    policyId,
+    name,
+    description,
+    allowPathsJson: JSON.stringify(allow.paths),
+    denyPathsJson: JSON.stringify(deny.paths),
+    methodsJson: JSON.stringify(methods.methods),
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({
+      policy_id: policyId,
+      created: !existing,
+      allow_paths: allow.paths.length,
+      deny_paths: deny.paths.length,
+      methods: methods.methods.length,
+    }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  return jsonResponse({ ok: true, policy_id: policyId, created: !existing, serverNow: now });
+}
+
+async function handleAdminPolicyDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const policyId = body.policy_id;
+  if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: POLICY_DELETE_ACTION,
+    apiPath: POLICY_DELETE_PATH,
+    fields: { targetDeviceId: policyId },
+    now,
+  });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+
+  const results = await runBatch(repo.adminPolicyDelete({
+    policyId,
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({ policy_id: policyId }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  if (changesOf(results[0]) === 0) {
+    // Lost a race against a concurrent approve: re-check strongly.
+    const still = await repo.getPolicy(policyId);
+    if (!still) throw new ApiError(404, "policy_not_found");
+    const activeNow = await repo.countActiveGrantsForPolicy(policyId);
+    throw new ApiError(409, "policy_in_use", { extra: { active_grants: activeNow } });
+  }
+  return jsonResponse({ ok: true, policy_id: policyId, serverNow: now });
+}
+
+/** Switch the template of an existing ACTIVE grant (multi mode only). */
+async function handleAdminGrantPolicy(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  let policyId = null;
+  if (body.policy_id === undefined || body.policy_id === null || body.policy_id === "") {
+    policyId = null;
+  } else if (typeof body.policy_id === "string" && validPolicyId(body.policy_id)) {
+    policyId = body.policy_id;
+  } else {
+    throw new ApiError(400, "invalid_policy_id");
+  }
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_POLICY_ACTION,
+    apiPath: GRANT_POLICY_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "policy" },
+    now,
+  });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+
+  const results = await runBatch(repo.adminGrantPolicy({
+    targetDeviceId: body.target_device_id,
+    policyId,
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({ decision: "policy", policy_id: policyId }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  if (changesOf(results[0]) === 0) {
+    if (policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    throw new ApiError(409, "grant_not_active");
+  }
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    policy_id: policyId,
+    serverNow: now,
+  });
+}
+
+/**
+ * Edit a grant's remark (any grant status) in one batch: grants.remark, the
+ * request-row mirror when present, one audit row and the consumed nonce.
+ */
+async function handleAdminGrantRemark(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const remark = parseAdminRemark(body.remark);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_REMARK_ACTION,
+    apiPath: GRANT_REMARK_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "remark" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantRemark({
+    targetDeviceId: body.target_device_id,
+    remark,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant UPDATE, chained to the audit INSERT.
+  if (changesOf(results[1]) === 0) throw new ApiError(404, "grant_not_found");
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    remark,
+    serverNow: now,
+  });
+}
+
+/**
+ * Delete ONE revoked grant row (plus its revoked request row, if any). Active
+ * and blocked grants are refusals: an active grant must be revoked first and
+ * a blocked device must never launder its block through a delete.
+ */
+async function handleAdminGrantDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_DELETE_ACTION,
+    apiPath: GRANT_DELETE_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "delete" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantDelete({
+    targetDeviceId: body.target_device_id,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant DELETE, chained to the status='revoked' audit INSERT.
+  if (changesOf(results[1]) === 0) {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    if (grant.status === "blocked") throw new ApiError(409, "grant_blocked");
+    throw new ApiError(409, "grant_not_active");
+  }
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    deleted: 1,
+    serverNow: now,
+  });
+}
+
+async function handleAdminSessionList(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: SESSION_LIST_ACTION,
+    apiPath: SESSION_LIST_PATH,
+    fields: {},
+    now,
+  });
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+  const rows = await repo.listActiveSessions(now);
+  const sessions = [];
+  for (const row of rows) {
+    sessions.push({
+      session_handle: await sessionHandleOf(config.origin, row.session_id),
+      role: row.role,
+      actor_id: row.actor_id,
+      policy_id: row.policy_id ?? null,
+      ua_hint: uaHintOf(row.client_ua),
+      created_at: row.created_at,
+      last_seen_at: row.last_seen_at ?? null,
+      expires_at: row.expires_at,
+    });
+  }
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    mode: config.mode,
+    serverNow: now,
+    sessions,
+    count: sessions.length,
+  });
+}
+
+async function handleAdminSessionRevoke(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const hasHandle = body.session_handle !== undefined && body.session_handle !== null && body.session_handle !== "";
+  const hasTargetActor = body.target_actor_id !== undefined && body.target_actor_id !== null && body.target_actor_id !== "";
+  // Strict XOR: neither selector used to mean "self", which made an empty body
+  // silently revoke every session of the signing administrator. Exactly one
+  // selector is now required.
+  if (hasHandle === hasTargetActor) throw new ApiError(400, "invalid_request");
+
+  let mode = "session";
+  let signTarget = "";
+  if (hasHandle) {
+    if (typeof body.session_handle !== "string" || !/^[0-9a-f]{16}$/.test(body.session_handle)) {
+      throw new ApiError(400, "invalid_request");
+    }
+    mode = "session";
+    signTarget = body.session_handle;
+  } else {
+    if (typeof body.target_actor_id !== "string" || body.target_actor_id.length < 1 || body.target_actor_id.length > 128) {
+      throw new ApiError(400, "invalid_request");
+    }
+    signTarget = body.target_actor_id;
+    if (!signTarget) throw new ApiError(400, "invalid_request");
+    mode = "actor";
+  }
+
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: SESSION_REVOKE_ACTION,
+    apiPath: SESSION_REVOKE_PATH,
+    fields: { targetDeviceId: signTarget, decision: mode },
+    now,
+  });
+
+  let sessionId = null;
+  if (mode === "session") {
+    // Keyset-paginated scan: no 500-row ceiling on handle lookup.
+    const pageSize = 500;
+    let cursor = "";
+    let done = false;
+    while (!done && !sessionId) {
+      const rows = await repo.listActiveSessionPage(now, cursor, pageSize);
+      for (const row of rows) {
+        if ((await sessionHandleOf(config.origin, row.session_id)) === body.session_handle) {
+          sessionId = row.session_id;
+          break;
+        }
+      }
+      if (rows.length < pageSize) done = true;
+      else cursor = rows[rows.length - 1].session_id;
+    }
+    if (!sessionId) {
+      // The signed request is authentic: burn its nonce even though the
+      // session lookup failed, so a 404 cannot be replayed.
+      await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+      throw new ApiError(404, "session_not_found");
+    }
+  }
+
+  const results = await runBatch(repo.adminSessionRevoke({
+    mode,
+    sessionId: sessionId ?? undefined,
+    sessionHandle: hasHandle ? body.session_handle : "",
+    targetActorId: mode === "actor" ? signTarget : undefined,
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({ reason: "admin_session_revoke", mode }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  const revoked = changesOf(results[0]);
+  if (revoked === 0) throw new ApiError(404, "session_not_found");
+  return jsonResponse({ ok: true, mode, revoked, serverNow: now });
 }
 
 /* ------------------------------- dispatcher ------------------------------- */
@@ -1200,8 +1957,28 @@ export async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminAuditList(request, config, ctx, repo);
       case "/__scanlatch/admin/audit/delete":
         return await handleAdminAuditDelete(request, config, repo);
+      case POLICY_LIST_PATH:
+        return await handleAdminPolicyList(request, config, ctx, repo);
+      case POLICY_UPSERT_PATH:
+        return await handleAdminPolicyUpsert(request, config, repo);
+      case POLICY_DELETE_PATH:
+        return await handleAdminPolicyDelete(request, config, repo);
+      case GRANT_POLICY_PATH:
+        return await handleAdminGrantPolicy(request, config, repo);
+      case GRANT_REMARK_PATH:
+        return await handleAdminGrantRemark(request, config, repo);
+      case GRANT_DELETE_PATH:
+        return await handleAdminGrantDelete(request, config, repo);
+      case SESSION_LIST_PATH:
+        return await handleAdminSessionList(request, config, ctx, repo);
+      case SESSION_REVOKE_PATH:
+        return await handleAdminSessionRevoke(request, config, repo);
+      case MEMBER_STATUS_PATH:
+        return await handleMemberStatus(request, config, ctx, repo);
+      case MEMBER_LEAVE_PATH:
+        return await handleMemberLeave(request, config, ctx, repo);
       case "/__scanlatch/logout":
-        return await handleLogout(request, config, repo);
+        return await handleLogout(request, config, ctx, repo);
       default:
         throw new ApiError(404, "not_found");
     }

@@ -1,7 +1,20 @@
 /**
  * Origin, path and redirect normalization shared by the edge gate.
  * All comparisons are performed against canonical, ASCII/Punycode origins.
+ *
+ * Path validation and prefix matching live in ./path-policy.js (single source
+ * of truth) and are re-exported here for backwards compatibility.
  */
+
+import {
+  ProtectPathsError,
+  matchesProtectPath,
+  parseMethodPathList,
+  parseProtectPaths,
+  validatePath,
+} from "./path-policy.js";
+
+export { ProtectPathsError, matchesProtectPath, parseProtectPaths, validatePath };
 
 const DEV_HTTP_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -124,161 +137,19 @@ export function rawPathOf(urlString) {
 }
 
 /**
- * Reject ambiguous paths before any whitelist or route comparison.
- * Returns the raw path when safe, otherwise null.
- */
-export function validatePath(rawPath) {
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return null;
-  if (rawPath.length > 2048) return null;
-  if (rawPath.includes("//") || rawPath.includes("\\")) return null;
-  const lower = rawPath.toLowerCase();
-  if (
-    lower.includes("%2e") ||
-    lower.includes("%2f") ||
-    lower.includes("%5c") ||
-    lower.includes("%00") ||
-    lower.includes("%3f") ||
-    lower.includes("%23") ||
-    // Any "%25" is an encoded "%", i.e. a second round of percent-encoding
-    // (e.g. /admin%252fusers -> /admin%2fusers -> /admin/users). Rejecting it
-    // outright stops upstream double-decoding from turning a bypassed path
-    // into a protected one (400 invalid_path).
-    lower.includes("%25")
-  ) {
-    return null;
-  }
-  let decoded;
-  try {
-    decoded = decodeURIComponent(rawPath);
-  } catch {
-    return null;
-  }
-  if (decoded.includes("\\") || decoded.includes("\0")) return null;
-  if (/[\u0000-\u001f\u007f]/.test(decoded)) return null;
-  for (const segment of decoded.split("/")) {
-    if (segment === "." || segment === "..") return null;
-  }
-  return rawPath;
-}
-
-/**
  * Parse SCANLATCH_PUBLIC_PATHS: comma-separated METHOD:/exact/path entries.
  * Invalid entries are dropped (the resulting default is deny).
  */
 export function parsePublicPaths(raw) {
   const result = new Set();
-  if (typeof raw !== "string" || raw.trim() === "") return result;
-  for (const piece of raw.split(",")) {
-    const entry = piece.trim();
-    if (!entry) continue;
-    const colon = entry.indexOf(":");
-    if (colon <= 0) continue;
-    const method = entry.slice(0, colon).trim().toUpperCase();
-    const path = entry.slice(colon + 1).trim();
-    if (!/^[A-Z]+$/.test(method) || !path.startsWith("/")) continue;
-    if (path.includes("?") || path.includes("#") || path.includes("\\")) continue;
-    if (validatePath(path) !== path) continue;
-    result.add(`${method}:${path}`);
-  }
+  const parsed = parseMethodPathList(raw);
+  for (const entry of parsed.entries) result.add(`${entry.method}:${entry.path}`);
   return result;
 }
 
 export function matchesPublicPath(method, rawPath, publicPaths) {
   if (!publicPaths || typeof publicPaths.has !== "function") return false;
   return publicPaths.has(`${String(method).toUpperCase()}:${rawPath}`);
-}
-
-export class ProtectPathsError extends Error {
-  constructor() {
-    super("invalid_protect_paths");
-    this.name = "ProtectPathsError";
-    this.code = "invalid_protect_paths";
-  }
-}
-
-const PROTECT_PATH_CONTROL = /[\u0000-\u001f\u007f]/;
-
-/**
- * Parse SCANLATCH_PROTECT_PATHS: comma-separated path prefixes such as
- * "/admin,/api/admin". Returns null when unset/blank, which keeps the default
- * "protect the whole site" behaviour (100% backwards compatible).
- *
- * Strict Fail-Closed: once the variable is configured, EVERY entry must be a
- * safe absolute path. Any entry that does not start with "/", contains
- * "?" / "#" / "\\" / ".." / control characters, or fails validatePath() throws
- * ProtectPathsError (config.js maps it to 503 invalid_protect_paths).
- * Trailing slashes are stripped unless the entry is the root "/".
- */
-export function parseProtectPaths(raw) {
-  if (raw === undefined || raw === null) return null;
-  if (typeof raw !== "string") throw new ProtectPathsError();
-  const text = raw.trim();
-  if (text === "") return null;
-  const result = [];
-  for (const piece of text.split(",")) {
-    const entry = piece.trim();
-    if (entry === "") throw new ProtectPathsError();
-    if (!entry.startsWith("/")) throw new ProtectPathsError();
-    if (entry.includes("?") || entry.includes("#") || entry.includes("\\")) throw new ProtectPathsError();
-    if (entry.includes("..")) throw new ProtectPathsError();
-    if (PROTECT_PATH_CONTROL.test(entry)) throw new ProtectPathsError();
-    if (validatePath(entry) !== entry) throw new ProtectPathsError();
-    const prefix = entry.length > 1 ? entry.replace(/\/+$/, "") || "/" : "/";
-    if (prefix !== "/" && validatePath(prefix) !== prefix) throw new ProtectPathsError();
-    if (!result.includes(prefix)) result.push(prefix);
-  }
-  return Object.freeze(result);
-}
-
-/**
- * Segment-exact prefix match against the request path.
- *   null/undefined -> true  (variable unset: protect the whole site)
- *   "/"            -> true  (every path)
- *   "/admin"       -> matches "/admin" and "/admin/..." but NEVER "/administrator"
- *
- * Hardened against encoding/case bypasses:
- *   - matches BOTH the raw path and its single decodeURIComponent() form
- *     (either one hitting a protected prefix marks the request protected), so
- *     "/%61dmin" and "/%61dmin/users" can never slip past "/admin";
- *   - the CONFIGURED PREFIX is decoded the same way, so a prefix written as
- *     "/%61dmin" still protects "/admin" (and "/%61dmin" itself);
- *   - comparisons are case-insensitive (".toLowerCase()"), so "/ADMIN" and
- *     "/Admin/panel" are protected too.
- * Double-encoded input (containing "%25") never reaches this function: it is
- * rejected earlier by validatePath() as 400 invalid_path.
- */
-export function matchesProtectPath(rawPath, protectPaths) {
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
-  if (protectPaths === null || protectPaths === undefined) return true;
-  if (!Array.isArray(protectPaths)) return false;
-
-  const candidates = [rawPath.toLowerCase()];
-  try {
-    const decoded = decodeURIComponent(rawPath);
-    if (typeof decoded === "string" && decoded !== rawPath) candidates.push(decoded.toLowerCase());
-  } catch {
-    // Malformed percent-encoding: only the raw form is compared.
-  }
-
-  const candidateSet = new Set(candidates);
-  for (const prefix of protectPaths) {
-    if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
-    const prefixForms = new Set([prefix.toLowerCase()]);
-    try {
-      const decodedPrefix = decodeURIComponent(prefix);
-      if (typeof decodedPrefix === "string") prefixForms.add(decodedPrefix.toLowerCase());
-    } catch {
-      // Malformed prefix encoding: only the literal form is compared.
-    }
-    for (const lowered of prefixForms) {
-      if (lowered === "/") return true;
-      for (const candidate of candidateSet) {
-        if (candidate === lowered) return true;
-        if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
-      }
-    }
-  }
-  return false;
 }
 
 /**
@@ -300,12 +171,32 @@ export function sanitizeNext(next, origin) {
   return out;
 }
 
+/**
+ * True when the client prefers an HTML response over JSON. A text/html entry
+ * needs a valid q > 0 (missing q defaults to 1; an invalid or <= 0 weight is
+ * not acceptable) and must not rank below application/json.
+ */
 export function acceptsHtml(acceptHeader) {
   if (typeof acceptHeader !== "string") return false;
-  return acceptHeader.toLowerCase().split(",").some((part) => {
-    const media = part.split(";")[0].trim();
-    return media === "text/html";
-  });
+  let htmlQ = 0;
+  let jsonQ = 0;
+  for (const part of acceptHeader.split(",")) {
+    const segments = part.split(";");
+    const media = segments[0].trim().toLowerCase();
+    if (media !== "text/html" && media !== "application/json") continue;
+    let q = 1;
+    for (const param of segments.slice(1)) {
+      const eq = param.indexOf("=");
+      if (eq < 0) continue;
+      if (param.slice(0, eq).trim().toLowerCase() !== "q") continue;
+      const value = Number(param.slice(eq + 1).trim());
+      q = Number.isFinite(value) && value > 0 && value <= 1 ? value : 0;
+      break;
+    }
+    if (media === "text/html") htmlQ = Math.max(htmlQ, q);
+    else jsonQ = Math.max(jsonQ, q);
+  }
+  return htmlQ > 0 && htmlQ >= jsonQ;
 }
 
 export function isUpgradeRequest(request) {

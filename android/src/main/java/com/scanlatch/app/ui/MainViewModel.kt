@@ -13,18 +13,26 @@ import com.scanlatch.app.data.AdminListData
 import com.scanlatch.app.data.AdminSetup
 import com.scanlatch.app.data.ApiException
 import com.scanlatch.app.data.AuditEvent
+import com.scanlatch.app.data.GrantInfo
+import com.scanlatch.app.data.MemberStatusInfo
+import com.scanlatch.app.data.OnlineSession
 import com.scanlatch.app.data.OriginNormalizer
+import com.scanlatch.app.data.PolicyTemplate
 import com.scanlatch.app.data.ProbeInfo
 import com.scanlatch.app.data.QrPayload
 import com.scanlatch.app.data.ScanLatchApi
 import com.scanlatch.app.data.SiteRecord
 import com.scanlatch.app.data.SiteRole
 import com.scanlatch.app.data.SiteStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 data class KeyIdentity(
     val alias: String,
@@ -41,6 +49,15 @@ data class RecoveryState(
     val message: String,
 )
 
+/** A scanlatch://approve payload queued until the app lock is unlocked. */
+data class PendingDeepLink(
+    val v: Int,
+    val origin: String,
+    val sid: String,
+    val code: String,
+    val exp: Long,
+)
+
 sealed interface ScanUiState {
     data object Idle : ScanUiState
     data class Loading(val origin: String? = null) : ScanUiState
@@ -51,6 +68,7 @@ sealed interface ScanUiState {
         val identity: KeyIdentity,
         val site: SiteRecord,
         val role: String,
+        val fromDeepLink: Boolean = false,
     ) : ScanUiState
 
     data class Tofu(
@@ -78,6 +96,15 @@ sealed interface PurgeResult {
     data class Failed(val message: String) : PurgeResult
 }
 
+/** Result of notifying the site about a member leave + local cleanup. */
+sealed interface MemberLeaveResult {
+    /** Server acknowledged the leave/withdrawal and local state was removed. */
+    data object Left : MemberLeaveResult
+    /** Site unreachable: the UI may offer an authenticated local-only delete. */
+    data class Unreachable(val message: String) : MemberLeaveResult
+    data class Failed(val message: String) : MemberLeaveResult
+}
+
 /** Audit tab state: one filtered, cursor-paginated stream per admin site. */
 data class AuditUiState(
     val items: List<AuditEvent> = emptyList(),
@@ -93,6 +120,20 @@ sealed interface AuditDeleteResult {
     data class Done(val deleted: Int) : AuditDeleteResult
     data class Failed(val message: String) : AuditDeleteResult
 }
+
+/** v2 permission templates for one admin site. */
+data class PolicyUiState(
+    val items: List<PolicyTemplate> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+/** v2 online sessions for one admin site (masked handles only). */
+data class SessionUiState(
+    val items: List<OnlineSession> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+)
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SiteStore(application)
@@ -113,6 +154,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val recovery = MutableStateFlow<RecoveryState?>(null)
     val notice = MutableStateFlow<String?>(null)
     val auditState = MutableStateFlow(AuditUiState())
+    val policyState = MutableStateFlow<Map<String, PolicyUiState>>(emptyMap())
+    val sessionState = MutableStateFlow<Map<String, SessionUiState>>(emptyMap())
+
+    /** Incremented by the Quick Settings tile / launcher shortcut to open the scanner. */
+    val scannerRequest = MutableStateFlow(0)
+
+    /** A Deep Link from an Intent waiting for the app lock to be unlocked. */
+    val pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
+
+    private var scanJob: Job? = null
+
+    /**
+     * Monotonic scan generation. api.probe() is a blocking call, so cancel()
+     * alone cannot stop an old probe from writing its result: every write path
+     * compares its captured sequence against this value first.
+     */
+    private val scanSeq = AtomicLong(0L)
+
+    fun requestScanner() {
+        scannerRequest.value = scannerRequest.value + 1
+    }
+
+    fun consumeScannerRequest() {
+        scannerRequest.value = 0
+    }
+
+    fun enqueueDeepLink(v: Int, origin: String, sid: String, code: String, exp: Long) {
+        pendingDeepLink.value = PendingDeepLink(v, origin, sid, code, exp)
+    }
+
+    fun consumePendingDeepLink(): PendingDeepLink? {
+        val pending = pendingDeepLink.value
+        pendingDeepLink.value = null
+        return pending
+    }
+
+    /** Sids already consumed by a deep link (idempotent across rebuilds/recomposition). */
+    private val handledDeepLinkSids: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
 
     @Volatile
     private var activityRef: FragmentActivity? = null
@@ -152,6 +231,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearScan() {
+        scanSeq.incrementAndGet()
+        scanJob?.cancel()
+        scanJob = null
         scanState.value = ScanUiState.Idle
     }
 
@@ -239,9 +321,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun updateMemberPending(origin: String, pending: Boolean) {
         val snapshot = sites.value
         val updated = snapshot.map {
-            if (it.origin == origin && it.role == SiteRole.MEMBER) it.copy(pending = pending) else it
+            if (it.origin == origin && it.role == SiteRole.MEMBER) {
+                it.copy(pending = pending, memberStatus = if (pending) "pending" else "active")
+            } else {
+                it
+            }
         }
         if (updated != snapshot) saveSites(updated)
+    }
+
+    /**
+     * Adopt the server-reported member state: pending <-> active/rejected/revoked/
+     * blocked, plus siteName, mode and the effective policy template.
+     */
+    private fun applyMemberStatus(origin: String, info: MemberStatusInfo) {
+        val snapshot = sites.value
+        var changed = false
+        val updated = snapshot.map { site ->
+            if (site.origin != origin || site.role != SiteRole.MEMBER) {
+                site
+            } else {
+                val serverName = info.siteName.trim()
+                val normalizedMode = info.mode.trim().lowercase()
+                var next = site.copy(
+                    pending = info.status == "pending",
+                    memberStatus = info.status,
+                    memberPolicyId = info.policyId.orEmpty(),
+                    memberPolicyName = info.policyName.orEmpty(),
+                    memberExpiresAt = info.expiresAt,
+                )
+                if (!site.isCustomName && serverName.isNotEmpty() && next.displayName != serverName) {
+                    next = next.copy(displayName = serverName)
+                }
+                if ((normalizedMode == "single" || normalizedMode == "multi") && next.mode != normalizedMode) {
+                    next = next.copy(mode = normalizedMode)
+                }
+                if (next != site) changed = true
+                next
+            }
+        }
+        if (changed) saveSites(updated)
     }
 
     fun addAdminSite(input: String, siteNameInput: String = "") {
@@ -322,6 +441,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
+                    pinned = existing?.pinned ?: false,
+                    mode = existing?.mode ?: "",
                 )
                 val updated = sites.value.filterNot { it.origin == origin } + record
                 saveSites(updated)
@@ -336,9 +457,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun removeMemberSite(origin: String) {
-        removeSiteLocally(origin)
-        notice.value = "已移除站点"
+    /**
+     * Errors that must route to the "仅删除本机记录" fallback instead of a
+     * dead-end error. Besides transport/unreachable failures this includes the
+     * terminal identity/domain rejections: after the one clock-calibration
+     * retry a 401 invalid_signature means the site no longer accepts this
+     * device's key (admin key rotated), 403 origin_mismatch means the origin
+     * changed, and — for a member leaving a site — 403 access_denied means the
+     * grant is gone. None of these can ever succeed on retry, so the user must
+     * still be able to drop the local record (behind a fresh biometric check).
+     */
+    private fun isUnreachableApiError(e: ApiException, includeAccessDenied: Boolean = false): Boolean =
+        e.statusCode == 0 || e.statusCode >= 500 || e.code == "network_error" || e.code == "not_found" ||
+            e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
+            e.code.startsWith("http_") ||
+            (e.statusCode == 401 && e.code == "invalid_signature") ||
+            e.code == "origin_mismatch" ||
+            (includeAccessDenied && e.statusCode == 403 && e.code == "access_denied")
+
+    /**
+     * Member-initiated site removal: notify the site first (revokes an active
+     * grant/sessions or withdraws a pending application) and only then delete the
+     * local record + Keystore key. Callers gate this behind a local identity
+     * check (or the hardware-bound key prompt inside the signature call).
+     */
+    suspend fun leaveMemberSite(origin: String): MemberLeaveResult = withContext(Dispatchers.IO) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return@withContext MemberLeaveResult.Left
+        try {
+            val signer = signerFor(
+                alias = keyManager.aliasFor(origin),
+                title = "移除站点",
+                subtitle = biometricSubtitle("移除站点", resolveSiteName(origin, site)),
+            )
+            api.memberLeave(origin, signer, site.deviceId, site.spkiB64)
+            removeSiteLocally(origin)
+            notice.value = "已退出站点并移除本机记录"
+            MemberLeaveResult.Left
+        } catch (e: DeviceKeyException) {
+            reportKeyProblem(origin, SiteRole.MEMBER, e)
+            MemberLeaveResult.Failed(e.message ?: "签名失败")
+        } catch (e: ApiException) {
+            if (isUnreachableApiError(e, includeAccessDenied = true)) {
+                MemberLeaveResult.Unreachable(mapApiError(e))
+            } else {
+                MemberLeaveResult.Failed(mapApiError(e))
+            }
+        } catch (_: Exception) {
+            MemberLeaveResult.Unreachable("网络异常")
+        }
     }
 
     /** Local-only cleanup: drop the SiteStore record, the per-site Keystore key and cached admin data. */
@@ -348,6 +514,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keyManager.deleteKey(keyManager.aliasFor(origin))
         adminData.value = adminData.value - origin
         siteErrors.value = siteErrors.value - origin
+        policyState.value = policyState.value - origin
+        sessionState.value = sessionState.value - origin
         recovery.value = null
         scanState.value = ScanUiState.Idle
     }
@@ -376,10 +544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reportKeyProblem(origin, SiteRole.ADMIN, e)
             PurgeResult.Failed(e.message ?: "签名失败")
         } catch (e: ApiException) {
-            val unreachable = e.statusCode == 0 || e.code == "network_error" || e.code == "not_found" ||
-                e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
-                e.code.startsWith("http_")
-            if (unreachable) PurgeResult.Unreachable(mapApiError(e)) else PurgeResult.Failed(mapApiError(e))
+            if (isUnreachableApiError(e)) PurgeResult.Unreachable(mapApiError(e)) else PurgeResult.Failed(mapApiError(e))
         } catch (_: Exception) {
             PurgeResult.Unreachable("网络异常")
         }
@@ -411,6 +576,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 site
             }
+        }
+        if (updated != latest) saveSites(updated)
+    }
+
+    /** Cache SCANLATCH_MODE so admin tabs render without a single/multi flash. */
+    private fun adoptServerMode(origin: String, mode: String) {
+        val normalized = mode.trim().lowercase()
+        if (normalized != "single" && normalized != "multi") return
+        val latest = sites.value
+        val updated = latest.map { site ->
+            if (site.origin == origin && site.mode != normalized) site.copy(mode = normalized) else site
         }
         if (updated != latest) saveSites(updated)
     }
@@ -547,26 +723,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val latest = sites.value
             val merged = latest.map { site ->
                 val count = pendingCounts[site.origin]
-                val serverName = dataUpdates[site.origin]?.siteName?.trim().orEmpty()
+                val data = dataUpdates[site.origin]
+                val serverName = data?.siteName?.trim().orEmpty()
+                val serverMode = data?.mode?.trim().orEmpty()
                 var next = site
                 if (!site.isCustomName && serverName.isNotEmpty() && site.displayName != serverName) {
                     next = next.copy(displayName = serverName)
                 }
                 if (count != null && next.pendingCount != count) next = next.copy(pendingCount = count)
+                if ((serverMode == "single" || serverMode == "multi") && next.mode != serverMode) {
+                    next = next.copy(mode = serverMode)
+                }
                 next
             }
             if (merged != latest) saveSites(merged)
             if (dataUpdates.isNotEmpty()) adminData.value = adminData.value + dataUpdates
-            siteErrors.value = errors
+            // Explicit user refresh also syncs every member site. Hardware-bound
+            // member keys are included here (the signature call shows the prompt).
+            val memberErrors = refreshMemberSitesInternal(includeHardwareBound = true, interactive = true)
+            val allErrors = LinkedHashMap<String, String>()
+            allErrors.putAll(errors)
+            allErrors.putAll(memberErrors)
+            siteErrors.value = allErrors
             refreshing.value = false
-            if (errors.isNotEmpty()) {
-                notice.value = if (errors.size == 1) {
-                    val only = errors.entries.first()
+            if (allErrors.isNotEmpty()) {
+                notice.value = if (allErrors.size == 1) {
+                    val only = allErrors.entries.first()
                     "${only.key} 刷新失败：${only.value}"
                 } else {
-                    "${errors.size} 个站点刷新失败：" + errors.entries.joinToString("；") { "${it.key}（${it.value}）" }
+                    "${allErrors.size} 个站点刷新失败：" + allErrors.entries.joinToString("；") { "${it.key}（${it.value}）" }
                 }
             }
+        }
+    }
+
+    /**
+     * Refresh every member site through POST /__scanlatch/member/status.
+     * `includeHardwareBound=false` is the app-launch silent pass: keys bound to
+     * strong biometrics are skipped so startup never chains BiometricPrompts.
+     */
+    private suspend fun refreshMemberSitesInternal(
+        includeHardwareBound: Boolean,
+        interactive: Boolean,
+    ): LinkedHashMap<String, String> {
+        val errors = LinkedHashMap<String, String>()
+        val snapshot = sites.value.filter { it.role == SiteRole.MEMBER }
+        for (site in snapshot) {
+            if (!includeHardwareBound && isHardwareBiometricBound(site.origin)) continue
+            val error = refreshOneMemberStatus(site.origin, interactive)
+            if (error != null) errors[site.origin] = error
+        }
+        return errors
+    }
+
+    private suspend fun refreshOneMemberStatus(origin: String, interactive: Boolean): String? {
+        val site = sites.value.firstOrNull { it.origin == origin && it.role == SiteRole.MEMBER } ?: return null
+        return try {
+            val signer = signerFor(
+                alias = keyManager.aliasFor(origin),
+                title = "刷新站点状态",
+                subtitle = biometricSubtitle("刷新站点状态", resolveSiteName(origin, site)),
+            )
+            val info = api.memberStatus(origin, signer, site.deviceId, site.spkiB64)
+            applyMemberStatus(origin, info)
+            null
+        } catch (e: DeviceKeyException) {
+            if (interactive) reportKeyProblem(origin, SiteRole.MEMBER, e)
+            e.message ?: "站点密钥不可用"
+        } catch (e: ApiException) {
+            mapApiError(e)
+        } catch (_: Exception) {
+            "刷新站点状态失败"
+        }
+    }
+
+    private val launchMemberSyncStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** App-launch refresh (once per process): regular member keys only, fully silent. */
+    fun refreshMemberStatusesOnLaunch() {
+        if (!launchMemberSyncStarted.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshMemberSitesInternal(includeHardwareBound = false, interactive = false)
+        }
+    }
+
+    /** On-demand refresh (member detail dialog / explicit refresh). */
+    fun refreshMemberStatusOnDemand(origin: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val error = refreshOneMemberStatus(origin, interactive = true)
+            if (error != null) notice.value = "${siteNameOf(origin)} 状态刷新失败：$error"
         }
     }
 
@@ -587,6 +832,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 adminData.value = adminData.value + (origin to data)
                 updatePendingCount(origin, data.pending.size)
                 adoptServerSiteName(origin, data.siteName)
+                adoptServerMode(origin, data.mode)
                 adminError.value = null
             } catch (e: DeviceKeyException) {
                 reportKeyProblem(origin, SiteRole.ADMIN, e)
@@ -627,7 +873,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun decide(origin: String, targetDeviceId: String, decision: String, durationMs: Long?) {
+    fun decide(
+        origin: String,
+        targetDeviceId: String,
+        decision: String,
+        durationMs: Long?,
+        policyId: String? = null,
+        policyProvided: Boolean = false,
+    ) {
         val site = sites.value.firstOrNull { it.origin == origin } ?: return
         val kid = site.kid ?: return
         runAdminAction(origin, "审批申请") { signer ->
@@ -636,9 +889,299 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 null
             }
-            api.adminDecide(origin, signer, kid, targetDeviceId, decision, grantExp)
-            applyDecisionLocally(origin, targetDeviceId, decision)
+            api.adminDecide(origin, signer, kid, targetDeviceId, decision, grantExp, policyId, policyProvided)
+            applyDecisionLocally(origin, targetDeviceId, decision, grantExp, policyId, policyProvided, kid)
+            if (policyProvided && decision == "approve") {
+                markGrantPolicyLocally(origin, targetDeviceId, policyId)
+            }
         }
+    }
+
+    private fun markGrantPolicyLocally(origin: String, targetDeviceId: String, policyId: String?) {
+        val current = adminData.value[origin] ?: return
+        val grants = current.grants.map {
+            if (it.deviceId == targetDeviceId) it.copy(policyId = policyId) else it
+        }
+        adminData.value = adminData.value + (origin to current.copy(grants = grants))
+    }
+
+    /** Switch an active grant's template; takes effect on the member's next request. */
+    fun setGrantPolicy(origin: String, targetDeviceId: String, policyId: String?) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "切换权限模板") { signer ->
+            api.adminGrantPolicy(origin, signer, kid, targetDeviceId, policyId)
+            markGrantPolicyLocally(origin, targetDeviceId, policyId)
+            notice.value = if (policyId == null) "已解除模板绑定" else "已切换权限模板"
+        }
+    }
+
+    /** Edit a granted member's remark ("" clears it); updates the list in place. */
+    fun setGrantRemark(origin: String, targetDeviceId: String, remarkInput: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        // Same hygiene as the server-side sanitizeRemark(): control chars become
+        // spaces, whitespace collapses and the result is capped at 100 chars.
+        val remark = CryptoCodec.sanitizeRemark(remarkInput)
+        runAdminAction(origin, "修改成员备注") { signer ->
+            api.adminGrantRemark(origin, signer, kid, targetDeviceId, remark)
+            markGrantRemarkLocally(origin, targetDeviceId, remark)
+            notice.value = if (remark.isEmpty()) "已清空备注" else "已更新备注"
+        }
+    }
+
+    private fun markGrantRemarkLocally(origin: String, targetDeviceId: String, remark: String) {
+        val current = adminData.value[origin] ?: return
+        val grants = current.grants.map {
+            if (it.deviceId == targetDeviceId) {
+                it.copy(remark = remark, updatedAt = api.calibratedNow(origin))
+            } else {
+                it
+            }
+        }
+        adminData.value = adminData.value + (origin to current.copy(grants = grants))
+    }
+
+    /** Delete one revoked grant record from the admin list (server rejects active/blocked). */
+    fun deleteRevokedGrant(origin: String, targetDeviceId: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "删除授权记录") { signer ->
+            api.adminGrantDelete(origin, signer, kid, targetDeviceId)
+            val current = adminData.value[origin]
+            if (current != null) {
+                adminData.value = adminData.value + (
+                    origin to current.copy(grants = current.grants.filterNot { it.deviceId == targetDeviceId })
+                    )
+            }
+            notice.value = "已删除授权记录"
+        }
+    }
+
+    /* ----------------------- v2: templates & sessions --------------------- */
+
+    fun loadPolicies(origin: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid
+        if (site.role != SiteRole.ADMIN || kid == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            policyState.value = policyState.value + (origin to PolicyUiState(items = policyState.value[origin]?.items ?: emptyList(), loading = true, error = null))
+            try {
+                val signer = signerFor(
+                    keyManager.aliasFor(origin),
+                    "读取权限模板",
+                    biometricSubtitle("读取权限模板", resolveSiteName(origin, site)),
+                )
+                val items = api.adminPolicyList(origin, signer, kid)
+                policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+            } catch (e: DeviceKeyException) {
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
+                policyState.value = policyState.value + (origin to PolicyUiState(error = e.message ?: "读取失败"))
+            } catch (e: ApiException) {
+                policyState.value = policyState.value + (origin to PolicyUiState(error = mapApiError(e)))
+            } catch (_: Exception) {
+                policyState.value = policyState.value + (origin to PolicyUiState(error = "读取失败"))
+            }
+        }
+    }
+
+    fun loadSessions(origin: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid
+        if (site.role != SiteRole.ADMIN || kid == null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            sessionState.value = sessionState.value + (origin to SessionUiState(items = sessionState.value[origin]?.items ?: emptyList(), loading = true, error = null))
+            try {
+                val signer = signerFor(
+                    keyManager.aliasFor(origin),
+                    "读取在线会话",
+                    biometricSubtitle("读取在线会话", resolveSiteName(origin, site)),
+                )
+                val items = api.adminSessionList(origin, signer, kid)
+                sessionState.value = sessionState.value + (origin to SessionUiState(items = items))
+            } catch (e: DeviceKeyException) {
+                reportKeyProblem(origin, SiteRole.ADMIN, e)
+                sessionState.value = sessionState.value + (origin to SessionUiState(error = e.message ?: "读取失败"))
+            } catch (e: ApiException) {
+                sessionState.value = sessionState.value + (origin to SessionUiState(error = mapApiError(e)))
+            } catch (_: Exception) {
+                sessionState.value = sessionState.value + (origin to SessionUiState(error = "读取失败"))
+            }
+        }
+    }
+
+    /** Save a template; returns null on success or a user-facing error while keeping the editor open. */
+    suspend fun upsertPolicy(
+        origin: String,
+        policyId: String,
+        name: String,
+        description: String,
+        allowPaths: List<String>,
+        denyPaths: List<String>,
+        methods: List<String>,
+    ): String? = withContext(Dispatchers.IO) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return@withContext "站点不存在"
+        val kid = site.kid ?: return@withContext "本机缺少管理员标识"
+        if (site.role != SiteRole.ADMIN) return@withContext "本机不是管理员"
+        try {
+            val signer = signerFor(
+                keyManager.aliasFor(origin),
+                "保存权限模板",
+                biometricSubtitle("保存权限模板", resolveSiteName(origin, site)),
+            )
+            api.adminPolicyUpsert(origin, signer, kid, policyId, name, description, allowPaths, denyPaths, methods)
+            // Optimistically apply the saved template so hardware-bound keys
+            // do not need a second BiometricPrompt just to re-read the list.
+            val now = api.calibratedNow(origin)
+            val current = policyState.value[origin]
+            val old = current?.items?.firstOrNull { it.policyId == policyId }
+            val saved = PolicyTemplate(
+                policyId = policyId,
+                name = name,
+                description = description,
+                allowPaths = allowPaths,
+                denyPaths = denyPaths,
+                methods = methods,
+                activeGrants = old?.activeGrants ?: 0,
+                createdAt = old?.createdAt ?: now,
+                updatedAt = now,
+            )
+            val optimistic = if (old == null) {
+                (current?.items ?: emptyList()) + saved
+            } else {
+                (current?.items ?: emptyList()).map { if (it.policyId == policyId) saved else it }
+            }
+            policyState.value = policyState.value + (
+                origin to (current ?: PolicyUiState()).copy(items = optimistic, loading = false, error = null)
+                )
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    val items = api.adminPolicyList(origin, signer, kid)
+                    policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+                } catch (_: Exception) {
+                    // The upsert succeeded; a failed list refresh must not keep the editor open.
+                }
+            }
+            notice.value = "权限模板已保存"
+            null
+        } catch (e: DeviceKeyException) {
+            reportKeyProblem(origin, SiteRole.ADMIN, e)
+            e.message ?: "保存失败"
+        } catch (e: ApiException) {
+            val message = mapApiError(e)
+            adminError.value = message
+            message
+        } catch (_: Exception) {
+            "保存失败，请稍后重试"
+        }
+    }
+
+    fun deletePolicy(origin: String, policyId: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "删除权限模板") { signer ->
+            api.adminPolicyDelete(origin, signer, kid, policyId)
+            val current = policyState.value[origin]
+            if (current != null) {
+                policyState.value = policyState.value + (
+                    origin to current.copy(items = current.items.filterNot { it.policyId == policyId })
+                    )
+            }
+            notice.value = "权限模板已删除"
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    val items = api.adminPolicyList(origin, signer, kid)
+                    policyState.value = policyState.value + (origin to PolicyUiState(items = items))
+                } catch (_: Exception) {
+                    // The delete already succeeded; keep the optimistic list.
+                }
+            }
+        }
+    }
+
+    fun revokeSession(origin: String, session: OnlineSession) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "下线该会话") { signer ->
+            api.adminSessionRevokeByHandle(origin, signer, kid, session.sessionHandle)
+            val current = sessionState.value[origin]
+            if (current != null) {
+                sessionState.value = sessionState.value + (
+                    origin to current.copy(items = current.items.filterNot { it.sessionHandle == session.sessionHandle })
+                    )
+            }
+            notice.value = "已下线该会话"
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    reloadSessionsInternal(origin, signer, kid)
+                } catch (_: Exception) {
+                    // The revoke already succeeded; keep the optimistic list.
+                }
+            }
+        }
+    }
+
+    fun revokeActorSessions(origin: String, actorId: String) {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return
+        val kid = site.kid ?: return
+        runAdminAction(origin, "下线该成员全部会话") { signer ->
+            api.adminSessionRevokeByActor(origin, signer, kid, actorId)
+            val current = sessionState.value[origin]
+            if (current != null) {
+                sessionState.value = sessionState.value + (
+                    origin to current.copy(items = current.items.filterNot { it.actorId == actorId })
+                    )
+            }
+            notice.value = "已下线该成员全部会话"
+            if (!isHardwareBiometricBound(origin)) {
+                try {
+                    reloadSessionsInternal(origin, signer, kid)
+                } catch (_: Exception) {
+                    // The revoke already succeeded; keep the optimistic list.
+                }
+            }
+        }
+    }
+
+    private suspend fun reloadSessionsInternal(origin: String, signer: PayloadSigner, kid: String) {
+        val items = api.adminSessionList(origin, signer, kid)
+        sessionState.value = sessionState.value + (origin to SessionUiState(items = items))
+    }
+
+    /** Local-only pin toggle for the home list (persisted in the encrypted site store). */
+    fun togglePinned(origin: String) {
+        val updated = sites.value.map { if (it.origin == origin) it.copy(pinned = !it.pinned) else it }
+        if (updated != sites.value) saveSites(updated)
+    }
+
+    /** This device's admin public key material (`kid` + SPKI). Never a private key. */
+    fun adminKeyMaterialFor(origin: String): Pair<String, String>? {
+        val site = sites.value.firstOrNull { it.origin == origin } ?: return null
+        val kid = site.kid ?: return null
+        return kid to site.spkiB64
+    }
+
+    /**
+     * scanlatch://approve?v=1&origin=...&sid=...&code=...&exp=...
+     * Only an ALREADY-ADDED site may enter the confirm page. The same sid is
+     * processed at most once per process (idempotent across rebuilds).
+     */
+    fun handleDeepLink(v: Int, origin: String, sid: String, code: String, exp: Long) {
+        if (v != 1) return
+        val normalized = OriginNormalizer.normalize(origin) ?: return
+        if (!SID_RE.matches(sid) || !CODE_RE.matches(code) || exp <= 0L) return
+        if (sites.value.none { it.origin == normalized }) {
+            notice.value = "该站点未添加：请先核验站点地址并手动添加"
+            return
+        }
+        if (!handledDeepLinkSids.add(sid)) return
+        val payload = JSONObject()
+            .put("v", 1)
+            .put("origin", normalized)
+            .put("sid", sid)
+            .put("code", code)
+            .put("exp", exp)
+        handleScan(payload.toString(), fromDeepLink = true)
     }
 
     fun revoke(origin: String, targetDeviceId: String) {
@@ -661,7 +1204,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Optimistic local patch after an admin action; no extra signed admin_list round-trip. */
-    private fun applyDecisionLocally(origin: String, targetDeviceId: String, decision: String) {
+    private fun applyDecisionLocally(
+        origin: String,
+        targetDeviceId: String,
+        decision: String,
+        grantExp: Long? = null,
+        policyId: String? = null,
+        policyProvided: Boolean = false,
+        actorKid: String = "",
+    ) {
         val current = adminData.value[origin] ?: return
         val removesPending = decision == "approve" || decision == "reject" || decision == "block"
         val remaining = if (removesPending) {
@@ -669,16 +1220,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             current.pending
         }
-        val grants = if (decision == "block") {
-            current.grants.map {
+        val now = api.calibratedNow(origin)
+        val pending = current.pending.firstOrNull { it.deviceId == targetDeviceId }
+        val grants = when (decision) {
+            "approve" -> {
+                val existing = current.grants.firstOrNull { it.deviceId == targetDeviceId }
+                val nextPolicyId = if (policyProvided) policyId else existing?.policyId
+                val grantedBy = existing?.grantedByKid?.takeIf { it.isNotBlank() } ?: actorKid
+                val grant = GrantInfo(
+                    deviceId = targetDeviceId,
+                    fingerprint = pending?.fingerprint ?: existing?.fingerprint ?: "",
+                    remark = pending?.remark ?: existing?.remark ?: "",
+                    status = "active",
+                    grantVersion = (existing?.grantVersion ?: 0) + 1,
+                    expiresAt = grantExp,
+                    grantedByKid = grantedBy,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                    policyId = nextPolicyId,
+                )
+                if (existing != null) {
+                    current.grants.map { if (it.deviceId == targetDeviceId) grant else it }
+                } else {
+                    current.grants + grant
+                }
+            }
+
+            "block" -> current.grants.map {
                 if (it.deviceId == targetDeviceId) {
-                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = api.calibratedNow(origin))
+                    it.copy(status = "blocked", grantVersion = it.grantVersion + 1, updatedAt = now)
                 } else {
                     it
                 }
             }
-        } else {
-            current.grants
+
+            else -> current.grants
         }
         adminData.value = adminData.value + (
             origin to current.copy(pending = remaining, pendingCount = remaining.size, grants = grants)
@@ -710,14 +1286,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         adminData.value = adminData.value + (origin to current.copy(grants = grants))
     }
 
-    fun handleScan(raw: String) {
+    fun handleScan(raw: String, fromDeepLink: Boolean = false) {
+        val mySeq = scanSeq.incrementAndGet()
+        scanJob?.cancel()
+        scanJob = null
         val qr = parseQrPayload(raw)
         if (qr == null) {
             scanState.value = ScanUiState.Error("无法识别二维码", "不是有效的扫闩二维码。")
             return
         }
         scanState.value = ScanUiState.Loading(qr.origin)
-        viewModelScope.launch(Dispatchers.IO) {
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
             val local = sites.value.firstOrNull { it.origin == qr.origin }
             try {
                 val identity = if (local != null) {
@@ -727,6 +1306,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val adminKid = if (local?.role == SiteRole.ADMIN) local.kid else null
                 val probe = api.probe(qr.origin, qr.sid, identity.spkiB64, adminKid)
+                // A blocking probe cannot be interrupted by cancel(): after it
+                // returns, refuse to write unless this scan is still the newest.
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 // The site response must echo exactly what the QR encoded.
                 if (probe.origin != qr.origin || probe.verifyCode != qr.code) {
                     scanState.value = ScanUiState.Error(
@@ -743,8 +1326,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 adoptServerSiteName(qr.origin, probe.siteName)
+                adoptServerMode(qr.origin, probe.mode)
                 when (probe.status) {
                     "admin", "member" -> {
+                        // A member probe result is authoritative: clear the local
+                        // "pending approval" flag immediately, before the user has
+                        // to confirm this login.
+                        if (probe.status == "member") updateMemberPending(qr.origin, false)
                         if (local == null) {
                             scanState.value = ScanUiState.Error(
                                 "未找到本机站点密钥",
@@ -766,6 +1354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             identity = identity,
                             site = local,
                             role = probe.status,
+                            fromDeepLink = fromDeepLink,
                         )
                     }
                     "pending" -> scanState.value = ScanUiState.Pending(
@@ -789,17 +1378,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: DeviceKeyException) {
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 val role = sites.value.firstOrNull { it.origin == qr.origin }?.role ?: SiteRole.MEMBER
                 reportKeyProblem(qr.origin, role, e)
                 scanState.value = ScanUiState.Idle
             } catch (e: ApiException) {
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 scanState.value = if (e.code == "challenge_expired") {
                     ScanUiState.Error("二维码已失效", mapApiError(e))
                 } else {
                     ScanUiState.Error("扫码确认失败", mapApiError(e))
                 }
             } catch (_: Exception) {
+                ensureActive()
+                if (mySeq != scanSeq.get()) return@launch
                 scanState.value = ScanUiState.Error("扫码失败", "请稍后重试。")
             }
         }
@@ -887,6 +1484,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addedAt = existing?.addedAt ?: newAddedAt(),
                     displayName = existing?.displayName ?: "",
                     isCustomName = existing?.isCustomName ?: false,
+                    pinned = existing?.pinned ?: false,
+                    mode = existing?.mode ?: current.probe.mode,
+                    memberStatus = if (status == "pending") "pending" else "active",
                 )
                 val updated = sites.value.filterNot { it.origin == current.origin } + record
                 saveSites(updated)
@@ -946,6 +1546,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "already_decided" -> "该申请已被处理。"
         "grant_not_found" -> "未找到授权记录。"
         "grant_not_active" -> "授权当前不可操作。"
+        "grant_blocked" -> "该设备已被拉黑，不能通过删除绕过拉黑；请继续保留该记录。"
+        "invalid_remark" -> "备注无效：不能包含控制字符，且最长 100 个字符。"
+        "policy_in_use" -> "该权限模板仍被有效授权引用，请先切换或吊销相关成员。"
+        "invalid_policy_id" -> "权限模板 ID 无效或使用了保留名称。"
+        "policy_not_found" -> "未找到该权限模板。"
+        "invalid_path" -> "路径非法：需以 / 开头，且不能包含 ?、#、..、//、\\ 或编码陷阱。"
+        "invalid_method" -> "HTTP 方法无效，仅支持 GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS 或 *。"
+        "session_not_found" -> "该在线会话不存在或已下线。"
+        "single_mode_only" -> "站点处于单人模式（single），成员与权限模板管理不可用。"
         "rate_limited" -> "操作过于频繁，请稍后重试。"
         "queue_full" -> "待审批队列已满。"
         "origin_mismatch" -> "站点域名校验失败。"

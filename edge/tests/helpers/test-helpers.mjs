@@ -20,7 +20,29 @@ export function loadVectors() {
   return JSON.parse(readFileSync(resolve(ROOT, "vectors/SCANLATCH_TEST_VECTORS.json"), "utf8"));
 }
 
+/**
+ * Full v2 schema as a migrated production database looks like: the v1 init
+ * migration, the v2 policy migration, plus the two legacy-table columns that
+ * ensureSchema() adds at runtime (SQLite cannot express ADD COLUMN IF NOT
+ * EXISTS inside a migration file).
+ */
 export function loadSchema() {
+  const init = readFileSync(resolve(ROOT, "edge/migrations/0001_init.sql"), "utf8");
+  const policies = readFileSync(resolve(ROOT, "edge/migrations/0002_v2_policies.sql"), "utf8");
+  return [
+    init,
+    // ensureSchema() adds the legacy columns at runtime before the v2 index
+    // (which references grants.policy_id) can be created.
+    "ALTER TABLE __scanlatch_grants ADD COLUMN policy_id TEXT;",
+    "ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER;",
+    policies,
+    "CREATE INDEX IF NOT EXISTS idx_sl_grants_policy ON __scanlatch_grants (origin, policy_id);",
+    "INSERT INTO __scanlatch_meta (key, value) VALUES ('schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = '2';",
+  ].join("\n");
+}
+
+/** The untouched v1.0.0 schema (used to test the runtime v1 -> v2 migration). */
+export function loadSchemaV1() {
   return readFileSync(resolve(ROOT, "edge/migrations/0001_init.sql"), "utf8");
 }
 

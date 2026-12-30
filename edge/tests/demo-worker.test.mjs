@@ -34,8 +34,9 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   const health = await healthRes.json();
   assert.equal(health.ok, true);
   assert.equal(health.public, true);
+  assert.equal(health.version, "2.0.0");
   assert.equal(health.d1.ok, true);
-  assert.equal(db.batchCalls, 1, "schema bootstrap runs exactly once per isolate");
+  assert.equal(db.batchCalls, 2, "schema bootstrap (DDL + post-alter index) runs once per isolate");
 
   const tables = db.sqlite
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '__scanlatch_%' ORDER BY name")
@@ -48,6 +49,7 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
     "__scanlatch_grants",
     "__scanlatch_meta",
     "__scanlatch_nonces",
+    "__scanlatch_policies",
     "__scanlatch_requests",
     "__scanlatch_sessions",
   ]);
@@ -55,13 +57,13 @@ test("demo worker bundle: ensureSchema bootstraps an empty D1 once; /health is p
   // Schema bootstrap is cached on the same binding object across requests.
   await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
   await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
-  assert.equal(db.batchCalls, 1);
-  assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "1");
+  assert.equal(db.batchCalls, 2);
+  assert.equal(db.sqlite.prepare("SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'").get().value, "2");
 
   // Second request reuses the cached schema task.
   const healthAgain = await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
   assert.equal(healthAgain.status, 200);
-  assert.equal(db.batchCalls, 1);
+  assert.equal(db.batchCalls, 2);
 
   // Protected JSON API without a session is 401 auth_required (not the scanner page).
   const meRes = await callDemo(env, "/api/me", { headers: requestHeaders({ Accept: "application/json" }) });
@@ -103,6 +105,8 @@ test("demo worker bundle: authenticated status page exposes trusted headers, /ap
   assert.ok(page.includes("X-ScanLatch-Role"));
   assert.ok(page.includes("X-ScanLatch-Actor-Id"));
   assert.ok(page.includes("X-ScanLatch-Grant-Exp"));
+  assert.ok(page.includes("X-ScanLatch-Policy"));
+  assert.ok(page.includes("ScanLatch v2.0.0"));
   assert.ok(page.includes(admin.kid), "actor id rendered from the trusted header");
   assert.ok(page.includes("/api/me"), "protected API test button present");
   assert.ok(page.includes("/__scanlatch/logout"), "logout button present");
@@ -117,6 +121,7 @@ test("demo worker bundle: authenticated status page exposes trusted headers, /ap
   assert.equal(me.authenticated, true);
   assert.equal(me.role, "admin");
   assert.equal(me.actor_id, admin.kid);
+  assert.equal(me.policy, "admin");
   assert.equal(me.d1.ok, true);
 
   // Logout revokes the session server-side; the very next request is gated again.
@@ -152,9 +157,9 @@ test("demo worker bundle: authenticated status page exposes trusted headers, /ap
 test("ensureSchema (edge/src/db.js) is idempotent and matches the SQL migration schema", async () => {
   const fresh = new MockD1();
   await ensureSchema(fresh);
-  assert.equal(fresh.batchCalls, 1);
+  assert.equal(fresh.batchCalls, 2, "one DDL batch + one post-alter (index) batch");
   await ensureSchema(fresh);
-  assert.equal(fresh.batchCalls, 1, "second call is served from the per-isolate cache");
+  assert.equal(fresh.batchCalls, 2, "second call is served from the per-isolate cache");
 
   const migrated = new MockD1();
   migrated.exec(loadSchema());
@@ -168,4 +173,13 @@ test("ensureSchema (edge/src/db.js) is idempotent and matches the SQL migration 
     fresh.sqlite.prepare("SELECT COUNT(*) AS c FROM __scanlatch_meta WHERE key = 'schema_version'").get().c,
     1,
   );
+});
+
+test("demo bundle fails invalid config before touching D1 (no outer ensureSchema wrapper)", async () => {
+  const env = demoEnv({ SCANLATCH_ORIGIN: "not-a-valid-origin" });
+  const res = await callDemo(env, "/health", { headers: requestHeaders({ Accept: "application/json" }) });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("X-ScanLatch-Config-Error"), "invalid_origin_config");
+  assert.equal(env.SCANLATCH_DB.batchCalls, 0);
+  assert.equal(env.SCANLATCH_DB.queryCount, 0);
 });

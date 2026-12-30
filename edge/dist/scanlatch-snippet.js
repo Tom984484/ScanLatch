@@ -27,12 +27,328 @@
 
 const withScanLatch = (() => {
 "use strict";
-/* ======================= edge/src/origin.js ======================= */
+/* ======================= edge/src/path-policy.js ======================= */
 const __m0 = (() => {
+/**
+ * Single source of truth for path validation, normalization and prefix
+ * matching. origin.js re-exports these helpers for backwards compatibility;
+ * no other module may re-implement decoding or prefix comparison.
+ *
+ * Rules (frozen by ENGINEERING_GUIDELINES.md §2):
+ *   - raw path first (rawPathOf), then AT MOST ONE decodeURIComponent();
+ *   - hard rejects: > 2048 chars, not starting with "/", "//", "\", control
+ *     chars / NUL, "." / ".." segments and the encoded forms %2e %2f %5c %00
+ *     %3f %23 %25 (case-insensitive);
+ *   - valid multi-byte UTF-8 percent-encoding (e.g. Chinese paths) is allowed;
+ *   - prefix matching is case-insensitive and segment-boundary exact and is
+ *     performed against BOTH the raw and the single-decoded form.
+ */
+
+class PathPolicyError extends Error {
+  constructor(code = "invalid_path") {
+    super(code);
+    this.name = "PathPolicyError";
+    this.code = code;
+  }
+}
+
+class ProtectPathsError extends PathPolicyError {
+  constructor() {
+    super("invalid_protect_paths");
+    this.name = "ProtectPathsError";
+  }
+}
+
+/**
+ * Reject ambiguous paths before any whitelist or route comparison.
+ * Returns the raw path when safe, otherwise null.
+ */
+function validatePath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return null;
+  if (rawPath.length > 2048) return null;
+  if (rawPath.includes("//") || rawPath.includes("\\")) return null;
+  const lower = rawPath.toLowerCase();
+  if (
+    lower.includes("%2e") ||
+    lower.includes("%2f") ||
+    lower.includes("%5c") ||
+    lower.includes("%00") ||
+    lower.includes("%3f") ||
+    lower.includes("%23") ||
+    // Any "%25" is an encoded "%", i.e. a second round of percent-encoding
+    // (e.g. /admin%252fusers -> /admin%2fusers -> /admin/users). Rejecting it
+    // outright stops upstream double-decoding from turning a bypassed path
+    // into a protected one (400 invalid_path).
+    lower.includes("%25")
+  ) {
+    return null;
+  }
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\\") || decoded.includes("\0")) return null;
+  if (/[\u0000-\u001f\u007f]/.test(decoded)) return null;
+  for (const segment of decoded.split("/")) {
+    if (segment === "." || segment === "..") return null;
+  }
+  return rawPath;
+}
+
+/**
+ * Validate one request path and return both safe forms used for matching:
+ *   { raw, decoded }  — decoded is the SINGLE decodeURIComponent() pass.
+ * Returns null for an invalid path (caller answers 400 invalid_path).
+ */
+function normalizePath(rawPath) {
+  const raw = validatePath(rawPath);
+  if (raw === null) return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    decoded = raw;
+  }
+  return Object.freeze({ raw, decoded });
+}
+
+/**
+ * Case-insensitive, segment-boundary exact prefix match on ONE path form.
+ *   matchSegmentPrefix("/admin", "/admin")   -> true
+ *   matchSegmentPrefix("/admin/users", "/admin") -> true
+ *   matchSegmentPrefix("/administrator", "/admin") -> false
+ */
+function matchSegmentPrefix(path, prefix) {
+  if (typeof path !== "string" || typeof prefix !== "string") return false;
+  const candidate = path.toLowerCase();
+  const lowered = prefix.toLowerCase();
+  if (!candidate.startsWith("/") || !lowered.startsWith("/")) return false;
+  if (lowered === "/") return true;
+  if (candidate === lowered) return true;
+  return candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/";
+}
+
+/** Lower-cased raw + single-decoded forms of a path (deduplicated). */
+function pathForms(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return [];
+  const forms = [rawPath.toLowerCase()];
+  try {
+    const decoded = decodeURIComponent(rawPath);
+    if (typeof decoded === "string" && decoded.toLowerCase() !== forms[0]) {
+      forms.push(decoded.toLowerCase());
+    }
+  } catch {
+    // Malformed percent-encoding: only the raw form is compared.
+  }
+  return forms;
+}
+
+/**
+ * True when [rawPath] hits any configured prefix. Both the request path and
+ * the configured prefix are compared in raw + single-decoded form, lowering
+ * case, so "/%61dmin" cannot slip past "/admin" and vice versa.
+ */
+function matchesPathPrefix(rawPath, prefixes) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+  if (!Array.isArray(prefixes) || prefixes.length === 0) return false;
+  const candidates = pathForms(rawPath);
+  if (candidates.length === 0) return false;
+  for (const prefix of prefixes) {
+    if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
+    for (const form of pathForms(prefix)) {
+      if (form === "/") return true;
+      for (const candidate of candidates) {
+        if (matchSegmentPrefix(candidate, form)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * SCANLATCH_PROTECT_PATHS semantics: null/undefined = protect the whole site,
+ * "/" = every path, otherwise segment-exact prefix match.
+ */
+function matchesProtectPath(rawPath, protectPaths) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+  if (protectPaths === null || protectPaths === undefined) return true;
+  if (!Array.isArray(protectPaths)) return false;
+  return matchesPathPrefix(rawPath, protectPaths);
+}
+
+const PATH_RULE_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Shared strict Fail-Closed parser for comma-separated pure path prefixes
+ * (SCANLATCH_PROTECT_PATHS, SCANLATCH_ADMIN_ONLY_PATHS).
+ * Returns null when unset/blank; throws [code] on any malformed entry.
+ * Trailing slashes are stripped unless the entry is the root "/".
+ */
+function parseCommaPaths(raw, options = {}) {
+  const code = typeof options.code === "string" && options.code ? options.code : "invalid_protect_paths";
+  const ErrorType = options.errorType || ((message) => new PathPolicyError(message));
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw ErrorType(code);
+  const text = raw.trim();
+  if (text === "") return null;
+  const result = [];
+  for (const piece of text.split(",")) {
+    const entry = piece.trim();
+    if (entry === "") throw ErrorType(code);
+    if (!entry.startsWith("/")) throw ErrorType(code);
+    if (entry.includes("?") || entry.includes("#") || entry.includes("\\") || entry.includes(":")) {
+      throw ErrorType(code);
+    }
+    if (entry.includes("..")) throw ErrorType(code);
+    if (PATH_RULE_CONTROL.test(entry)) throw ErrorType(code);
+    if (validatePath(entry) !== entry) throw ErrorType(code);
+    const prefix = entry.length > 1 ? entry.replace(/\/+$/, "") || "/" : "/";
+    if (prefix !== "/" && validatePath(prefix) !== prefix) throw ErrorType(code);
+    if (!result.includes(prefix)) result.push(prefix);
+  }
+  return Object.freeze(result);
+}
+
+/** SCANLATCH_PROTECT_PATHS parser (throws ProtectPathsError). */
+function parseProtectPaths(raw) {
+  return parseCommaPaths(raw, {
+    code: "invalid_protect_paths",
+    errorType: (code) => new ProtectPathsError(code),
+  });
+}
+
+const METHOD_RE = /^[A-Z]+$/;
+const HTTP_METHODS = Object.freeze(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+
+/**
+ * Parse a comma-separated `METHOD:/exact/path` list.
+ * Returns { entries: [{ method, path }], errors: [{ index, value, reason }] }.
+ *   - method is reported as written (callers that want case-insensitivity
+ *     upper-case it themselves, exactly like the v1 SCANLATCH_PUBLIC_PATHS
+ *     parser did);
+ *   - options.strictMethods=true treats a lower-case method as an error.
+ */
+function parseMethodPathList(raw, options = {}) {
+  const entries = [];
+  const errors = [];
+  if (typeof raw !== "string" || raw.trim() === "") return { entries, errors };
+  const strictMethods = options.strictMethods === true;
+  raw.split(",").forEach((piece, index) => {
+    const entry = piece.trim();
+    if (!entry) {
+      errors.push({ index, value: piece, reason: "empty_entry" });
+      return;
+    }
+    const colon = entry.indexOf(":");
+    if (colon <= 0) {
+      errors.push({ index, value: entry, reason: "missing_method" });
+      return;
+    }
+    const method = entry.slice(0, colon).trim();
+    const path = entry.slice(colon + 1).trim();
+    const normalizedMethod = method.toUpperCase();
+    if (!METHOD_RE.test(normalizedMethod) || !HTTP_METHODS.includes(normalizedMethod)) {
+      errors.push({ index, value: entry, reason: "invalid_method" });
+      return;
+    }
+    if (strictMethods && method !== method.toUpperCase()) {
+      errors.push({ index, value: entry, reason: "invalid_method" });
+      return;
+    }
+    if (!path.startsWith("/")) {
+      errors.push({ index, value: entry, reason: "missing_slash" });
+      return;
+    }
+    if (path.includes("?") || path.includes("#")) {
+      errors.push({ index, value: entry, reason: "query_or_fragment_not_allowed" });
+      return;
+    }
+    if (path.includes("\\")) {
+      errors.push({ index, value: entry, reason: "invalid_path" });
+      return;
+    }
+    if (validatePath(path) !== path) {
+      errors.push({ index, value: entry, reason: "invalid_path" });
+      return;
+    }
+    entries.push({ method: normalizedMethod, path });
+  });
+  return { entries, errors };
+}
+
+/**
+ * Validate an array (or comma-separated string) of policy path prefixes.
+ * Returns { ok: true, paths } with normalized (trailing slash stripped,
+ * de-duplicated) entries, or { ok: false, error: "invalid_path" }.
+ */
+function validatePolicyPaths(input) {
+  let list;
+  if (Array.isArray(input)) list = input;
+  else if (typeof input === "string") list = input.split(",");
+  else return { ok: false, error: "invalid_path" };
+
+  const paths = [];
+  for (const item of list) {
+    if (typeof item !== "string") return { ok: false, error: "invalid_path" };
+    const value = item.trim();
+    if (value === "" || value.length > 2048) return { ok: false, error: "invalid_path" };
+    if (!value.startsWith("/")) return { ok: false, error: "invalid_path" };
+    if (value.includes("?") || value.includes("#") || value.includes("\\") || value.includes(":")) {
+      return { ok: false, error: "invalid_path" };
+    }
+    // ".." anywhere in a configured prefix is ambiguous; reject outright.
+    if (value.includes("..")) return { ok: false, error: "invalid_path" };
+    if (validatePath(value) !== value) return { ok: false, error: "invalid_path" };
+    const prefix = value.length > 1 ? value.replace(/\/+$/, "") || "/" : "/";
+    if (prefix !== "/" && validatePath(prefix) !== prefix) return { ok: false, error: "invalid_path" };
+    if (!paths.includes(prefix)) paths.push(prefix);
+  }
+  return { ok: true, paths };
+}
+
+/**
+ * Validate __scanlatch_policies.methods_json input: either exactly ["*"]
+ * or a non-empty array of upper-case HTTP methods.
+ */
+function validatePolicyMethods(input) {
+  if (!Array.isArray(input) || input.length === 0) return { ok: false, error: "invalid_method" };
+  if (input.length === 1 && input[0] === "*") return { ok: true, methods: ["*"] };
+  const methods = [];
+  for (const item of input) {
+    if (typeof item !== "string" || !HTTP_METHODS.includes(item)) {
+      return { ok: false, error: "invalid_method" };
+    }
+    if (!methods.includes(item)) methods.push(item);
+  }
+  return { ok: true, methods };
+}
+
+const POLICY_ID_RE = /^[a-z0-9_-]{1,48}$/;
+/** Reserved policy ids: `admin` and `default` are header labels, never templates. */
+const RESERVED_POLICY_IDS = Object.freeze(["admin", "default"]);
+
+function validPolicyId(value) {
+  return typeof value === "string" && POLICY_ID_RE.test(value) && !RESERVED_POLICY_IDS.includes(value);
+}
+return { PathPolicyError, ProtectPathsError, validatePath, normalizePath, matchSegmentPrefix, pathForms, matchesPathPrefix, matchesProtectPath, parseCommaPaths, parseProtectPaths, parseMethodPathList, validatePolicyPaths, validatePolicyMethods, POLICY_ID_RE, RESERVED_POLICY_IDS, validPolicyId };
+})();
+
+/* ======================= edge/src/origin.js ======================= */
+const __m1 = (() => {
+  const { ProtectPathsError, matchesProtectPath, parseMethodPathList, parseProtectPaths, validatePath } = __m0;
 /**
  * Origin, path and redirect normalization shared by the edge gate.
  * All comparisons are performed against canonical, ASCII/Punycode origins.
+ *
+ * Path validation and prefix matching live in ./path-policy.js (single source
+ * of truth) and are re-exported here for backwards compatibility.
  */
+
+
+
+
 
 const DEV_HTTP_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -155,161 +471,19 @@ function rawPathOf(urlString) {
 }
 
 /**
- * Reject ambiguous paths before any whitelist or route comparison.
- * Returns the raw path when safe, otherwise null.
- */
-function validatePath(rawPath) {
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return null;
-  if (rawPath.length > 2048) return null;
-  if (rawPath.includes("//") || rawPath.includes("\\")) return null;
-  const lower = rawPath.toLowerCase();
-  if (
-    lower.includes("%2e") ||
-    lower.includes("%2f") ||
-    lower.includes("%5c") ||
-    lower.includes("%00") ||
-    lower.includes("%3f") ||
-    lower.includes("%23") ||
-    // Any "%25" is an encoded "%", i.e. a second round of percent-encoding
-    // (e.g. /admin%252fusers -> /admin%2fusers -> /admin/users). Rejecting it
-    // outright stops upstream double-decoding from turning a bypassed path
-    // into a protected one (400 invalid_path).
-    lower.includes("%25")
-  ) {
-    return null;
-  }
-  let decoded;
-  try {
-    decoded = decodeURIComponent(rawPath);
-  } catch {
-    return null;
-  }
-  if (decoded.includes("\\") || decoded.includes("\0")) return null;
-  if (/[\u0000-\u001f\u007f]/.test(decoded)) return null;
-  for (const segment of decoded.split("/")) {
-    if (segment === "." || segment === "..") return null;
-  }
-  return rawPath;
-}
-
-/**
  * Parse SCANLATCH_PUBLIC_PATHS: comma-separated METHOD:/exact/path entries.
  * Invalid entries are dropped (the resulting default is deny).
  */
 function parsePublicPaths(raw) {
   const result = new Set();
-  if (typeof raw !== "string" || raw.trim() === "") return result;
-  for (const piece of raw.split(",")) {
-    const entry = piece.trim();
-    if (!entry) continue;
-    const colon = entry.indexOf(":");
-    if (colon <= 0) continue;
-    const method = entry.slice(0, colon).trim().toUpperCase();
-    const path = entry.slice(colon + 1).trim();
-    if (!/^[A-Z]+$/.test(method) || !path.startsWith("/")) continue;
-    if (path.includes("?") || path.includes("#") || path.includes("\\")) continue;
-    if (validatePath(path) !== path) continue;
-    result.add(`${method}:${path}`);
-  }
+  const parsed = parseMethodPathList(raw);
+  for (const entry of parsed.entries) result.add(`${entry.method}:${entry.path}`);
   return result;
 }
 
 function matchesPublicPath(method, rawPath, publicPaths) {
   if (!publicPaths || typeof publicPaths.has !== "function") return false;
   return publicPaths.has(`${String(method).toUpperCase()}:${rawPath}`);
-}
-
-class ProtectPathsError extends Error {
-  constructor() {
-    super("invalid_protect_paths");
-    this.name = "ProtectPathsError";
-    this.code = "invalid_protect_paths";
-  }
-}
-
-const PROTECT_PATH_CONTROL = /[\u0000-\u001f\u007f]/;
-
-/**
- * Parse SCANLATCH_PROTECT_PATHS: comma-separated path prefixes such as
- * "/admin,/api/admin". Returns null when unset/blank, which keeps the default
- * "protect the whole site" behaviour (100% backwards compatible).
- *
- * Strict Fail-Closed: once the variable is configured, EVERY entry must be a
- * safe absolute path. Any entry that does not start with "/", contains
- * "?" / "#" / "\\" / ".." / control characters, or fails validatePath() throws
- * ProtectPathsError (config.js maps it to 503 invalid_protect_paths).
- * Trailing slashes are stripped unless the entry is the root "/".
- */
-function parseProtectPaths(raw) {
-  if (raw === undefined || raw === null) return null;
-  if (typeof raw !== "string") throw new ProtectPathsError();
-  const text = raw.trim();
-  if (text === "") return null;
-  const result = [];
-  for (const piece of text.split(",")) {
-    const entry = piece.trim();
-    if (entry === "") throw new ProtectPathsError();
-    if (!entry.startsWith("/")) throw new ProtectPathsError();
-    if (entry.includes("?") || entry.includes("#") || entry.includes("\\")) throw new ProtectPathsError();
-    if (entry.includes("..")) throw new ProtectPathsError();
-    if (PROTECT_PATH_CONTROL.test(entry)) throw new ProtectPathsError();
-    if (validatePath(entry) !== entry) throw new ProtectPathsError();
-    const prefix = entry.length > 1 ? entry.replace(/\/+$/, "") || "/" : "/";
-    if (prefix !== "/" && validatePath(prefix) !== prefix) throw new ProtectPathsError();
-    if (!result.includes(prefix)) result.push(prefix);
-  }
-  return Object.freeze(result);
-}
-
-/**
- * Segment-exact prefix match against the request path.
- *   null/undefined -> true  (variable unset: protect the whole site)
- *   "/"            -> true  (every path)
- *   "/admin"       -> matches "/admin" and "/admin/..." but NEVER "/administrator"
- *
- * Hardened against encoding/case bypasses:
- *   - matches BOTH the raw path and its single decodeURIComponent() form
- *     (either one hitting a protected prefix marks the request protected), so
- *     "/%61dmin" and "/%61dmin/users" can never slip past "/admin";
- *   - the CONFIGURED PREFIX is decoded the same way, so a prefix written as
- *     "/%61dmin" still protects "/admin" (and "/%61dmin" itself);
- *   - comparisons are case-insensitive (".toLowerCase()"), so "/ADMIN" and
- *     "/Admin/panel" are protected too.
- * Double-encoded input (containing "%25") never reaches this function: it is
- * rejected earlier by validatePath() as 400 invalid_path.
- */
-function matchesProtectPath(rawPath, protectPaths) {
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
-  if (protectPaths === null || protectPaths === undefined) return true;
-  if (!Array.isArray(protectPaths)) return false;
-
-  const candidates = [rawPath.toLowerCase()];
-  try {
-    const decoded = decodeURIComponent(rawPath);
-    if (typeof decoded === "string" && decoded !== rawPath) candidates.push(decoded.toLowerCase());
-  } catch {
-    // Malformed percent-encoding: only the raw form is compared.
-  }
-
-  const candidateSet = new Set(candidates);
-  for (const prefix of protectPaths) {
-    if (typeof prefix !== "string" || !prefix.startsWith("/")) continue;
-    const prefixForms = new Set([prefix.toLowerCase()]);
-    try {
-      const decodedPrefix = decodeURIComponent(prefix);
-      if (typeof decodedPrefix === "string") prefixForms.add(decodedPrefix.toLowerCase());
-    } catch {
-      // Malformed prefix encoding: only the literal form is compared.
-    }
-    for (const lowered of prefixForms) {
-      if (lowered === "/") return true;
-      for (const candidate of candidateSet) {
-        if (candidate === lowered) return true;
-        if (candidate.startsWith(lowered) && candidate.charAt(lowered.length) === "/") return true;
-      }
-    }
-  }
-  return false;
 }
 
 /**
@@ -331,22 +505,42 @@ function sanitizeNext(next, origin) {
   return out;
 }
 
+/**
+ * True when the client prefers an HTML response over JSON. A text/html entry
+ * needs a valid q > 0 (missing q defaults to 1; an invalid or <= 0 weight is
+ * not acceptable) and must not rank below application/json.
+ */
 function acceptsHtml(acceptHeader) {
   if (typeof acceptHeader !== "string") return false;
-  return acceptHeader.toLowerCase().split(",").some((part) => {
-    const media = part.split(";")[0].trim();
-    return media === "text/html";
-  });
+  let htmlQ = 0;
+  let jsonQ = 0;
+  for (const part of acceptHeader.split(",")) {
+    const segments = part.split(";");
+    const media = segments[0].trim().toLowerCase();
+    if (media !== "text/html" && media !== "application/json") continue;
+    let q = 1;
+    for (const param of segments.slice(1)) {
+      const eq = param.indexOf("=");
+      if (eq < 0) continue;
+      if (param.slice(0, eq).trim().toLowerCase() !== "q") continue;
+      const value = Number(param.slice(eq + 1).trim());
+      q = Number.isFinite(value) && value > 0 && value <= 1 ? value : 0;
+      break;
+    }
+    if (media === "text/html") htmlQ = Math.max(htmlQ, q);
+    else jsonQ = Math.max(jsonQ, q);
+  }
+  return htmlQ > 0 && htmlQ >= jsonQ;
 }
 
 function isUpgradeRequest(request) {
   return Boolean(request.headers.get("Upgrade"));
 }
-return { canonicalizeOrigin, rawPathOf, validatePath, parsePublicPaths, matchesPublicPath, ProtectPathsError, parseProtectPaths, matchesProtectPath, sanitizeNext, acceptsHtml, isUpgradeRequest };
+return { canonicalizeOrigin, rawPathOf, parsePublicPaths, matchesPublicPath, sanitizeNext, acceptsHtml, isUpgradeRequest, ProtectPathsError, matchesProtectPath, parseProtectPaths, validatePath };
 })();
 
 /* ======================= edge/src/crypto.js ======================= */
-const __m1 = (() => {
+const __m2 = (() => {
 /**
  * ScanLatch cryptography helpers (WebCrypto only; no external packages).
  *
@@ -481,8 +675,8 @@ async function deriveDeviceIdentity(spkiB64url) {
 }
 
 async function fingerprintFromSpki(spkiB64url) {
-  const { spkiBytes } = await importSpkiPublicKey(spkiB64url);
-  const digest = await sha256(spkiBytes);
+  const { bytes } = await importSpkiPublicKey(spkiB64url);
+  const digest = await sha256(bytes);
   return `${bytesToHex(digest.slice(0, 2)).toUpperCase()}-${bytesToHex(digest.slice(2, 4)).toUpperCase()}`;
 }
 
@@ -678,13 +872,15 @@ return { utf8, fromUtf8, b64urlEncode, b64urlDecode, bytesToHex, randomBytes, ra
 })();
 
 /* ======================= edge/src/config.js ======================= */
-const __m2 = (() => {
-  const { canonicalizeOrigin, parseProtectPaths, parsePublicPaths } = __m0;
-  const { parseAdminKeys, utf8, sha256B64url } = __m1;
+const __m3 = (() => {
+  const { canonicalizeOrigin, parseProtectPaths, parsePublicPaths } = __m1;
+  const { matchesPathPrefix, parseCommaPaths } = __m0;
+  const { parseAdminKeys, utf8, sha256B64url } = __m2;
 /**
  * Fail-Closed configuration loading for ScanLatch.
  * Error codes are deliberately fixed strings; no secret material is ever echoed.
  */
+
 
 
 
@@ -790,7 +986,10 @@ async function loadConfig(env) {
 
   const adminKeysMap = new Map(admin.entries.map((entry) => [entry.kid, entry]));
   const ttlSeconds = parseSessionTtl(source.SCANLATCH_SESSION_TTL);
-  const webhookRaw = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  const notifyWebhook = typeof source.SCANLATCH_NOTIFY_WEBHOOK === "string" ? source.SCANLATCH_NOTIFY_WEBHOOK.trim() : "";
+  // SCANLATCH_WEBHOOK_URL is an accepted alias for the documented variable.
+  const aliasWebhook = typeof source.SCANLATCH_WEBHOOK_URL === "string" ? source.SCANLATCH_WEBHOOK_URL.trim() : "";
+  const webhookRaw = notifyWebhook || aliasWebhook;
   const siteName = parseSiteName(source.SCANLATCH_SITE_NAME);
   const auditRetentionDays = parseAuditRetentionDays(source.SCANLATCH_AUDIT_RETENTION_DAYS);
 
@@ -804,6 +1003,32 @@ async function loadConfig(env) {
     throw new ConfigError("invalid_protect_paths");
   }
 
+  // SCANLATCH_ADMIN_ONLY_PATHS: optional comma-separated pure path prefixes
+  // (no METHOD:, no ?query). Same strict Fail-Closed rules as PROTECT_PATHS:
+  // any malformed entry -> 503 invalid_admin_only_paths.
+  let adminOnlyPaths;
+  try {
+    adminOnlyPaths = parseCommaPaths(source.SCANLATCH_ADMIN_ONLY_PATHS, {
+      code: "invalid_admin_only_paths",
+    });
+  } catch {
+    throw new ConfigError("invalid_admin_only_paths");
+  }
+
+  const publicPaths = parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS);
+
+  // A public whitelist entry that hits an admin-only prefix is a contradictory
+  // configuration: refuse to boot rather than guess which rule wins.
+  if (adminOnlyPaths && adminOnlyPaths.length > 0) {
+    for (const entry of publicPaths) {
+      const colon = entry.indexOf(":");
+      const publicPath = colon >= 0 ? entry.slice(colon + 1) : entry;
+      if (matchesPathPrefix(publicPath, adminOnlyPaths)) {
+        throw new ConfigError("conflicting_path_config");
+      }
+    }
+  }
+
   return Object.freeze({
     origin,
     adminEntries: admin.entries,
@@ -813,8 +1038,9 @@ async function loadConfig(env) {
     sessionSecretBytes: utf8(sessionSecret),
     db,
     mode: modeRaw,
-    publicPaths: parsePublicPaths(source.SCANLATCH_PUBLIC_PATHS),
+    publicPaths,
     protectPaths,
+    adminOnlyPaths,
     sessionTtlSeconds: ttlSeconds,
     sessionTtlMs: ttlSeconds * 1000,
     notifyWebhook: webhookRaw || null,
@@ -841,7 +1067,7 @@ return { CONFIG_ERROR_HEADER, ConfigError, DbUnavailableError, loadConfig, asser
 })();
 
 /* ======================= edge/src/protocol.js ======================= */
-const __m3 = (() => {
+const __m4 = (() => {
 /**
  * Shared audit-log protocol constants: signed action names, filter categories
  * and paging limits. Dependency-free so db.js, routes.js and tests agree on
@@ -853,6 +1079,53 @@ const AUDIT_DELETE_ACTION = "admin_audit_delete";
 
 const AUDIT_LIST_PATH = "/__scanlatch/admin/audit";
 const AUDIT_DELETE_PATH = "/__scanlatch/admin/audit/delete";
+
+/* ---------------------- v2: policy templates & sessions ------------------- */
+
+const POLICY_LIST_ACTION = "admin_policy_list";
+const POLICY_UPSERT_ACTION = "admin_policy_upsert";
+const POLICY_DELETE_ACTION = "admin_policy_delete";
+const SESSION_LIST_ACTION = "admin_session_list";
+const SESSION_REVOKE_ACTION = "admin_session_revoke";
+const GRANT_POLICY_ACTION = "admin_grant_policy";
+
+const POLICY_LIST_PATH = "/__scanlatch/admin/policy/list";
+const POLICY_UPSERT_PATH = "/__scanlatch/admin/policy/upsert";
+const POLICY_DELETE_PATH = "/__scanlatch/admin/policy/delete";
+const SESSION_LIST_PATH = "/__scanlatch/admin/session/list";
+const SESSION_REVOKE_PATH = "/__scanlatch/admin/session/revoke";
+const GRANT_POLICY_PATH = "/__scanlatch/admin/grant/policy";
+
+/* ---------------------- v2: granted-member list maintenance ---------------- */
+
+/** Admin edits the remark of a grant (mirrored to its request row). */
+const GRANT_REMARK_ACTION = "admin_grant_remark";
+/** Admin deletes one REVOKED grant row (active -> 409, blocked -> 409). */
+const GRANT_DELETE_ACTION = "admin_grant_delete";
+
+const GRANT_REMARK_PATH = "/__scanlatch/admin/grant/remark";
+const GRANT_DELETE_PATH = "/__scanlatch/admin/grant/delete";
+
+/* ------------------------- v2: member self-service ------------------------ */
+
+/**
+ * Hardware-signed member endpoints. They reuse the 15-line scanlatch-v1
+ * envelope (same buildPayload fields) with their own action + apiPath domain.
+ */
+const MEMBER_STATUS_ACTION = "member_status";
+const MEMBER_LEAVE_ACTION = "member_leave";
+
+const MEMBER_STATUS_PATH = "/__scanlatch/member/status";
+const MEMBER_LEAVE_PATH = "/__scanlatch/member/leave";
+
+/** New v2 audit event types written into the existing __scanlatch_audit table. */
+const POLICY_UPSERTED_EVENT = "policy_upserted";
+const POLICY_DELETED_EVENT = "policy_deleted";
+const SESSION_REVOKED_EVENT = "session_revoked";
+const MEMBER_LEFT_EVENT = "member_left";
+const MEMBER_APPLY_WITHDRAWN_EVENT = "member_apply_withdrawn";
+const GRANT_REMARK_UPDATED_EVENT = "grant_remark_updated";
+const GRANT_DELETED_EVENT = "grant_deleted";
 
 const AUDIT_CATEGORIES = Object.freeze(["all", "login", "access", "admin", "security"]);
 
@@ -866,8 +1139,17 @@ const AUDIT_DELETE_MAX_IDS = 100;
  */
 const CATEGORY_EVENT_TYPES = Object.freeze({
   login: Object.freeze(["challenge_issued", "approval_submitted", "session_issued"]),
-  access: Object.freeze(["access_applied", "grant_decided"]),
-  admin: Object.freeze(["site_purged"]),
+  access: Object.freeze(["access_applied", "grant_decided", MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT]),
+  admin: Object.freeze([
+    "site_purged",
+    "policy_upserted",
+    "policy_deleted",
+    GRANT_REMARK_UPDATED_EVENT,
+    GRANT_DELETED_EVENT,
+  ]),
+  // session_revoked is an explicit security event (admin single-session kick,
+  // member revoke, logout). Unknown event types also fall into `security`.
+  security: Object.freeze(["session_revoked"]),
 });
 
 function isAuditCategory(value) {
@@ -887,23 +1169,25 @@ function auditCategoryPredicate(category) {
       ...CATEGORY_EVENT_TYPES.login,
       ...CATEGORY_EVENT_TYPES.access,
       ...CATEGORY_EVENT_TYPES.admin,
+      ...CATEGORY_EVENT_TYPES.security,
     ];
+    const explicit = CATEGORY_EVENT_TYPES.security;
     return {
-      sql: `event_type NOT IN (${known.map(() => "?").join(", ")})`,
-      params: known,
+      sql: `(event_type IN (${explicit.map(() => "?").join(", ")}) OR event_type NOT IN (${known.map(() => "?").join(", ")}))`,
+      params: [...explicit, ...known],
     };
   }
   const list = CATEGORY_EVENT_TYPES[category];
   if (!list) return { sql: "1 = 0", params: [] };
   return { sql: `event_type IN (${list.map(() => "?").join(", ")})`, params: [...list] };
 }
-return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
+return { AUDIT_LIST_ACTION, AUDIT_DELETE_ACTION, AUDIT_LIST_PATH, AUDIT_DELETE_PATH, POLICY_LIST_ACTION, POLICY_UPSERT_ACTION, POLICY_DELETE_ACTION, SESSION_LIST_ACTION, SESSION_REVOKE_ACTION, GRANT_POLICY_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_PATH, POLICY_DELETE_PATH, SESSION_LIST_PATH, SESSION_REVOKE_PATH, GRANT_POLICY_PATH, GRANT_REMARK_ACTION, GRANT_DELETE_ACTION, GRANT_REMARK_PATH, GRANT_DELETE_PATH, MEMBER_STATUS_ACTION, MEMBER_LEAVE_ACTION, MEMBER_STATUS_PATH, MEMBER_LEAVE_PATH, POLICY_UPSERTED_EVENT, POLICY_DELETED_EVENT, SESSION_REVOKED_EVENT, MEMBER_LEFT_EVENT, MEMBER_APPLY_WITHDRAWN_EVENT, GRANT_REMARK_UPDATED_EVENT, GRANT_DELETED_EVENT, AUDIT_CATEGORIES, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, AUDIT_DELETE_MAX_IDS, isAuditCategory, auditCategoryPredicate };
 })();
 
 /* ======================= edge/src/db.js ======================= */
-const __m4 = (() => {
-  const { DbUnavailableError } = __m2;
-  const { auditCategoryPredicate } = __m3;
+const __m5 = (() => {
+  const { ConfigError, DbUnavailableError } = __m3;
+  const { auditCategoryPredicate } = __m4;
 /**
  * D1 data-access layer.
  *
@@ -972,6 +1256,7 @@ const SCHEMA_STATEMENTS = [
     granted_by_kid TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    policy_id TEXT,
     PRIMARY KEY (origin, device_id)
   )`,
   `CREATE TABLE IF NOT EXISTS __scanlatch_sessions (
@@ -986,6 +1271,7 @@ const SCHEMA_STATEMENTS = [
     created_at INTEGER NOT NULL,
     client_ip TEXT NOT NULL,
     client_ua TEXT NOT NULL DEFAULT '',
+    last_seen_at INTEGER,
     PRIMARY KEY (origin, session_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sl_sess_actor ON __scanlatch_sessions (origin, actor_id)`,
@@ -1018,25 +1304,115 @@ const SCHEMA_STATEMENTS = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sl_apply_rate ON __scanlatch_apply_rate (origin, client_ip, created_at)`,
+  `CREATE TABLE IF NOT EXISTS __scanlatch_policies (
+    origin TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    allow_paths_json TEXT NOT NULL,
+    deny_paths_json TEXT NOT NULL,
+    methods_json TEXT NOT NULL DEFAULT '["*"]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (origin, policy_id)
+  )`,
   `INSERT OR IGNORE INTO __scanlatch_meta (key, value) VALUES ('schema_version', '1')`,
 ];
 
-const schemaTasks = new WeakMap();
+/**
+ * Statements that MUST run only after the legacy-column check: the grants
+ * policy index references a column that v1.0.0 databases only gain through
+ * the conditional ALTER below (SQLite has no ADD COLUMN IF NOT EXISTS).
+ */
+const POST_ALTER_SCHEMA_STATEMENTS = [
+  `CREATE INDEX IF NOT EXISTS idx_sl_grants_policy ON __scanlatch_grants (origin, policy_id)`,
+];
 
+/** Written only after every DDL/ALTER/INDEX statement in ensureSchema succeeded. */
+const SCHEMA_VERSION_2_STATEMENT =
+  `INSERT INTO __scanlatch_meta (key, value) VALUES ('schema_version', '2')
+   ON CONFLICT(key) DO UPDATE SET value = '2'`;
+
+const SCHEMA_PROMISES = new WeakMap();
+
+async function columnNames(db, table) {
+  const result = await db.prepare(`PRAGMA table_info(${table})`).all();
+  const rows = Array.isArray(result?.results) ? result.results : Array.isArray(result) ? result : [];
+  return new Set(rows.map((row) => String(row?.name ?? "")));
+}
+
+/**
+ * Add one legacy column. Two Isolate cold starts can both observe the column
+ * missing and race to ALTER; SQLite's "duplicate column name" error is the
+ * normal loser signal. Re-read PRAGMA to confirm the winner's column exists.
+ */
+async function addColumnIfMissing(db, table, column, sql) {
+  const before = await columnNames(db, table);
+  if (before.has(column)) return;
+  try {
+    await db.prepare(sql).run();
+  } catch (error) {
+    const message = String(error?.message ?? error ?? "");
+    if (!/duplicate column name/i.test(message)) throw error;
+    const after = await columnNames(db, table);
+    if (!after.has(column)) throw error;
+  }
+}
+
+/**
+ * Idempotent schema bootstrap + v1 -> v2 column migration.
+ *
+ * - a cold Isolate first reads __scanlatch_meta.schema_version; '2' is a
+ *   read-only fast path (no repeated DDL writes);
+ * - otherwise CREATE TABLE/INDEX IF NOT EXISTS runs in one batch, each ALTER
+ *   is issued separately with duplicate-column tolerance, and the grants
+ *   index + schema_version='2' are committed in one final batch;
+ * - the promise is cached per D1 binding so a cold isolate runs this once,
+ *   never once per request. On failure the cache is cleared and a Fail-Closed
+ *   ConfigError("schema_migration_failed") is thrown.
+ */
 function ensureSchema(db) {
   if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") {
-    return Promise.reject(new DbUnavailableError());
+    return Promise.reject(new ConfigError("schema_migration_failed"));
   }
-  const cached = schemaTasks.get(db);
+  const cached = SCHEMA_PROMISES.get(db);
   if (cached) return cached;
   const task = (async () => {
+    // Fast path: a completed v2 database needs no DDL writes at all.
+    let versionRow = null;
+    try {
+      versionRow = await db.prepare(
+        "SELECT value FROM __scanlatch_meta WHERE key = 'schema_version'",
+      ).first();
+    } catch {
+      // Fresh DB (meta table not created yet): fall through to bootstrap.
+      versionRow = null;
+    }
+    if (versionRow && String(versionRow.value ?? "") === "2") return;
+
     await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
-  })();
-  schemaTasks.set(db, task);
-  task.catch(() => {
-    // A failed bootstrap must not poison later requests in this isolate.
-    if (schemaTasks.get(db) === task) schemaTasks.delete(db);
+
+    await addColumnIfMissing(
+      db,
+      "__scanlatch_grants",
+      "policy_id",
+      "ALTER TABLE __scanlatch_grants ADD COLUMN policy_id TEXT",
+    );
+    await addColumnIfMissing(
+      db,
+      "__scanlatch_sessions",
+      "last_seen_at",
+      "ALTER TABLE __scanlatch_sessions ADD COLUMN last_seen_at INTEGER",
+    );
+    const followUps = [...POST_ALTER_SCHEMA_STATEMENTS, SCHEMA_VERSION_2_STATEMENT];
+    await db.batch(followUps.map((sql) => db.prepare(sql)));
+  })().catch((error) => {
+    // A failed migration must never poison later requests in this isolate.
+    if (SCHEMA_PROMISES.get(db) === task) SCHEMA_PROMISES.delete(db);
+    if (error instanceof ConfigError) throw error;
+    throw new ConfigError("schema_migration_failed");
   });
+  SCHEMA_PROMISES.set(db, task);
   return task;
 }
 
@@ -1171,8 +1547,8 @@ function createRepository(rawDb, origin) {
            SELECT 1 FROM __scanlatch_audit
            WHERE origin = ? AND event_type = 'session_issued' AND target_id = ?
          )`,
-        origin, params.actorId, params.sessionId, JSON.stringify({ role: params.role }),
-        params.clientIp, params.now, origin, params.sessionId, origin, params.sessionId,
+        origin, params.actorId, params.sessionHandle, JSON.stringify({ role: params.role }),
+        params.clientIp, params.now, origin, params.sessionId, origin, params.sessionHandle,
       );
       return batch([s1, s2, s3]);
     },
@@ -1196,14 +1572,94 @@ function createRepository(rawDb, origin) {
         `INSERT INTO __scanlatch_audit
           (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
          SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_sessions
-           WHERE origin = ? AND session_id = ? AND revoked_at = ?
-         )`,
-        origin, params.actorId, params.sessionId, JSON.stringify({ reason: "logout" }),
-        params.clientIp, params.now, origin, params.sessionId, params.now,
+         WHERE changes() = 1`,
+        origin, params.actorId, params.sessionHandle, JSON.stringify({ reason: "logout" }),
+        params.clientIp, params.now,
       );
       return batch([s1, s2]);
+    },
+
+    /**
+     * Member-initiated leave, handled in one D1 batch:
+     *   - active, UNEXPIRED grant -> grant revoked (version + 1), request revoked
+     *                       and every live member session revoked; audit `member_left`.
+     *   - pending request-> request revoked; audit `member_apply_withdrawn`.
+     * An expired active grant is neither: it has no live authorisation, so a
+     * re-application that is pending withdraws via member_apply_withdrawn
+     * (and an expired grant without a pending request changes nothing).
+     * The audit detail carries the signed device fingerprint, the stored remark
+     * and the prior status. The nonce is consumed in the same batch.
+     */
+    memberLeave(params) {
+      const sAuditLeave = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'member_left', ?, ?,
+                json_object('fingerprint', ?, 'remark', COALESCE(g.remark, ''), 'prior_status', 'active'),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'
+           AND (g.expires_at IS NULL OR g.expires_at > ?)`,
+        origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
+        origin, params.deviceId, params.now,
+      );
+      const sGrant = stmt(
+        db,
+        `UPDATE __scanlatch_grants
+         SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'active'
+           AND (expires_at IS NULL OR expires_at > ?) AND changes() = 1`,
+        params.now, origin, params.deviceId, params.now,
+      );
+      // Any live browser session of the leaving member dies immediately. Safe
+      // to run unconditionally: a pending-only device cannot hold a valid one.
+      const sSessions = stmt(
+        db,
+        `UPDATE __scanlatch_sessions SET revoked_at = ?
+         WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL`,
+        params.now, origin, params.deviceId,
+      );
+      // Active path: keep the approved request row in sync (revoked) so the
+      // member can re-apply later. Gated on the member_left audit row created
+      // above, which only exists when an active grant was found.
+      const sRequestFromActive = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status IN ('approved', 'pending')
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit a
+             WHERE a.origin = ? AND a.event_type = 'member_left' AND a.target_id = ?
+               AND a.created_at = ? AND a.actor_id = ?
+           )`,
+        params.now, origin, params.deviceId, origin, params.deviceId, params.now, params.deviceId,
+      );
+      const sAuditWithdraw = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'member_apply_withdrawn', ?, ?,
+                json_object('fingerprint', ?, 'remark', COALESCE(r.remark, ''), 'prior_status', 'pending'),
+                ?, ?
+         FROM __scanlatch_requests r
+         WHERE r.origin = ? AND r.device_id = ? AND r.status = 'pending'`,
+        origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
+        origin, params.deviceId,
+      );
+      const sRequestPending = stmt(
+        db,
+        `UPDATE __scanlatch_requests
+         SET status = 'revoked', updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'pending' AND changes() = 1`,
+        params.now, origin, params.deviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAuditLeave, sGrant, sSessions, sRequestFromActive, sAuditWithdraw, sRequestPending, sNonce]);
     },
 
     /* -------------------------- devices / grants ---------------------------- */
@@ -1397,10 +1853,13 @@ function createRepository(rawDb, origin) {
 
     listPendingRequests() {
       return all(
-        `SELECT device_id, device_pubkey, fingerprint, remark, status, client_ip, created_at, updated_at
-         FROM __scanlatch_requests
-         WHERE origin = ? AND status = 'pending'
-         ORDER BY updated_at DESC LIMIT 100`,
+        `SELECT r.device_id, r.device_pubkey, r.fingerprint, r.remark, r.status, r.client_ip,
+                r.created_at, r.updated_at,
+                (SELECT g.policy_id FROM __scanlatch_grants g
+                  WHERE g.origin = r.origin AND g.device_id = r.device_id) AS policy_id
+         FROM __scanlatch_requests r
+         WHERE r.origin = ? AND r.status = 'pending'
+         ORDER BY r.updated_at DESC LIMIT 100`,
         origin,
       );
     },
@@ -1408,12 +1867,314 @@ function createRepository(rawDb, origin) {
     listGrants() {
       return all(
         `SELECT device_id, fingerprint, remark, status, grant_version, expires_at,
-                granted_by_kid, created_at, updated_at
+                granted_by_kid, created_at, updated_at, policy_id
          FROM __scanlatch_grants
          WHERE origin = ?
          ORDER BY updated_at DESC LIMIT 200`,
         origin,
       );
+    },
+
+    /* ------------------------ v2: policy templates -------------------------- */
+
+    listPolicies() {
+      return all(
+        `SELECT p.policy_id, p.name, p.description, p.allow_paths_json, p.deny_paths_json,
+                p.methods_json, p.created_at, p.updated_at,
+                (SELECT COUNT(*) FROM __scanlatch_grants g
+                  WHERE g.origin = p.origin AND g.policy_id = p.policy_id AND g.status = 'active') AS active_grants
+         FROM __scanlatch_policies p
+         WHERE p.origin = ?
+         ORDER BY p.created_at ASC, p.policy_id ASC`,
+        origin,
+      );
+    },
+
+    getPolicy(policyId) {
+      return first(
+        `SELECT policy_id, name, description, allow_paths_json, deny_paths_json, methods_json,
+                created_at, updated_at
+         FROM __scanlatch_policies
+         WHERE origin = ? AND policy_id = ?`,
+        origin, policyId,
+      );
+    },
+
+    countActiveGrantsForPolicy(policyId) {
+      return first(
+        `SELECT COUNT(*) AS c FROM __scanlatch_grants
+         WHERE origin = ? AND policy_id = ? AND status = 'active'`,
+        origin, policyId,
+      ).then((row) => Number(row?.c ?? 0));
+    },
+
+    adminPolicyUpsert(params) {
+      const s1 = stmt(
+        db,
+        `INSERT INTO __scanlatch_policies
+          (origin, policy_id, name, description, allow_paths_json, deny_paths_json,
+           methods_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(origin, policy_id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           allow_paths_json = excluded.allow_paths_json,
+           deny_paths_json = excluded.deny_paths_json,
+           methods_json = excluded.methods_json,
+           updated_at = excluded.updated_at`,
+        origin, params.policyId, params.name, params.description,
+        params.allowPathsJson, params.denyPathsJson, params.methodsJson,
+        params.now, params.now,
+      );
+      const s2 = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'policy_upserted', ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM __scanlatch_policies
+           WHERE origin = ? AND policy_id = ? AND updated_at = ?
+         )`,
+        origin, params.actorId, params.policyId, params.detailJson, params.clientIp, params.now,
+        origin, params.policyId, params.now,
+      );
+      const s3 = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([s1, s2, s3]);
+    },
+
+    /**
+     * Delete a policy template only when no active grant references it. The
+     * guard lives inside the DELETE itself (no read-then-write window); the
+     * route maps 0 changed rows back to 409/404 after a fresh re-check.
+     */
+    adminPolicyDelete(params) {
+      const s1 = stmt(
+        db,
+        `DELETE FROM __scanlatch_policies
+         WHERE origin = ? AND policy_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM __scanlatch_grants g
+             WHERE g.origin = ? AND g.policy_id = ? AND g.status = 'active'
+           )`,
+        origin, params.policyId, origin, params.policyId,
+      );
+      const s2 = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'policy_deleted', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.policyId, params.detailJson, params.clientIp, params.now,
+      );
+      const s3 = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([s1, s2, s3]);
+    },
+
+    /** Move an existing active grant to another template (or NULL = v1 compat). */
+    adminGrantPolicy(params) {
+      const hasPolicy = params.policyId !== null && params.policyId !== undefined && params.policyId !== "";
+      const policyGuardSql = hasPolicy
+        ? " AND EXISTS (SELECT 1 FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?)"
+        : "";
+      const policyGuardArgs = hasPolicy ? [origin, params.policyId] : [];
+      const s1 = stmt(
+        db,
+        `UPDATE __scanlatch_grants
+         SET policy_id = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND status = 'active'${policyGuardSql}`,
+        params.policyId, params.now, origin, params.targetDeviceId, ...policyGuardArgs,
+      );
+      const s2 = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
+      const s3 = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([s1, s2, s3]);
+    },
+
+    /**
+     * Admin edit of a grant remark, one D1 batch. The audit row is written
+     * first (it captures the prior remark from the live row); the grant UPDATE
+     * is chained to that insert's one changed row, the request-row mirror is
+     * chained to the grant UPDATE, and the nonce is consumed in the same batch.
+     * An unknown device leaves every row untouched (route returns 404).
+     */
+    adminGrantRemark(params) {
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_remark_updated', ?, ?,
+                json_object('decision', 'grant_remark', 'remark', ?, 'prior_remark', COALESCE(g.remark, '')),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ?`,
+        origin, params.actorId, params.targetDeviceId, params.remark, params.clientIp, params.now,
+        origin, params.targetDeviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `UPDATE __scanlatch_grants SET remark = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND changes() = 1`,
+        params.remark, params.now, origin, params.targetDeviceId,
+      );
+      // Mirror into the request row when one exists (any status) so the
+      // pending list and later approvals never show a stale remark.
+      const sRequest = stmt(
+        db,
+        `UPDATE __scanlatch_requests SET remark = ?, updated_at = ?
+         WHERE origin = ? AND device_id = ? AND changes() = 1`,
+        params.remark, params.now, origin, params.targetDeviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAudit, sGrant, sRequest, sNonce]);
+    },
+
+    /**
+     * Admin deletes ONE revoked grant row, gated in SQL: the audit INSERT only
+     * fires for a status='revoked' row, the grant DELETE only fires when that
+     * insert changed a row, and the revoked request row (if any) is deleted
+     * only after the grant DELETE succeeded. Active and blocked rows are never
+     * touched — the route classifies the 409 from the live grant row.
+     */
+    adminGrantDelete(params) {
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_deleted', ?, ?,
+                json_object('decision', 'grant_delete', 'fingerprint', g.fingerprint,
+                            'remark', COALESCE(g.remark, ''), 'prior_status', g.status,
+                            'grant_version', g.grant_version),
+                ?, ?
+         FROM __scanlatch_grants g
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'revoked'`,
+        origin, params.actorId, params.targetDeviceId, params.clientIp, params.now,
+        origin, params.targetDeviceId,
+      );
+      const sGrant = stmt(
+        db,
+        `DELETE FROM __scanlatch_grants
+         WHERE origin = ? AND device_id = ? AND status = 'revoked' AND changes() = 1`,
+        origin, params.targetDeviceId,
+      );
+      const sRequest = stmt(
+        db,
+        `DELETE FROM __scanlatch_requests
+         WHERE origin = ? AND device_id = ? AND status = 'revoked' AND changes() = 1`,
+        origin, params.targetDeviceId,
+      );
+      const sNonce = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([sAudit, sGrant, sRequest, sNonce]);
+    },
+
+    /* -------------------------- v2: online sessions ------------------------- */
+
+    /**
+     * Active (not revoked, not expired) sessions with the grant's current
+     * policy_id. The raw session_id is read here ONLY to derive the one-way
+     * session_handle in routes.js; it is never returned to the client.
+     */
+    listActiveSessions(now) {
+      return all(
+        `SELECT s.session_id, s.role, s.actor_id, s.created_at, s.last_seen_at, s.expires_at,
+                s.client_ua, g.policy_id AS policy_id
+         FROM __scanlatch_sessions s
+         LEFT JOIN __scanlatch_grants g
+           ON g.origin = s.origin AND g.device_id = s.actor_id AND s.role = 'member'
+         WHERE s.origin = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+         ORDER BY s.created_at DESC LIMIT 500`,
+        origin, now,
+      );
+    },
+
+    /**
+     * Stable keyset page used only for handle-based revocation lookup. The
+     * UI listing above may stay capped, but a revoke must find a session even
+     * when more than 500 sessions are active.
+     */
+    listActiveSessionPage(now, afterSessionId = "", limit = 500) {
+      const size = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 500), 500);
+      return all(
+        `SELECT s.session_id, s.role, s.actor_id, s.created_at, s.last_seen_at, s.expires_at,
+                s.client_ua, g.policy_id AS policy_id
+         FROM __scanlatch_sessions s
+         LEFT JOIN __scanlatch_grants g
+           ON g.origin = s.origin AND g.device_id = s.actor_id AND s.role = 'member'
+         WHERE s.origin = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND s.session_id > ?
+         ORDER BY s.session_id ASC LIMIT ?`,
+        origin, now, String(afterSessionId ?? ""), size,
+      );
+    },
+
+    adminSessionRevoke(params) {
+      const bySession = params.mode === "session";
+      const s1 = bySession
+        ? stmt(
+          db,
+          `UPDATE __scanlatch_sessions SET revoked_at = ?
+           WHERE origin = ? AND session_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+          params.now, origin, params.sessionId, params.now,
+        )
+        : stmt(
+          db,
+          `UPDATE __scanlatch_sessions SET revoked_at = ?
+           WHERE origin = ? AND actor_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+          params.now, origin, params.targetActorId, params.now,
+        );
+      const s2 = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
+         WHERE changes() > 0`,
+        origin, params.actorId, bySession ? (params.sessionHandle || "") : params.targetActorId,
+        params.detailJson, params.clientIp, params.now,
+      );
+      const s3 = stmt(
+        db,
+        `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
+        origin, params.nonce, params.nonceExpiresAt,
+      );
+      return batch([s1, s2, s3]);
+    },
+
+    /**
+     * Throttled last_seen_at bump. Pure telemetry: never used for auth.
+     */
+    touchSessionSeen(sessionId, now, threshold) {
+      return dbCall(() => stmt(
+        db,
+        `UPDATE __scanlatch_sessions SET last_seen_at = ?
+         WHERE origin = ? AND session_id = ?
+           AND (last_seen_at IS NULL OR last_seen_at <= ?)`,
+        now, origin, sessionId, threshold,
+      ).run());
     },
 
     listAudit(limit = 30) {
@@ -1463,31 +2224,47 @@ function createRepository(rawDb, origin) {
     /* --------------------------- admin write side --------------------------- */
 
     adminDecide(params) {
-      const winnerSql = `EXISTS (
-        SELECT 1 FROM __scanlatch_requests
-        WHERE origin = ? AND device_id = ? AND status = ? AND decided_by_kid = ? AND updated_at = ?
-      )`;
-      const winnerArgs = [origin, params.targetDeviceId, params.decidedStatus, params.actorId, params.now];
       const statements = [];
+      const hasPolicy = params.policyApply === true && params.policyId !== null && params.policyId !== undefined && params.policyId !== "";
+      const policyGuardSql = hasPolicy
+        ? " AND EXISTS (SELECT 1 FROM __scanlatch_policies WHERE origin = ? AND policy_id = ?)"
+        : "";
+      const policyGuardArgs = hasPolicy ? [origin, params.policyId] : [];
 
       statements.push(stmt(
         db,
         `UPDATE __scanlatch_requests
          SET status = ?, decided_by_kid = ?, updated_at = ?
-         WHERE origin = ? AND device_id = ? AND status = 'pending'`,
-        params.decidedStatus, params.actorId, params.now, origin, params.targetDeviceId,
+         WHERE origin = ? AND device_id = ? AND status = 'pending'${policyGuardSql}`,
+        params.decidedStatus, params.actorId, params.now, origin, params.targetDeviceId, ...policyGuardArgs,
       ));
 
+      // The request UPDATE is the only gate. Every following write is chained
+      // to its row count through changes(): a losing same-millisecond decision
+      // (UPDATE matched 0 rows) must not write a second audit or touch grants.
+      const audit = () => stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
+
       if (params.decision === "approve") {
+        // policy_id is only touched when the caller explicitly sent it
+        // (params.policyApply === true). v1.0.0 clients omit the field, so an
+        // existing grant's template must survive an approve untouched.
         statements.push(stmt(
           db,
           `INSERT INTO __scanlatch_grants
             (origin, device_id, device_pubkey, fingerprint, remark, status, grant_version,
-             expires_at, granted_by_kid, created_at, updated_at)
-           SELECT origin, device_id, device_pubkey, fingerprint, remark, 'active', 1, ?, ?, ?, ?
+             expires_at, granted_by_kid, created_at, updated_at, policy_id)
+           SELECT origin, device_id, device_pubkey, fingerprint, remark, 'active', 1, ?, ?, ?, ?, ?
            FROM __scanlatch_requests
            WHERE origin = ? AND device_id = ? AND status = 'approved'
-             AND decided_by_kid = ? AND updated_at = ?
+             AND decided_by_kid = ? AND updated_at = ?${policyGuardSql}
+             AND changes() = 1
            ON CONFLICT(origin, device_id) DO UPDATE SET
              device_pubkey = excluded.device_pubkey,
              fingerprint = excluded.fingerprint,
@@ -1496,36 +2273,36 @@ function createRepository(rawDb, origin) {
              grant_version = __scanlatch_grants.grant_version + 1,
              expires_at = excluded.expires_at,
              granted_by_kid = excluded.granted_by_kid,
-             updated_at = excluded.updated_at`,
-          params.grantExp, params.actorId, params.now, params.now,
+             updated_at = excluded.updated_at,
+             policy_id = CASE WHEN ? = 1 THEN excluded.policy_id ELSE __scanlatch_grants.policy_id END`,
+          params.grantExp, params.actorId, params.now, params.now, params.policyId ?? null,
           origin, params.targetDeviceId, params.actorId, params.now,
+          ...policyGuardArgs,
+          params.policyApply === true ? 1 : 0,
         ));
+        statements.push(audit());
       } else if (params.decision === "block") {
+        // Insert the audit first (gated on the request UPDATE), then chain the
+        // linked grant/session updates off that insert's one changed row.
+        statements.push(audit());
         statements.push(stmt(
           db,
           `UPDATE __scanlatch_grants
            SET status = 'blocked', grant_version = grant_version + 1, updated_at = ?
-           WHERE origin = ? AND device_id = ? AND ${winnerSql}`,
-          params.now, origin, params.targetDeviceId, ...winnerArgs,
+           WHERE origin = ? AND device_id = ? AND changes() = 1`,
+          params.now, origin, params.targetDeviceId,
         ));
         statements.push(stmt(
           db,
           `UPDATE __scanlatch_sessions SET revoked_at = ?
            WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-             AND ${winnerSql}`,
-          params.now, origin, params.targetDeviceId, ...winnerArgs,
+             AND changes() = 1`,
+          params.now, origin, params.targetDeviceId,
         ));
+      } else {
+        statements.push(audit());
       }
 
-      statements.push(stmt(
-        db,
-        `INSERT INTO __scanlatch_audit
-          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         SELECT ?, 'grant_decided', ?, ?, ?, ?, ?
-         WHERE ${winnerSql}`,
-        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        ...winnerArgs,
-      ));
       statements.push(stmt(
         db,
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
@@ -1542,47 +2319,53 @@ function createRepository(rawDb, origin) {
          WHERE origin = ? AND device_id = ? AND status = 'active'`,
         params.now, origin, params.targetDeviceId,
       );
+      // Directly after s1: one changed grant row authorizes exactly one audit.
+      // The two follow-ups (request mirror, live sessions) must NOT chain off
+      // each other's row count (a member without live sessions would skip the
+      // request mirror): each is gated independently on the audit row that
+      // only exists when the grant UPDATE actually won.
+      const sAudit = stmt(
+        db,
+        `INSERT INTO __scanlatch_audit
+          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
+         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
+        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
+      );
       // Keep the request row in sync so a revoked member can re-apply and
-      // re-enter the pending queue (status = 'revoked' -> 'pending').
+      // re-enter the pending queue (status = 'revoked' -> 'pending'). Gated on
+      // the session_revoked audit row, never on another table's changes().
       const sRequest = stmt(
         db,
         `UPDATE __scanlatch_requests
          SET status = 'revoked', updated_at = ?
          WHERE origin = ? AND device_id = ?
            AND EXISTS (
-             SELECT 1 FROM __scanlatch_grants
-             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
+             SELECT 1 FROM __scanlatch_audit
+             WHERE origin = ? AND event_type = 'session_revoked' AND actor_id = ?
+               AND target_id = ? AND created_at = ?
            )`,
-        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
+        params.now, origin, params.targetDeviceId,
+        origin, params.actorId, params.targetDeviceId, params.now,
       );
       const s2 = stmt(
         db,
         `UPDATE __scanlatch_sessions SET revoked_at = ?
          WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
            AND EXISTS (
-             SELECT 1 FROM __scanlatch_grants
-             WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
+             SELECT 1 FROM __scanlatch_audit
+             WHERE origin = ? AND event_type = 'session_revoked' AND actor_id = ?
+               AND target_id = ? AND created_at = ?
            )`,
-        params.now, origin, params.targetDeviceId, origin, params.targetDeviceId, params.now,
-      );
-      const s3 = stmt(
-        db,
-        `INSERT INTO __scanlatch_audit
-          (origin, event_type, actor_id, target_id, detail_json, client_ip, created_at)
-         SELECT ?, 'session_revoked', ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM __scanlatch_grants
-           WHERE origin = ? AND device_id = ? AND status = 'revoked' AND updated_at = ?
-         )`,
-        origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
-        origin, params.targetDeviceId, params.now,
+        params.now, origin, params.targetDeviceId,
+        origin, params.actorId, params.targetDeviceId, params.now,
       );
       const s4 = stmt(
         db,
         `INSERT INTO __scanlatch_nonces (origin, nonce, expires_at) VALUES (?, ?, ?)`,
         origin, params.nonce, params.nonceExpiresAt,
       );
-      return batch([s1, sRequest, s2, s3, s4]);
+      return batch([s1, sAudit, sRequest, s2, s4]);
     },
 
     adminRenew(params) {
@@ -1733,11 +2516,11 @@ function scheduleCleanup(ctx, repository, now, origin, auditRetentionMs) {
 function resetCleanupThrottleForTests() {
   lastCleanupAt.clear();
 }
-return { SCHEMA_STATEMENTS, ensureSchema, UniqueConstraintError, changesOf, createRepository, scheduleCleanup, resetCleanupThrottleForTests };
+return { SCHEMA_STATEMENTS, POST_ALTER_SCHEMA_STATEMENTS, ensureSchema, UniqueConstraintError, changesOf, createRepository, scheduleCleanup, resetCleanupThrottleForTests };
 })();
 
 /* ======================= edge/src/brand.js ======================= */
-const __m5 = (() => {
+const __m6 = (() => {
 /**
  * ScanLatch brand assets — GENERATED FILE, do not edit by hand.
  *
@@ -1831,8 +2614,8 @@ return { BRAND_COLORS, MARK_VIEWBOX, MARK_PATHS, MARK_SVG, FAVICON_SVG, FAVICON_
 })();
 
 /* ======================= edge/src/ui.js ======================= */
-const __m6 = (() => {
-  const { FAVICON_DATA_URI, MARK_PATHS, MARK_SVG, MARK_VIEWBOX } = __m5;
+const __m7 = (() => {
+  const { FAVICON_DATA_URI, MARK_PATHS, MARK_SVG, MARK_VIEWBOX } = __m6;
 /**
  * Built-in single-file scanner page. Zero external requests: CSS, JS and the
  * QR encoder are all embedded. The page only talks to same-origin /__scanlatch/*.
@@ -1917,6 +2700,7 @@ button:disabled{opacity:.55;cursor:default}
 .btn-primary{background:linear-gradient(145deg,var(--accent-strong),var(--accent));color:var(--accent-ink);flex:1;box-shadow:0 8px 22px rgba(1,87,247,.24)}
 .btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
 .btn-ghost:hover{color:var(--text)}
+.actions a.btn-ghost{text-decoration:none;display:inline-flex;align-items:center;white-space:nowrap}
 .center{text-align:center}
 .gfoot{margin:14px 0 2px;text-align:center;font-size:12px;line-height:1.6;color:var(--muted);opacity:.78}
 .gfoot a{color:inherit;text-decoration:none}
@@ -1953,7 +2737,7 @@ button:disabled{opacity:.55;cursor:default}
         </div>
         <div class="statusrow" aria-live="polite"><span class="spinner" id="wait-spinner"></span><span id="status-text">请使用扫闩 App 扫码</span><span>·</span><span id="timer" class="timer">02:00</span></div>
       </div>
-      <div class="actions"><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
+      <div class="actions"><a id="btn-open-app" class="btn-ghost hidden" href="#" rel="noopener">在本机 App 中确认</a><button id="btn-refresh" class="btn-ghost hidden" type="button">刷新二维码</button></div>
     </section>
 
     <section id="panel-success" class="panel center hidden" aria-live="assertive">
@@ -2854,6 +3638,7 @@ var qrcodegen;
     }
     if(code === "invalid_origin_config" || code === "invalid_admin_keys" || code === "invalid_session_secret" ||
        code === "db_unavailable" || code === "invalid_mode_config" || code === "invalid_protect_paths" ||
+       code === "invalid_admin_only_paths" || code === "conflicting_path_config" || code === "schema_migration_failed" ||
        code === "invalid_session_ttl" || code === "invalid_audit_retention_days"){
       return ["站点门禁未就绪", "错误码：" + code];
     }
@@ -2865,6 +3650,15 @@ var qrcodegen;
     }
     if(code === "challenge_expired"){
       return ["二维码已过期", "请点击刷新。"];
+    }
+    if(code === "device_revoked"){
+      return ["设备授权已吊销", "请联系管理员重新授予访问权限。"];
+    }
+    if(code === "access_denied"){
+      return ["没有访问权限", "当前设备无权访问该站点。"];
+    }
+    if(code === "single_mode_only"){
+      return ["站点未开放成员访问", "该站点仅允许管理员访问。"];
     }
     return ["无法继续", "请求失败（" + code + "）"];
   }
@@ -2948,6 +3742,7 @@ var qrcodegen;
       el("status-text").textContent = "二维码已过期，点击刷新";
       el("wait-spinner").classList.add("hidden");
       el("btn-refresh").classList.remove("hidden");
+      el("btn-open-app").classList.add("hidden");
     }
   }
   function startWaiting(){
@@ -2985,12 +3780,32 @@ var qrcodegen;
       if(data.next){ NEXT = data.next; }
       el("verify-code").textContent = data.verify_code || "--";
       renderQr(JSON.stringify(data.qr));
+      setDeepLink(data.qr);
       show("panel-qr");
       startWaiting();
     } catch(err){
       showError("无法连接站点", "请检查网络后重试。", "", true);
     }
   }
+  // Deep link to the Android app: same fields as the QR payload (v, origin,
+  // sid, code, exp). The app re-probes the site and still requires a final
+  // on-device confirmation, so the link itself is never trusted.
+  function setDeepLink(qr){
+    var link = el("btn-open-app");
+    if(!link || !qr) return;
+    if(typeof qr.origin !== "string" || typeof qr.sid !== "string" || typeof qr.code !== "string" || typeof qr.exp !== "number") return;
+    // The scanlatch:// deep link button is offered to Android mobile browsers
+    // only. Desktop browsers and non-Android devices keep it hidden.
+    var isAndroid = /Android/i.test(navigator.userAgent || "");
+    if(!isAndroid){ link.classList.add("hidden"); return; }
+    link.setAttribute("href", "scanlatch://approve?v=" + encodeURIComponent(String(qr.v)) +
+      "&origin=" + encodeURIComponent(qr.origin) +
+      "&sid=" + encodeURIComponent(qr.sid) +
+      "&code=" + encodeURIComponent(qr.code) +
+      "&exp=" + encodeURIComponent(String(qr.exp)));
+    link.classList.remove("hidden");
+  }
+
   async function poll(){
     if(state !== "waiting" || !sid) return;
     pollTimer = null;
@@ -3022,6 +3837,7 @@ var qrcodegen;
           el("status-text").textContent = res.status === 410 ? "二维码已过期，点击刷新" : "浏览器绑定失效，请刷新";
           el("wait-spinner").classList.add("hidden");
           el("btn-refresh").classList.remove("hidden");
+          el("btn-open-app").classList.add("hidden");
           if(res.status === 403){
             var m = apiMessage(res.status, data);
             el("status-text").textContent = m[1];
@@ -3070,11 +3886,19 @@ function renderScannerPage({ origin, next = "/", siteName = "" }) {
   };
   return HTML_HEAD.replace(/__(?:ORIGIN|NEXT|SITE_NAME)_JSON__/g, (token) => values[token]);
 }
-return { renderScannerPage };
+
+/**
+ * Whether the scanner page should reveal the "在本机 App 中确认" deep-link
+ * button for this User-Agent: Android mobile browsers only.
+ */
+function shouldOfferAppDeepLink(userAgent) {
+  return /Android/i.test(typeof userAgent === "string" ? userAgent : "");
+}
+return { renderScannerPage, shouldOfferAppDeepLink };
 })();
 
 /* ======================= edge/src/webhook.js ======================= */
-const __m7 = (() => {
+const __m8 = (() => {
 /**
  * Optional notification webhook with SSRF guardrails.
  * Only public HTTPS endpoints are accepted; redirects are never followed and
@@ -3228,17 +4052,54 @@ function buildApplyNotification({ origin, fingerprint, remark, createdAt }) {
     `时间(UTC): ${new Date(createdAt).toISOString()}`,
   ].join("\n");
 }
-return { isSafeWebhookUrl, sendWebhook, buildApplyNotification };
+
+function safeNoticeRemark(remark) {
+  return String(remark ?? "").replace(/[\r\n\t\u0000-\u001f\u007f]/g, " ").slice(0, 100);
+}
+
+/**
+ * Member-initiated leave / application withdrawal notification.
+ * `priorStatus` is "active" (leaving an authorized site) or "pending"
+ * (withdrawing a request that is still in the admin queue).
+ */
+function buildMemberLeaveNotification({ origin, priorStatus, fingerprint, remark, at }) {
+  const safeRemark = safeNoticeRemark(remark);
+  const kind = priorStatus === "pending" ? "撤回待审批申请" : "主动退出站点";
+  const priorLabel = priorStatus === "pending" ? "pending（待审批）" : "active（已授权）";
+  return [
+    "ScanLatch: 成员主动退出站点 / 撤回申请通知",
+    `类型: ${kind}`,
+    `站点: ${origin}`,
+    `退前状态: ${priorLabel}`,
+    `设备短指纹: ${fingerprint}`,
+    `备注: ${safeRemark || "(无)"}`,
+    `时间(UTC): ${new Date(at).toISOString()}`,
+  ].join("\n");
+}
+
+/** Member-initiated browser logout notification (never includes raw session_id). */
+function buildMemberLogoutNotification({ origin, memberId, sessionHandle, ip, at }) {
+  return [
+    "ScanLatch: 成员主动退出登录",
+    `站点: ${origin}`,
+    `成员 ID: ${memberId}`,
+    `会话句柄: ${sessionHandle}`,
+    `IP: ${ip || "(未知)"}`,
+    `时间(UTC): ${new Date(at).toISOString()}`,
+  ].join("\n");
+}
+return { isSafeWebhookUrl, sendWebhook, buildApplyNotification, buildMemberLeaveNotification, buildMemberLogoutNotification };
 })();
 
 /* ======================= edge/src/routes.js ======================= */
-const __m8 = (() => {
-  const { buildPayload, constantTimeEqual, cleanText, createBindCookie, deriveDeviceIdentity, deriveSessionId, hashBindCookie, randomToken, randomVerifyCode, sanitizeRemark, sha256B64url, signSessionCookie, validDeviceId, validNonce, validSid, verifyBindCookie, verifySessionCookie, verifySignature } = __m1;
-  const { sanitizeNext } = __m0;
-  const { changesOf, scheduleCleanup, UniqueConstraintError } = __m4;
-  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, isAuditCategory } = __m3;
-  const { renderScannerPage } = __m6;
-  const { buildApplyNotification, sendWebhook } = __m7;
+const __m9 = (() => {
+  const { buildPayload, bytesToHex, constantTimeEqual, cleanText, createBindCookie, deriveDeviceIdentity, deriveSessionId, hashBindCookie, randomToken, randomVerifyCode, sanitizeRemark, sha256, sha256B64url, signSessionCookie, utf8, validDeviceId, validNonce, validSid, verifyBindCookie, verifySessionCookie, verifySignature } = __m2;
+  const { acceptsHtml, sanitizeNext } = __m1;
+  const { validPolicyId, validatePolicyMethods, validatePolicyPaths } = __m0;
+  const { changesOf, scheduleCleanup, UniqueConstraintError } = __m5;
+  const { AUDIT_DELETE_ACTION, AUDIT_DELETE_MAX_IDS, AUDIT_DELETE_PATH, AUDIT_LIST_ACTION, AUDIT_LIST_PATH, AUDIT_PAGE_DEFAULT_LIMIT, AUDIT_PAGE_MAX_LIMIT, GRANT_DELETE_ACTION, GRANT_DELETE_PATH, GRANT_POLICY_ACTION, GRANT_POLICY_PATH, GRANT_REMARK_ACTION, GRANT_REMARK_PATH, MEMBER_LEAVE_ACTION, MEMBER_LEAVE_PATH, MEMBER_STATUS_ACTION, MEMBER_STATUS_PATH, POLICY_DELETE_ACTION, POLICY_DELETE_PATH, POLICY_LIST_ACTION, POLICY_LIST_PATH, POLICY_UPSERT_ACTION, POLICY_UPSERT_PATH, SESSION_LIST_ACTION, SESSION_LIST_PATH, SESSION_REVOKE_ACTION, SESSION_REVOKE_PATH, isAuditCategory } = __m4;
+  const { renderScannerPage } = __m7;
+  const { buildApplyNotification, buildMemberLeaveNotification, buildMemberLogoutNotification, sendWebhook } = __m8;
 /**
  * /__scanlatch/* API implementation.
  *
@@ -3256,7 +4117,22 @@ const __m8 = (() => {
  *   - admin_audit_list: category (all|login|access|admin|security), optional
  *                       before_id + limit (default 30, max 100)
  *   - admin_audit_delete: ids[] (1..100) | clear_all=true | category (not all)
+ *   - admin_policy_list: no extra fields (templates + active grant counts)
+ *   - admin_policy_upsert: policy_id, name, description?, allow_paths[],
+ *                          deny_paths[], methods[] (default ["*"])
+ *   - admin_policy_delete: policy_id (409 policy_in_use while active grants exist)
+ *   - admin_grant_policy: target_device_id, policy_id (null = clear)
+ *   - admin_grant_remark: target_device_id, remark ("" clears; control chars or
+ *                         > 100 chars are 400 invalid_remark)
+ *   - admin_grant_delete: target_device_id (only status='revoked'; active ->
+ *                         409 grant_not_active, blocked -> 409 grant_blocked)
+ *   - admin_session_list: no extra fields (masked session_handle, never session_id)
+ *   - admin_session_revoke: session_handle XOR target_actor_id (exactly one required)
+ *   - admin_decide also accepts policy_id (undefined = keep, null/"" = clear)
+ *   - member_status: device_pubkey (read-only status of the signing device)
+ *   - member_leave: device_pubkey (leave the site / withdraw a pending request)
  */
+
 
 
 
@@ -3277,6 +4153,28 @@ const MAX_EXP_AHEAD_MS = 60_000 + CLOCK_SKEW_MS;
 const MAX_PENDING_REQUESTS = 50;
 const APPLY_RATE_WINDOW_MS = 10 * 60 * 1000;
 const APPLY_RATE_MAX = 5;
+
+/**
+ * Every admin action is its own signature domain: the signed payload binds
+ * `action` + `apiPath`, and only these exact names may be verified against
+ * config.adminKeysMap. Unknown actions fall through to 401 invalid_signature.
+ */
+const ADMIN_SIGNED_ACTIONS = new Set([
+  "admin_list",
+  "admin_decide",
+  "admin_revoke",
+  "admin_purge",
+  AUDIT_LIST_ACTION,
+  AUDIT_DELETE_ACTION,
+  POLICY_LIST_ACTION,
+  POLICY_UPSERT_ACTION,
+  POLICY_DELETE_ACTION,
+  SESSION_LIST_ACTION,
+  SESSION_REVOKE_ACTION,
+  GRANT_POLICY_ACTION,
+  GRANT_REMARK_ACTION,
+  GRANT_DELETE_ACTION,
+]);
 
 const LOGIN_CSP =
   "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'";
@@ -3404,6 +4302,18 @@ async function readJsonBody(request) {
   }
   if (bytes.length > MAX_BODY_BYTES) throw new ApiError(413, "payload_too_large");
   if (bytes.length === 0) return { bytes, body: {} };
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    pathname = "";
+  }
+  if (request.method === "POST" && pathname.startsWith("/__scanlatch/admin/")) {
+    const contentType = (request.headers.get("Content-Type") ?? "").trim().toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      throw new ApiError(415, "invalid_content_type");
+    }
+  }
   let parsed;
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes));
@@ -3436,6 +4346,24 @@ function requireString(value, code = "invalid_request") {
 
 function validTargetId(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(value);
+}
+
+/** Same 100-char cap and whitespace normalisation as sanitizeRemark(). */
+const MAX_REMARK_CHARS = 100;
+
+/**
+ * Explicit admin remark edit. Unlike access_apply (where a member's free text
+ * is silently cleaned) an admin edit must never be silently truncated or have
+ * control characters stripped: both are rejected with 400 invalid_remark.
+ * Normalisation / length are the same as the stored v1 remark; "" clears it.
+ */
+function parseAdminRemark(raw) {
+  if (typeof raw !== "string") throw new ApiError(400, "invalid_remark");
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new ApiError(400, "invalid_remark");
+  if (raw.replace(/\s+/g, " ").trim().length > MAX_REMARK_CHARS) {
+    throw new ApiError(400, "invalid_remark");
+  }
+  return sanitizeRemark(raw);
 }
 
 function expireWindowValid(expMs, now) {
@@ -3480,19 +4408,12 @@ async function verifySignedRequest({ request, bytes, body, config, repo, action,
 
   let key;
   let signer;
-  if (
-    action === "admin_list" ||
-    action === "admin_decide" ||
-    action === "admin_revoke" ||
-    action === "admin_purge" ||
-    action === AUDIT_LIST_ACTION ||
-    action === AUDIT_DELETE_ACTION
-  ) {
+  if (ADMIN_SIGNED_ACTIONS.has(action)) {
     const admin = config.adminKeysMap.get(actorId);
     if (!admin) throw new ApiError(401, "invalid_signature");
     key = admin.key;
     signer = { role: "admin", actorId };
-  } else if (action === "access_apply") {
+  } else if (action === "access_apply" || action === MEMBER_STATUS_ACTION || action === MEMBER_LEAVE_ACTION) {
     if (typeof body.device_pubkey !== "string" || !body.device_pubkey) {
       throw new ApiError(401, "invalid_signature");
     }
@@ -3668,7 +4589,7 @@ async function handlePoll(request, config, repo) {
     if (!config.adminKeysMap.has(actorId)) throw new ApiError(403, "access_denied");
   } else if (role === "member") {
     // single mode is admin-only: never issue a member session.
-    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
+    if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
     const grant = await repo.getGrant(actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -3693,6 +4614,7 @@ async function handlePoll(request, config, repo) {
   }
 
   const sessionId = await deriveSessionId(config.sessionSecretBytes, config.origin, sid);
+  const sessionHandle = await sessionHandleOf(config.origin, sessionId);
   const cookieValue = await signSessionCookie(sessionId, config.sessionSecretBytes, config.origin);
   const ttlSeconds = Math.max(1, Math.floor((sessionExpiresAt - now) / 1000));
   const currentIp = clientIpOf(request) || challenge.client_ip;
@@ -3703,6 +4625,7 @@ async function handlePoll(request, config, repo) {
     bindHash,
     now,
     sessionId,
+    sessionHandle,
     role,
     actorId,
     grantVersion,
@@ -3831,7 +4754,7 @@ async function handleApprove(request, config, repo, configCtx) {
   let grantExp = null;
   if (signed.signer.role === "member") {
     // single mode is admin-only: a member key must not approve a login.
-    if (config.mode !== "multi") throw new ApiError(403, "access_denied");
+    if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
     const grant = await repo.getGrant(signed.actorId);
     if (!grant) throw new ApiError(403, "access_denied");
     if (grant.status === "revoked" || grant.status === "blocked") throw new ApiError(403, "device_revoked");
@@ -3876,7 +4799,6 @@ async function handleApprove(request, config, repo, configCtx) {
 }
 
 async function handleApply(request, config, ctx, repo) {
-  if (config.mode !== "multi") throw new ApiError(403, "access_denied");
   requirePost(request);
   const { bytes, body } = await readJsonBody(request);
   const now = Date.now();
@@ -3891,6 +4813,9 @@ async function handleApply(request, config, ctx, repo) {
     fields: {},
     now,
   });
+  // Mode checks run only after authentication, so single mode is never an
+  // unauthenticated oracle.
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
   if (signed.signer.role !== "member") throw new ApiError(403, "access_denied");
 
   const deviceId = signed.actorId;
@@ -3963,6 +4888,162 @@ async function handleApply(request, config, ctx, repo) {
   return jsonResponse({ ok: true, status: finalStatus, serverNow: now });
 }
 
+/* ---------------------- v2: member self-service --------------------------- */
+
+/**
+ * Derive the member-facing status from the grant + request rows. The enum is
+ * fixed: active | pending | rejected | revoked | blocked | unknown.
+ */
+function memberStatusOf(grant, requestRow, now, mode) {
+  const grantStatus = typeof grant?.status === "string" ? grant.status : "";
+  const requestStatus = typeof requestRow?.status === "string" ? requestRow.status : "";
+  const policyId = grant?.policy_id ?? null;
+  const expiresAt = grant?.expires_at ?? null;
+  const base = { policyId, expiresAt };
+  if (grantStatus === "blocked" || requestStatus === "blocked") return { status: "blocked", ...base };
+  const grantUnexpired = expiresAt === null || expiresAt === undefined || Number(expiresAt) > now;
+  if (mode === "multi" && grantStatus === "active" && grantUnexpired) {
+    return { status: "active", ...base };
+  }
+  // Everything below only applies to multi mode (single mode is admin-only:
+  // a historical pending/rejected request must never read as a live state —
+  // same rule as /probe).
+  if (mode === "multi") {
+    if (requestStatus === "pending") return { status: "pending", ...base };
+    if (requestStatus === "rejected") return { status: "rejected", ...base };
+  }
+  // An expired active grant is no longer usable: report it as revoked.
+  if ((grantStatus === "active" && !grantUnexpired) || grantStatus === "revoked" || requestStatus === "revoked") {
+    return { status: "revoked", ...base };
+  }
+  return { status: "unknown", ...base };
+}
+
+/**
+ * Hardware-signed read-only status for the signer's own device. Uses the same
+ * scanlatch-v1 envelope (member signature over actor_id === derived device_id)
+ * and burns the nonce so a captured request cannot be replayed.
+ */
+async function handleMemberStatus(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: MEMBER_STATUS_ACTION,
+    apiPath: MEMBER_STATUS_PATH,
+    fields: {},
+    now,
+  });
+  if (signed.signer.role !== "member") throw new ApiError(401, "invalid_signature");
+
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  const [grant, requestRow] = await Promise.all([
+    repo.getGrant(signed.actorId),
+    repo.getRequest(signed.actorId),
+  ]);
+  const state = memberStatusOf(grant, requestRow, now, config.mode);
+  const policy = state.policyId ? await repo.getPolicy(state.policyId) : null;
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    mode: config.mode,
+    device_id: signed.actorId,
+    fingerprint: signed.signer.fingerprint,
+    status: state.status,
+    policy_id: state.policyId,
+    policy_name: policy ? policy.name : null,
+    expires_at: state.expiresAt,
+    serverNow: now,
+  });
+}
+
+/**
+ * Member-initiated leave (active grant) or application withdrawal (pending
+ * request). One D1 batch performs every state change, the audit insert and the
+ * nonce consumption. An optional admin webhook is sent asynchronously.
+ */
+async function handleMemberLeave(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: MEMBER_LEAVE_ACTION,
+    apiPath: MEMBER_LEAVE_PATH,
+    fields: {},
+    now,
+  });
+  if (signed.signer.role !== "member") throw new ApiError(401, "invalid_signature");
+  const deviceId = signed.actorId;
+
+  // Read-only hints for the webhook text and the response. The batch itself
+  // re-checks the row state in SQL, so a concurrent decision cannot cause a
+  // wrong transition.
+  const [grantBefore, requestBefore] = await Promise.all([
+    repo.getGrant(deviceId),
+    repo.getRequest(deviceId),
+  ]);
+  // Hint only: an expired active grant is not a live authorisation, so the
+  // webhook text must not say prior_status "active" for it. The batch repeats
+  // the same expiry guard in SQL.
+  const grantUnexpiredActive = grantBefore?.status === "active" &&
+    (grantBefore.expires_at === null || grantBefore.expires_at === undefined ||
+      Number(grantBefore.expires_at) > now);
+  const hintStatus = grantUnexpiredActive
+    ? "active"
+    : requestBefore?.status === "pending" ? "pending" : "none";
+  const hintRemark = String(
+    (hintStatus === "active" ? grantBefore?.remark : requestBefore?.remark) ?? "",
+  ).slice(0, 200);
+
+  const results = await runBatch(repo.memberLeave({
+    deviceId,
+    fingerprint: signed.signer.fingerprint,
+    clientIp: clientIpOf(request),
+    now,
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results: [auditLeave, grant, sessions, requestFromActive, auditWithdraw, requestPending, nonce]
+  const revokedGrant = changesOf(results[1]) > 0;
+  const withdrew = changesOf(results[5]) > 0;
+  const priorStatus = revokedGrant ? "active" : withdrew ? "pending" : "none";
+
+  if (priorStatus !== "none") {
+    scheduleAdminWebhook(ctx, config, buildMemberLeaveNotification({
+      origin: config.origin,
+      priorStatus,
+      fingerprint: signed.signer.fingerprint,
+      remark: hintRemark,
+      at: now,
+    }));
+  }
+
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    site_name: config.siteName,
+    mode: config.mode,
+    device_id: deviceId,
+    fingerprint: signed.signer.fingerprint,
+    prior_status: priorStatus,
+    changed: priorStatus !== "none",
+    serverNow: now,
+  });
+}
+
 function publicAuditRow(row) {
   let detail = {};
   try {
@@ -4020,6 +5101,7 @@ async function handleAdminList(request, config, ctx, repo) {
       client_ip: row.client_ip,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      policy_id: row.policy_id ?? null,
     })),
     pending_count: pendingRows.length,
     grants: grantRows.map((row) => ({
@@ -4032,6 +5114,7 @@ async function handleAdminList(request, config, ctx, repo) {
       granted_by_kid: row.granted_by_kid,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      policy_id: row.policy_id ?? null,
     })),
     audit: auditRows.map(publicAuditRow),
   });
@@ -4064,6 +5147,25 @@ async function handleAdminDecide(request, config, repo) {
   const grantExpLine = grantExpRaw === null ? "" : String(grantExpRaw);
   const decidedStatus = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "blocked";
 
+  // policy_id compatibility contract (v1.0.0 clients omit the field):
+  //   undefined  -> leave the grant's template untouched (never clear it)
+  //   null / ""  -> normalize to SQL NULL (back to v1 compatible access)
+  //   non-empty  -> must be a valid existing template id (checked below)
+  let policyApply = false;
+  let policyId = null;
+  if (body.policy_id !== undefined) {
+    if (body.policy_id === null || body.policy_id === "") {
+      policyApply = true;
+      policyId = null;
+    } else if (typeof body.policy_id === "string" && validPolicyId(body.policy_id)) {
+      policyApply = true;
+      policyId = body.policy_id;
+    } else {
+      throw new ApiError(400, "invalid_policy_id");
+    }
+    if (decision !== "approve") throw new ApiError(400, "invalid_request");
+  }
+
   const signed = await verifySignedRequest({
     request,
     bytes,
@@ -4079,6 +5181,10 @@ async function handleAdminDecide(request, config, repo) {
     },
     now,
   });
+  if (policyApply && config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+
+  const detail = { decision, grant_exp_ms: grantExpRaw };
+  if (policyApply) detail.policy_id = policyId;
 
   const results = await runBatch(repo.adminDecide({
     decision,
@@ -4087,20 +5193,30 @@ async function handleAdminDecide(request, config, repo) {
     actorId: signed.actorId,
     now,
     grantExp: grantExpRaw,
-    detailJson: JSON.stringify({ decision, grant_exp_ms: grantExpRaw }),
+    policyApply,
+    policyId,
+    detailJson: JSON.stringify(detail),
     clientIp: clientIpOf(request),
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "already_decided");
+  if (changesOf(results[0]) === 0) {
+    if (policyApply && policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    throw new ApiError(409, "already_decided");
+  }
 
-  return jsonResponse({
+  const response = {
     ok: true,
     decision,
     target_device_id: body.target_device_id,
     grant_exp_ms: grantExpRaw,
     serverNow: now,
-  });
+  };
+  if (policyApply) response.policy_id = policyId;
+  return jsonResponse(response);
 }
 
 async function handleAdminRevoke(request, config, repo) {
@@ -4140,9 +5256,15 @@ async function handleAdminRevoke(request, config, repo) {
     now,
   });
 
-  const grant = await repo.getGrant(body.target_device_id);
-  if (!grant) throw new ApiError(404, "grant_not_found");
-  if (grant.status !== "active") throw new ApiError(409, "grant_not_active");
+  // No pre-read: the batch (grant UPDATE + audit + nonce INSERT) always runs,
+  // so a verified 404/409 also consumes the nonce. A captured request can
+  // therefore never be replayed. Only when the UPDATE matched 0 rows do we
+  // re-read the grant to tell "missing" apart from "not active".
+  const classifyGrantMiss = async () => {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    throw new ApiError(409, "grant_not_active");
+  };
 
   if (isRenew) {
     const results = await runBatch(repo.adminRenew({
@@ -4155,7 +5277,7 @@ async function handleAdminRevoke(request, config, repo) {
       nonce: signed.nonce,
       nonceExpiresAt: signed.nonceExpiresAt,
     }));
-    if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+    if (changesOf(results[0]) === 0) await classifyGrantMiss();
     return jsonResponse({
       ok: true,
       action: "renew",
@@ -4174,7 +5296,7 @@ async function handleAdminRevoke(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+  if (changesOf(results[0]) === 0) await classifyGrantMiss();
   return jsonResponse({
     ok: true,
     action: "revoke",
@@ -4359,7 +5481,15 @@ async function handleAdminAuditDelete(request, config, repo) {
   });
 }
 
-async function handleLogout(request, config, repo) {
+/** Fire-and-forget admin notification; webhook failure never blocks the caller. */
+function scheduleAdminWebhook(ctx, config, text) {
+  if (!config.notifyWebhook) return;
+  const task = sendWebhook(config.notifyWebhook, text).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+  else void task;
+}
+
+async function handleLogout(request, config, ctx, repo) {
   requirePost(request);
   requireBrowserOrigin(request, config);
   const now = Date.now();
@@ -4369,19 +5499,479 @@ async function handleLogout(request, config, repo) {
   if (sessionId) {
     const session = await repo.getSession(sessionId);
     if (session && session.revoked_at === null) {
-      await runBatch(repo.revokeSession({
+      const sessionHandle = await sessionHandleOf(config.origin, sessionId);
+      const ip = clientIpOf(request);
+      const results = await runBatch(repo.revokeSession({
         sessionId,
+        sessionHandle,
         actorId: session.actor_id,
         now,
-        clientIp: clientIpOf(request),
+        clientIp: ip,
       }));
+      // Keep the existing session_revoked audit; additionally tell the admin
+      // when a member logs out of a browser session (16-hex handle only).
+      if (
+        changesOf(results[0]) > 0 &&
+        session.role === "member" &&
+        config.notifyWebhook
+      ) {
+        scheduleAdminWebhook(ctx, config, buildMemberLogoutNotification({
+          origin: config.origin,
+          memberId: session.actor_id,
+          sessionHandle,
+          ip,
+          at: now,
+        }));
+      }
     }
   }
 
   const headers = new Headers();
   headers.append("set-cookie", clearSessionCookieHeader());
   headers.append("set-cookie", clearBindCookieHeader());
+  if (acceptsHtml(request.headers.get("Accept"))) {
+    // A native same-origin form post: redirect the browser back to the
+    // scanner page instead of showing a JSON document.
+    headers.set("Location", "/__scanlatch/login");
+    headers.set("Cache-Control", "no-store");
+    headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(null, { status: 303, headers });
+  }
   return jsonResponse({ ok: true, serverNow: now }, 200, headers);
+}
+
+/* -------------------- v2: policy templates & sessions -------------------- */
+
+/** Compact, whitelisted device hint derived from the raw User-Agent (<= 48 chars). */
+function uaHintOf(rawUa) {
+  const ua = typeof rawUa === "string" ? rawUa : "";
+  if (!ua.trim()) return "未知设备";
+  let browser = "客户端";
+  if (/Edg\//i.test(ua) || /EdgA\//i.test(ua) || /EdgiOS\//i.test(ua)) browser = "Edge";
+  else if (/OPR\//i.test(ua)) browser = "Opera";
+  else if (/Firefox\//i.test(ua) || /FxiOS\//i.test(ua)) browser = "Firefox";
+  else if (/Chrome\//i.test(ua) || /CriOS\//i.test(ua)) browser = "Chrome";
+  else if (/Safari\//i.test(ua)) browser = "Safari";
+  let platform = "未知平台";
+  if (/iPhone|iPad|iPod/i.test(ua)) platform = "iOS";
+  else if (/Android/i.test(ua)) platform = "Android";
+  else if (/Windows/i.test(ua)) platform = "Windows";
+  else if (/Mac OS X|Macintosh/i.test(ua)) platform = "macOS";
+  else if (/Linux/i.test(ua)) platform = "Linux";
+  return cleanText(`${browser} · ${platform}`, 48) || "未知设备";
+}
+
+/** One-way session handle: sha256(origin + ":" + session_id) hex, first 16 chars. */
+async function sessionHandleOf(origin, sessionId) {
+  const digest = await sha256(utf8(`${origin}:${sessionId}`));
+  return bytesToHex(digest).slice(0, 16);
+}
+
+function parseStoredStringList(text) {
+  try {
+    const value = JSON.parse(String(text ?? "[]"));
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function publicPolicyRow(row) {
+  return {
+    policy_id: row.policy_id,
+    name: row.name,
+    description: row.description || "",
+    allow_paths: parseStoredStringList(row.allow_paths_json),
+    deny_paths: parseStoredStringList(row.deny_paths_json),
+    methods: parseStoredStringList(row.methods_json),
+    active_grants: Number(row.active_grants ?? 0),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function handleAdminPolicyList(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: POLICY_LIST_ACTION,
+    apiPath: POLICY_LIST_PATH,
+    fields: {},
+    now,
+  });
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+  const rows = await repo.listPolicies();
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    mode: config.mode,
+    serverNow: now,
+    policies: rows.map(publicPolicyRow),
+    count: rows.length,
+  });
+}
+
+async function handleAdminPolicyUpsert(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const policyId = body.policy_id;
+  if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
+  const name = typeof body.name === "string" ? cleanText(body.name, 60) : "";
+  if (!name) throw new ApiError(400, "invalid_request");
+  const description = typeof body.description === "string" ? cleanText(body.description, 200) : "";
+  if (body.description !== undefined && body.description !== null && typeof body.description !== "string") {
+    throw new ApiError(400, "invalid_request");
+  }
+  const allow = validatePolicyPaths(body.allow_paths === undefined ? [] : body.allow_paths);
+  if (!allow.ok) throw new ApiError(400, "invalid_path");
+  const deny = validatePolicyPaths(body.deny_paths === undefined ? [] : body.deny_paths);
+  if (!deny.ok) throw new ApiError(400, "invalid_path");
+  const methods = validatePolicyMethods(body.methods === undefined ? ["*"] : body.methods);
+  if (!methods.ok) throw new ApiError(400, "invalid_method");
+
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: POLICY_UPSERT_ACTION,
+    apiPath: POLICY_UPSERT_PATH,
+    fields: { targetDeviceId: policyId },
+    now,
+  });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+  const existing = await repo.getPolicy(policyId);
+  await runBatch(repo.adminPolicyUpsert({
+    policyId,
+    name,
+    description,
+    allowPathsJson: JSON.stringify(allow.paths),
+    denyPathsJson: JSON.stringify(deny.paths),
+    methodsJson: JSON.stringify(methods.methods),
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({
+      policy_id: policyId,
+      created: !existing,
+      allow_paths: allow.paths.length,
+      deny_paths: deny.paths.length,
+      methods: methods.methods.length,
+    }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  return jsonResponse({ ok: true, policy_id: policyId, created: !existing, serverNow: now });
+}
+
+async function handleAdminPolicyDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const policyId = body.policy_id;
+  if (!validPolicyId(policyId)) throw new ApiError(400, "invalid_policy_id");
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: POLICY_DELETE_ACTION,
+    apiPath: POLICY_DELETE_PATH,
+    fields: { targetDeviceId: policyId },
+    now,
+  });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+
+  const results = await runBatch(repo.adminPolicyDelete({
+    policyId,
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({ policy_id: policyId }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  if (changesOf(results[0]) === 0) {
+    // Lost a race against a concurrent approve: re-check strongly.
+    const still = await repo.getPolicy(policyId);
+    if (!still) throw new ApiError(404, "policy_not_found");
+    const activeNow = await repo.countActiveGrantsForPolicy(policyId);
+    throw new ApiError(409, "policy_in_use", { extra: { active_grants: activeNow } });
+  }
+  return jsonResponse({ ok: true, policy_id: policyId, serverNow: now });
+}
+
+/** Switch the template of an existing ACTIVE grant (multi mode only). */
+async function handleAdminGrantPolicy(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  let policyId = null;
+  if (body.policy_id === undefined || body.policy_id === null || body.policy_id === "") {
+    policyId = null;
+  } else if (typeof body.policy_id === "string" && validPolicyId(body.policy_id)) {
+    policyId = body.policy_id;
+  } else {
+    throw new ApiError(400, "invalid_policy_id");
+  }
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_POLICY_ACTION,
+    apiPath: GRANT_POLICY_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "policy" },
+    now,
+  });
+  if (config.mode !== "multi") throw new ApiError(403, "single_mode_only");
+
+  const results = await runBatch(repo.adminGrantPolicy({
+    targetDeviceId: body.target_device_id,
+    policyId,
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({ decision: "policy", policy_id: policyId }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  if (changesOf(results[0]) === 0) {
+    if (policyId) {
+      const still = await repo.getPolicy(policyId);
+      if (!still) throw new ApiError(404, "policy_not_found");
+    }
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    throw new ApiError(409, "grant_not_active");
+  }
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    policy_id: policyId,
+    serverNow: now,
+  });
+}
+
+/**
+ * Edit a grant's remark (any grant status) in one batch: grants.remark, the
+ * request-row mirror when present, one audit row and the consumed nonce.
+ */
+async function handleAdminGrantRemark(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const remark = parseAdminRemark(body.remark);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_REMARK_ACTION,
+    apiPath: GRANT_REMARK_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "remark" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantRemark({
+    targetDeviceId: body.target_device_id,
+    remark,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant UPDATE, chained to the audit INSERT.
+  if (changesOf(results[1]) === 0) throw new ApiError(404, "grant_not_found");
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    remark,
+    serverNow: now,
+  });
+}
+
+/**
+ * Delete ONE revoked grant row (plus its revoked request row, if any). Active
+ * and blocked grants are refusals: an active grant must be revoked first and
+ * a blocked device must never launder its block through a delete.
+ */
+async function handleAdminGrantDelete(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  if (!validTargetId(body.target_device_id)) throw new ApiError(400, "invalid_request");
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: GRANT_DELETE_ACTION,
+    apiPath: GRANT_DELETE_PATH,
+    fields: { targetDeviceId: body.target_device_id, decision: "delete" },
+    now,
+  });
+
+  const results = await runBatch(repo.adminGrantDelete({
+    targetDeviceId: body.target_device_id,
+    actorId: signed.actorId,
+    now,
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  // results[1] is the grant DELETE, chained to the status='revoked' audit INSERT.
+  if (changesOf(results[1]) === 0) {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    if (grant.status === "blocked") throw new ApiError(409, "grant_blocked");
+    throw new ApiError(409, "grant_not_active");
+  }
+  return jsonResponse({
+    ok: true,
+    target_device_id: body.target_device_id,
+    deleted: 1,
+    serverNow: now,
+  });
+}
+
+async function handleAdminSessionList(request, config, ctx, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: SESSION_LIST_ACTION,
+    apiPath: SESSION_LIST_PATH,
+    fields: {},
+    now,
+  });
+  await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+  scheduleCleanup(ctx, repo, now, config.origin, config.auditRetentionMs);
+  const rows = await repo.listActiveSessions(now);
+  const sessions = [];
+  for (const row of rows) {
+    sessions.push({
+      session_handle: await sessionHandleOf(config.origin, row.session_id),
+      role: row.role,
+      actor_id: row.actor_id,
+      policy_id: row.policy_id ?? null,
+      ua_hint: uaHintOf(row.client_ua),
+      created_at: row.created_at,
+      last_seen_at: row.last_seen_at ?? null,
+      expires_at: row.expires_at,
+    });
+  }
+  return jsonResponse({
+    ok: true,
+    origin: config.origin,
+    mode: config.mode,
+    serverNow: now,
+    sessions,
+    count: sessions.length,
+  });
+}
+
+async function handleAdminSessionRevoke(request, config, repo) {
+  requirePost(request);
+  const { bytes, body } = await readJsonBody(request);
+  const hasHandle = body.session_handle !== undefined && body.session_handle !== null && body.session_handle !== "";
+  const hasTargetActor = body.target_actor_id !== undefined && body.target_actor_id !== null && body.target_actor_id !== "";
+  // Strict XOR: neither selector used to mean "self", which made an empty body
+  // silently revoke every session of the signing administrator. Exactly one
+  // selector is now required.
+  if (hasHandle === hasTargetActor) throw new ApiError(400, "invalid_request");
+
+  let mode = "session";
+  let signTarget = "";
+  if (hasHandle) {
+    if (typeof body.session_handle !== "string" || !/^[0-9a-f]{16}$/.test(body.session_handle)) {
+      throw new ApiError(400, "invalid_request");
+    }
+    mode = "session";
+    signTarget = body.session_handle;
+  } else {
+    if (typeof body.target_actor_id !== "string" || body.target_actor_id.length < 1 || body.target_actor_id.length > 128) {
+      throw new ApiError(400, "invalid_request");
+    }
+    signTarget = body.target_actor_id;
+    if (!signTarget) throw new ApiError(400, "invalid_request");
+    mode = "actor";
+  }
+
+  const now = Date.now();
+  const signed = await verifySignedRequest({
+    request,
+    bytes,
+    body,
+    config,
+    repo,
+    action: SESSION_REVOKE_ACTION,
+    apiPath: SESSION_REVOKE_PATH,
+    fields: { targetDeviceId: signTarget, decision: mode },
+    now,
+  });
+
+  let sessionId = null;
+  if (mode === "session") {
+    // Keyset-paginated scan: no 500-row ceiling on handle lookup.
+    const pageSize = 500;
+    let cursor = "";
+    let done = false;
+    while (!done && !sessionId) {
+      const rows = await repo.listActiveSessionPage(now, cursor, pageSize);
+      for (const row of rows) {
+        if ((await sessionHandleOf(config.origin, row.session_id)) === body.session_handle) {
+          sessionId = row.session_id;
+          break;
+        }
+      }
+      if (rows.length < pageSize) done = true;
+      else cursor = rows[rows.length - 1].session_id;
+    }
+    if (!sessionId) {
+      // The signed request is authentic: burn its nonce even though the
+      // session lookup failed, so a 404 cannot be replayed.
+      await runBatch(repo.consumeNonce(signed.nonce, signed.nonceExpiresAt));
+      throw new ApiError(404, "session_not_found");
+    }
+  }
+
+  const results = await runBatch(repo.adminSessionRevoke({
+    mode,
+    sessionId: sessionId ?? undefined,
+    sessionHandle: hasHandle ? body.session_handle : "",
+    targetActorId: mode === "actor" ? signTarget : undefined,
+    actorId: signed.actorId,
+    now,
+    detailJson: JSON.stringify({ reason: "admin_session_revoke", mode }),
+    clientIp: clientIpOf(request),
+    nonce: signed.nonce,
+    nonceExpiresAt: signed.nonceExpiresAt,
+  }));
+  const revoked = changesOf(results[0]);
+  if (revoked === 0) throw new ApiError(404, "session_not_found");
+  return jsonResponse({ ok: true, mode, revoked, serverNow: now });
 }
 
 /* ------------------------------- dispatcher ------------------------------- */
@@ -4413,8 +6003,28 @@ async function handleInternal(request, ctx, config, repo, path) {
         return await handleAdminAuditList(request, config, ctx, repo);
       case "/__scanlatch/admin/audit/delete":
         return await handleAdminAuditDelete(request, config, repo);
+      case POLICY_LIST_PATH:
+        return await handleAdminPolicyList(request, config, ctx, repo);
+      case POLICY_UPSERT_PATH:
+        return await handleAdminPolicyUpsert(request, config, repo);
+      case POLICY_DELETE_PATH:
+        return await handleAdminPolicyDelete(request, config, repo);
+      case GRANT_POLICY_PATH:
+        return await handleAdminGrantPolicy(request, config, repo);
+      case GRANT_REMARK_PATH:
+        return await handleAdminGrantRemark(request, config, repo);
+      case GRANT_DELETE_PATH:
+        return await handleAdminGrantDelete(request, config, repo);
+      case SESSION_LIST_PATH:
+        return await handleAdminSessionList(request, config, ctx, repo);
+      case SESSION_REVOKE_PATH:
+        return await handleAdminSessionRevoke(request, config, repo);
+      case MEMBER_STATUS_PATH:
+        return await handleMemberStatus(request, config, ctx, repo);
+      case MEMBER_LEAVE_PATH:
+        return await handleMemberLeave(request, config, ctx, repo);
       case "/__scanlatch/logout":
-        return await handleLogout(request, config, repo);
+        return await handleLogout(request, config, ctx, repo);
       default:
         throw new ApiError(404, "not_found");
     }
@@ -4428,14 +6038,106 @@ async function handleInternal(request, ctx, config, repo, path) {
 return { SESSION_COOKIE, BIND_COOKIE, jsonResponse, apiErrorResponse, htmlResponse, authRequiredResponse, handleInternal, ApiError, readCookie, clientIpOf };
 })();
 
+/* ======================= edge/src/ui-policy.js ======================= */
+const __m10 = (() => {
+  const { FAVICON_DATA_URI, MARK_SVG } = __m6;
+/**
+ * Minimal Chinese 403 page for a member whose policy template denies the
+ * requested path. Shows only the current template name and the restricted
+ * path, plus two actions that reuse the existing POST /__scanlatch/logout
+ * channel and the scanner page (/__scanlatch/login). No other policy detail
+ * (other paths, methods, grants) is ever rendered.
+ */
+
+
+
+function escapeHtml(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function hostOf(origin) {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return String(origin || "");
+  }
+}
+
+function renderPolicyForbiddenPage({ origin = "", siteName = "", policyName = "", path = "/" } = {}) {
+  const label = typeof siteName === "string" && siteName.trim() ? siteName.trim() : hostOf(origin);
+  const template = String(policyName || "默认模板");
+  const restricted = typeof path === "string" && path.startsWith("/") ? path : "/";
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex,nofollow">
+<title>无权访问 · 扫闩 ScanLatch</title>
+<link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
+<style>
+:root{--bg:#050b18;--bg2:#081226;--card:#0b1730;--border:#1e3760;--text:#eaf3ff;--muted:#9fb6d6;
+  --accent:#5a9bff;--accent-strong:#9cc4ff;--accent-ink:#03112b;--danger:#ff8fa3;--danger-soft:rgba(255,143,163,.12);}
+@media (prefers-color-scheme: light){:root{--bg:#f3f8ff;--bg2:#e6f0ff;--card:#ffffff;--border:#d3e1f7;
+  --text:#021737;--muted:#4a5f80;--accent:#0157f7;--accent-strong:#0b3fc4;--accent-ink:#ffffff;
+  --danger:#be123c;--danger-soft:rgba(190,18,60,.08);}}
+*{box-sizing:border-box}
+body{margin:0;padding:28px 16px 40px;font-family:"Segoe UI",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--text);background:linear-gradient(160deg,var(--bg),var(--bg2));display:flex;justify-content:center}
+.shell{width:100%;max-width:432px}
+.brandline{display:flex;align-items:center;justify-content:center;gap:9px;margin-bottom:14px;font-size:13px;font-weight:700;letter-spacing:.04em}
+.brandlogo{display:block;width:28px;height:28px}
+.sl-c1{fill:var(--accent)}.sl-c2{fill:var(--accent)}.sl-s1{fill:var(--accent-strong)}.sl-s2{fill:var(--accent)}.sl-lock{fill:var(--accent-ink)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:22px;padding:26px 22px 22px;text-align:center}
+.bigicon{width:56px;height:56px;border-radius:18px;display:inline-flex;align-items:center;justify-content:center;margin-bottom:12px;
+  font-size:28px;font-weight:800;background:var(--danger-soft);color:var(--danger)}
+h1{font-size:19px;margin:0 0 10px}
+p{margin:0 0 6px;color:var(--muted);font-size:13.5px;line-height:1.7;word-break:break-all}
+code{font-family:"Cascadia Mono",Consolas,monospace;color:var(--text);font-size:12.5px}
+.actions{display:flex;flex-direction:column;gap:10px;margin-top:18px}
+button,.btn{font:inherit;font-weight:700;border-radius:14px;padding:12px 16px;cursor:pointer;text-decoration:none;display:block;width:100%}
+.btn-primary{background:linear-gradient(145deg,var(--accent-strong),var(--accent));color:var(--accent-ink);border:0}
+.btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--border)}
+.sitename{font-size:12px;color:var(--muted);margin-bottom:10px;text-align:center}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="brandline">${MARK_SVG}扫闩 ScanLatch</div>
+  <div class="sitename">${escapeHtml(label)}</div>
+  <main class="card">
+    <div class="bigicon" aria-hidden="true">!</div>
+    <h1>当前模板无权访问此路径</h1>
+    <p>受限路径：<code>${escapeHtml(restricted)}</code></p>
+    <p>当前模板：<code>${escapeHtml(template)}</code></p>
+    <div class="actions">
+      <form method="post" action="/__scanlatch/logout"><button class="btn-primary" type="submit">退出登录</button></form>
+      <a class="btn btn-ghost" href="/__scanlatch/login">重新扫码切换账号</a>
+    </div>
+  </main>
+</div>
+</body>
+</html>`;
+}
+return { renderPolicyForbiddenPage };
+})();
+
 /* ======================= edge/src/index.js ======================= */
-const __m9 = (() => {
-  const { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } = __m2;
-  const { createRepository } = __m4;
-  const { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } = __m0;
-  const { SESSION_COOKIE, authRequiredResponse, handleInternal, htmlResponse, readCookie } = __m8;
-  const { verifySessionCookie } = __m1;
-  const { renderScannerPage } = __m6;
+const __m11 = (() => {
+  const { ConfigError, CONFIG_ERROR_HEADER, DbUnavailableError, assertDatabase, loadConfig } = __m3;
+  const { createRepository, ensureSchema } = __m5;
+  const { acceptsHtml, matchesProtectPath, matchesPublicPath, rawPathOf, sanitizeNext, validatePath } = __m1;
+  const { matchesPathPrefix } = __m0;
+  const { SESSION_COOKIE, authRequiredResponse, handleInternal, htmlResponse, readCookie } = __m9;
+  const { verifySessionCookie } = __m2;
+  const { renderScannerPage } = __m7;
+  const { renderPolicyForbiddenPage } = __m10;
 /**
  * ScanLatch edge gate entry points:
  *   Workers: `export default { fetch: withScanLatch(yourHandler) }`
@@ -4448,6 +6150,17 @@ const __m9 = (() => {
 
 
 
+
+
+
+/** last_seen_at is telemetry only: at most one write per session per 5 minutes. */
+const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+
+let nowProvider = () => Date.now();
+/** Test-only clock injection for the gate (age checks, last_seen throttle). */
+function __setNowProviderForTests(fn) {
+  nowProvider = typeof fn === "function" ? fn : () => Date.now();
+}
 
 function failureResponse(status, code, { configHeader = false } = {}) {
   const headers = {
@@ -4480,6 +6193,10 @@ function sanitizedHeaders(original, identity) {
       "X-ScanLatch-Grant-Exp",
       identity.grantExp === null || identity.grantExp === undefined ? "" : String(identity.grantExp),
     );
+    headers.set(
+      "X-ScanLatch-Policy",
+      identity.policyLabel || (identity.role === "admin" ? "admin" : "default"),
+    );
   }
   return headers;
 }
@@ -4488,10 +6205,33 @@ function forwardRequest(request, headers) {
   return new Request(request, { headers });
 }
 
+/** Strip any upstream X-ScanLatch-* echo (response direction). */
+function stripResponseIdentityHeaders(response) {
+  if (!response) return response;
+  if (response.status === 101 || response.webSocket) return response;
+  const headers = new Headers(response.headers);
+  let changed = false;
+  for (const key of [...headers.keys()]) {
+    if (key.toLowerCase().startsWith("x-scanlatch-")) {
+      headers.delete(key);
+      changed = true;
+    }
+  }
+  if (!changed) return response;
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function withPrivateNoStore(response) {
   if (!response) return new Response("Not Found", { status: 404 });
   if (response.status === 101 || response.webSocket) return response;
   const headers = new Headers(response.headers);
+  for (const key of [...headers.keys()]) {
+    if (key.toLowerCase().startsWith("x-scanlatch-")) headers.delete(key);
+  }
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   return new Response(response.body, {
@@ -4499,6 +6239,108 @@ function withPrivateNoStore(response) {
     statusText: response.statusText,
     headers,
   });
+}
+
+/* ------------------------- member policy evaluation ----------------------- */
+
+function parsePathListJson(text) {
+  try {
+    const value = JSON.parse(String(text ?? "[]"));
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * deny_paths > methods > allow_paths. An empty allow_paths list denies
+ * everything (default-deny). Any malformed stored JSON fails closed.
+ */
+function evaluatePolicy(policy, method, path) {
+  const deny = parsePathListJson(policy.deny_paths_json);
+  if (deny === null) return false;
+  if (matchesPathPrefix(path, deny)) return false;
+
+  const methods = parsePathListJson(policy.methods_json);
+  if (methods === null || methods.length === 0) return false;
+  if (!(methods.length === 1 && methods[0] === "*")) {
+    if (!methods.includes(String(method ?? "").toUpperCase())) return false;
+  }
+
+  const allow = parsePathListJson(policy.allow_paths_json);
+  if (allow === null || allow.length === 0) return false;
+  return matchesPathPrefix(path, allow);
+}
+
+/**
+ * Role + template verdict for an authenticated request.
+ *   admin  -> allow (label "admin")
+ *   member -> ADMIN_ONLY always denies; grant.policy_id NULL = v1 compat
+ *             (label "default"); missing template = fail closed.
+ */
+async function authorizeRequest({ config, repo, identity, method, path, adminOnly }) {
+  if (identity.role === "admin") {
+    return { allowed: true, policyLabel: "admin", policyName: "admin" };
+  }
+  if (identity.role !== "member") {
+    return { allowed: false, policyLabel: "default", policyName: "default" };
+  }
+  const policyId = identity.policyId === null || identity.policyId === undefined ? "" : String(identity.policyId);
+  let policy = null;
+  if (policyId) {
+    policy = await repo.getPolicy(policyId);
+  }
+  const policyName = policy ? String(policy.name || policyId) : (policyId || "默认模板");
+  if (adminOnly) {
+    return { allowed: false, policyLabel: policyId || "default", policyName };
+  }
+  if (!policyId) {
+    return { allowed: true, policyLabel: "default", policyName };
+  }
+  if (!policy) {
+    return { allowed: false, policyLabel: policyId, policyName };
+  }
+  return {
+    allowed: evaluatePolicy(policy, method, path),
+    policyLabel: policyId,
+    policyName,
+  };
+}
+
+function policyForbiddenResponse(request, config, verdict, path) {
+  if (acceptsHtml(request.headers.get("Accept"))) {
+    const html = renderPolicyForbiddenPage({
+      origin: config.origin,
+      siteName: config.siteName,
+      policyName: verdict.policyName || "默认模板",
+      path,
+    });
+    return new Response(html, {
+      status: 403,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "same-origin",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "permissions-policy": "camera=(), microphone=(), geolocation=()",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      },
+    });
+  }
+  return failureResponse(403, "policy_forbidden");
+}
+
+/** ctx.waitUntil() throttled, best-effort last_seen_at bump. Never blocks auth. */
+function scheduleLastSeenTouch(ctx, repo, identity, now) {
+  if (!identity || !identity.sessionId) return;
+  const last = identity.lastSeenAt;
+  if (last !== null && last !== undefined && now - Number(last) < LAST_SEEN_THROTTLE_MS) return;
+  const task = repo.touchSessionSeen(identity.sessionId, now, now - LAST_SEEN_THROTTLE_MS).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+  else void task;
 }
 
 async function authenticateSession(rawCookie, config, repo, now) {
@@ -4513,7 +6355,14 @@ async function authenticateSession(rawCookie, config, repo, now) {
   if (session.role === "admin") {
     if (session.admin_keys_hash !== config.adminKeysHash) return null;
     if (!config.adminKeysMap.has(session.actor_id)) return null;
-    return { role: "admin", actorId: session.actor_id, grantExp: null, sessionId };
+    return {
+      role: "admin",
+      actorId: session.actor_id,
+      grantExp: null,
+      sessionId,
+      policyId: null,
+      lastSeenAt: session.last_seen_at ?? null,
+    };
   }
   if (session.role === "member") {
     // single mode is admin-only: a member session minted before the mode switch
@@ -4529,6 +6378,8 @@ async function authenticateSession(rawCookie, config, repo, now) {
       actorId: session.actor_id,
       grantExp: grant.expires_at ?? null,
       sessionId,
+      policyId: grant.policy_id ?? null,
+      lastSeenAt: session.last_seen_at ?? null,
     };
   }
   return null;
@@ -4539,6 +6390,9 @@ async function dispatch(request, env, ctx, handler, next) {
   try {
     config = await loadConfig(env);
     await assertDatabase(config);
+    // Mode 3 (direct import of edge/src/index.js) is never pre-migrated by a
+    // dashboard wrapper: run the same idempotent v1 -> v2 bootstrap here.
+    await ensureSchema(config.db);
   } catch (error) {
     if (error instanceof ConfigError) return configFailure(error.code);
     return configFailure("db_unavailable");
@@ -4596,20 +6450,29 @@ async function dispatch(request, env, ctx, handler, next) {
       return await handleInternal(request, ctx, config, repo, path);
     }
 
+    // SCANLATCH_ADMIN_ONLY_PATHS: implicit protection + hard member denial.
+    const adminOnly = matchesPathPrefix(path, config.adminOnlyPaths || []);
     // SCANLATCH_PROTECT_PATHS: when configured, only matching path prefixes go
-    // through the gate. Every other path is forwarded straight to the business
-    // handler — no QR page, no session check and no Cache-Control rewrite (so
-    // public static assets keep their own caching headers). Forged
-    // X-ScanLatch-* identity headers are still stripped before forwarding.
-    if (config.protectPaths && !matchesProtectPath(path, config.protectPaths)) {
+    // through the gate. null = whole site (v1 default).
+    const protectedByConfig = config.protectPaths === null || config.protectPaths === undefined
+      ? true
+      : matchesProtectPath(path, config.protectPaths);
+
+    // (2) Not admin-only and not protected: forward straight upstream. Every
+    // forged X-ScanLatch-* request header is stripped first and the response is
+    // scrubbed of any upstream echo; original Cache-Control is preserved.
+    if (!adminOnly && !protectedByConfig) {
       const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, null));
-      if (typeof handler === "function") return await handler(forwarded, env, ctx);
-      if (typeof next === "function") return await next(forwarded);
-      return new Response("Not Found", { status: 404 });
+      let response;
+      if (typeof handler === "function") response = await handler(forwarded, env, ctx);
+      else if (typeof next === "function") response = await next(forwarded);
+      else response = new Response("Not Found", { status: 404 });
+      return stripResponseIdentityHeaders(response);
     }
 
-    // Public whitelist is exact method + exact canonical path. Identity headers
-    // are stripped even here so a public handler can never trust a forged one.
+    // (3) Public whitelist is exact method + exact canonical path. Identity
+    // headers are stripped even here so a public handler can never trust a
+    // forged one. (Config load already rejected PUBLIC x ADMIN_ONLY overlap.)
     if (matchesPublicPath(request.method, path, config.publicPaths)) {
       const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, null));
       let response;
@@ -4619,13 +6482,34 @@ async function dispatch(request, env, ctx, handler, next) {
       return withPrivateNoStore(response);
     }
 
-    const now = Date.now();
+    // (4) Strongly-consistent D1 session check on every protected request.
+    const now = nowProvider();
     const cookieRaw = readCookie(request, SESSION_COOKIE);
     let identity = null;
     if (cookieRaw) identity = await authenticateSession(cookieRaw, config, repo, now);
 
     if (identity) {
-      const forwarded = forwardRequest(request, sanitizedHeaders(request.headers, identity));
+      // (5) Role + policy-template verdict (admin -> allow; member -> ADMIN_ONLY
+      // always denies; grant.policy_id NULL = v1 compat; deny > methods > allow).
+      const verdict = await authorizeRequest({
+        config,
+        repo,
+        identity,
+        method: request.method,
+        path,
+        adminOnly,
+      });
+      if (!verdict.allowed) {
+        return policyForbiddenResponse(request, config, verdict, path);
+      }
+      // last_seen_at: best-effort, throttled (>= 5 min), never blocks the request.
+      scheduleLastSeenTouch(ctx, repo, identity, now);
+      // (6) Trusted identity headers are SET (never appended) on the forwarded request.
+      const headers = sanitizedHeaders(request.headers, {
+        ...identity,
+        policyLabel: verdict.policyLabel,
+      });
+      const forwarded = forwardRequest(request, headers);
       let response;
       if (typeof handler === "function") response = await handler(forwarded, env, ctx);
       else if (typeof next === "function") response = await next(forwarded);
@@ -4675,38 +6559,18 @@ function onRequest(context) {
   const next = typeof cfg.next === "function" ? cfg.next.bind(cfg) : null;
   return dispatch(cfg.request, cfg.env, { waitUntil }, null, next);
 }
-return { withScanLatch, onRequest, __scanLatchDispatchForTests: dispatch };
+return { __setNowProviderForTests, withScanLatch, onRequest, __scanLatchDispatchForTests: dispatch };
 })();
 
 /* ======================= public wrapper: withScanLatch(target) ======================= */
-const __scanlatchGate = __m9.withScanLatch;
-const __scanlatchEnsureSchema = __m4.ensureSchema;
-
-function __scanlatchBoot(env) {
-  var db = env && env.SCANLATCH_DB;
-  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") return null;
-  try {
-    return __scanlatchEnsureSchema(db);
-  } catch (_) {
-    return null;
-  }
-}
-
-function __scanlatchGuard(guarded, request, env, ctx) {
-  var ready = __scanlatchBoot(env);
-  if (!ready) return guarded(request, env, ctx);
-  return Promise.resolve(ready).then(
-    function () { return guarded(request, env, ctx); },
-    function () { return guarded(request, env, ctx); },
-  );
-}
+const __scanlatchGate = __m11.withScanLatch;
 
 function __scanlatchWrapFetch(owner, fetchImpl) {
   var guarded = __scanlatchGate(function (request, env, ctx) {
     return fetchImpl.call(owner, request, env, ctx);
   });
   return function scanlatchFetch(request, env, ctx) {
-    return __scanlatchGuard(guarded, request, env, ctx);
+    return guarded(request, env, ctx);
   };
 }
 

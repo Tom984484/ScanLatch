@@ -4,8 +4,12 @@ on:
   push:
     branches:
       - main
+      - dev
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 # Default to read-only; only the tag release job widens its own token.
@@ -223,6 +227,8 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
+          # Pre-release tags (e.g. v2.0.0-beta.1) never replace the Latest v1.0.0.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/ScanLatch-*-release.apk
           fail_on_unmatched_files: true
         env:

@@ -1,5 +1,6 @@
 package com.scanlatch.app.crypto
 
+import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -21,6 +22,8 @@ object CryptoCodec {
     private val secureRandom = SecureRandom()
     private val urlEncoder: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
     private val urlDecoder: Base64.Decoder = Base64.getUrlDecoder()
+    private val P256_ORDER =
+        BigInteger("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
 
     fun encodeBase64Url(bytes: ByteArray): String = urlEncoder.encodeToString(bytes)
 
@@ -73,6 +76,9 @@ object CryptoCodec {
         val fieldSize = ec.params.curve.field.fieldSize
         val orderBits = ec.params.order.bitLength()
         if (fieldSize != 256 || orderBits != 256) {
+            throw IllegalArgumentException("only P-256 SPKI keys are accepted")
+        }
+        if (ec.params.order != P256_ORDER || ec.params.cofactor != 1) {
             throw IllegalArgumentException("only P-256 SPKI keys are accepted")
         }
         return ec

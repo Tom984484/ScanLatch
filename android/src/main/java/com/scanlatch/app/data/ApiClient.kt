@@ -129,6 +129,50 @@ class ScanLatchApi {
         extra = linkedMapOf("device_pubkey" to devicePubkey, "remark" to remark),
     )
 
+    /** Hardware-signed, read-only member state for the current origin. */
+    suspend fun memberStatus(
+        origin: String,
+        signer: PayloadSigner,
+        deviceId: String,
+        devicePubkey: String,
+    ): MemberStatusInfo {
+        val json = postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/member/status",
+            action = "member_status",
+            actorId = deviceId,
+            signer = signer,
+            extra = linkedMapOf("device_pubkey" to devicePubkey),
+        )
+        return MemberStatusInfo(
+            status = json.optString("status", "unknown"),
+            siteName = json.optString("site_name", ""),
+            mode = json.optString("mode", ""),
+            policyId = if (!json.has("policy_id") || json.isNull("policy_id")) null else json.optString("policy_id"),
+            policyName = if (!json.has("policy_name") || json.isNull("policy_name")) null else json.optString("policy_name"),
+            expiresAt = if (!json.has("expires_at") || json.isNull("expires_at")) null else json.optLong("expires_at"),
+            serverNow = json.optLong("serverNow", 0L),
+        )
+    }
+
+    /**
+     * Hardware-signed member-initiated leave: revokes an active grant + its
+     * sessions, or withdraws a still-pending application (same 15-line envelope).
+     */
+    suspend fun memberLeave(
+        origin: String,
+        signer: PayloadSigner,
+        deviceId: String,
+        devicePubkey: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/member/leave",
+        action = "member_leave",
+        actorId = deviceId,
+        signer = signer,
+        extra = linkedMapOf("device_pubkey" to devicePubkey),
+    )
+
     suspend fun adminList(origin: String, signer: PayloadSigner, kid: String): AdminListData {
         val json = postSigned(
             origin = origin,
@@ -141,6 +185,14 @@ class ScanLatchApi {
         return parseAdminList(json)
     }
 
+    /**
+     * Approve/reject/block a pending request.
+     *
+     * [policyProvided] mirrors the v2 wire contract: when false the JSON body
+     * OMITS `policy_id` entirely, so the server keeps the grant's current
+     * template untouched (v1.0.0 compatible). When true, `policyId == null`
+     * is sent as an explicit JSON null (clear the template).
+     */
     suspend fun adminDecide(
         origin: String,
         signer: PayloadSigner,
@@ -148,12 +200,15 @@ class ScanLatchApi {
         targetDeviceId: String,
         decision: String,
         grantExpMs: Long?,
+        policyId: String? = null,
+        policyProvided: Boolean = false,
     ): JSONObject {
         val extra = linkedMapOf<String, Any?>(
             "target_device_id" to targetDeviceId,
             "decision" to decision,
         )
         if (grantExpMs != null) extra["grant_exp_ms"] = grantExpMs
+        if (policyProvided) extra["policy_id"] = if (policyId == null) JSONObject.NULL else policyId
         return postSigned(
             origin = origin,
             apiPath = "/__scanlatch/admin/decide",
@@ -165,6 +220,222 @@ class ScanLatchApi {
             decision = decision,
             grantExpMs = grantExpMs,
         )
+    }
+
+    /* ---------------------- v2: permission templates ---------------------- */
+
+    suspend fun adminPolicyList(origin: String, signer: PayloadSigner, kid: String): List<PolicyTemplate> {
+        val json = postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/policy/list",
+            action = "admin_policy_list",
+            actorId = kid,
+            signer = signer,
+            extra = emptyMap(),
+        )
+        return parsePolicies(json)
+    }
+
+    suspend fun adminPolicyUpsert(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        policyId: String,
+        name: String,
+        description: String,
+        allowPaths: List<String>,
+        denyPaths: List<String>,
+        methods: List<String>,
+    ): JSONObject {
+        val allow = JSONArray()
+        allowPaths.forEach { allow.put(it) }
+        val deny = JSONArray()
+        denyPaths.forEach { deny.put(it) }
+        val methodArray = JSONArray()
+        methods.forEach { methodArray.put(it) }
+        return postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/policy/upsert",
+            action = "admin_policy_upsert",
+            actorId = kid,
+            signer = signer,
+            extra = linkedMapOf(
+                "policy_id" to policyId,
+                "name" to name,
+                "description" to description,
+                "allow_paths" to allow,
+                "deny_paths" to deny,
+                "methods" to methodArray,
+            ),
+            targetDeviceId = policyId,
+        )
+    }
+
+    suspend fun adminPolicyDelete(origin: String, signer: PayloadSigner, kid: String, policyId: String): JSONObject =
+        postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/policy/delete",
+            action = "admin_policy_delete",
+            actorId = kid,
+            signer = signer,
+            extra = linkedMapOf("policy_id" to policyId),
+            targetDeviceId = policyId,
+        )
+
+    /** Switch an existing active grant's template (null = clear to v1 compatible). */
+    suspend fun adminGrantPolicy(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        targetDeviceId: String,
+        policyId: String?,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/grant/policy",
+        action = "admin_grant_policy",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf(
+            "target_device_id" to targetDeviceId,
+            "policy_id" to if (policyId == null) JSONObject.NULL else policyId,
+        ),
+        targetDeviceId = targetDeviceId,
+        decision = "policy",
+    )
+
+    /** Admin edit of a granted member's remark ("" clears it). */
+    suspend fun adminGrantRemark(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        targetDeviceId: String,
+        remark: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/grant/remark",
+        action = "admin_grant_remark",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("target_device_id" to targetDeviceId, "remark" to remark),
+        targetDeviceId = targetDeviceId,
+        decision = "remark",
+    )
+
+    /** Admin delete of one REVOKED grant record (active/blocked are 409 refusals). */
+    suspend fun adminGrantDelete(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        targetDeviceId: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/grant/delete",
+        action = "admin_grant_delete",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("target_device_id" to targetDeviceId),
+        targetDeviceId = targetDeviceId,
+        decision = "delete",
+    )
+
+    /* ------------------------ v2: online sessions ------------------------- */
+
+    suspend fun adminSessionList(origin: String, signer: PayloadSigner, kid: String): List<OnlineSession> {
+        val json = postSigned(
+            origin = origin,
+            apiPath = "/__scanlatch/admin/session/list",
+            action = "admin_session_list",
+            actorId = kid,
+            signer = signer,
+            extra = emptyMap(),
+        )
+        return parseSessions(json)
+    }
+
+    suspend fun adminSessionRevokeByHandle(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        sessionHandle: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/session/revoke",
+        action = "admin_session_revoke",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("session_handle" to sessionHandle),
+        targetDeviceId = sessionHandle,
+        decision = "session",
+    )
+
+    /** Kick every live session of one member/admin (the body field is target_actor_id). */
+    suspend fun adminSessionRevokeByActor(
+        origin: String,
+        signer: PayloadSigner,
+        kid: String,
+        targetActorId: String,
+    ): JSONObject = postSigned(
+        origin = origin,
+        apiPath = "/__scanlatch/admin/session/revoke",
+        action = "admin_session_revoke",
+        actorId = kid,
+        signer = signer,
+        extra = linkedMapOf("target_actor_id" to targetActorId),
+        targetDeviceId = targetActorId,
+        decision = "actor",
+    )
+
+    private fun parsePolicies(json: JSONObject): List<PolicyTemplate> {
+        val out = ArrayList<PolicyTemplate>()
+        val array = json.optJSONArray("policies") ?: return out
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            out.add(
+                PolicyTemplate(
+                    policyId = obj.optString("policy_id", ""),
+                    name = obj.optString("name", ""),
+                    description = obj.optString("description", ""),
+                    allowPaths = stringList(obj.optJSONArray("allow_paths")),
+                    denyPaths = stringList(obj.optJSONArray("deny_paths")),
+                    methods = stringList(obj.optJSONArray("methods")),
+                    activeGrants = obj.optInt("active_grants", 0),
+                    createdAt = obj.optLong("created_at", 0L),
+                    updatedAt = obj.optLong("updated_at", 0L),
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun parseSessions(json: JSONObject): List<OnlineSession> {
+        val out = ArrayList<OnlineSession>()
+        val array = json.optJSONArray("sessions") ?: return out
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            out.add(
+                OnlineSession(
+                    sessionHandle = obj.optString("session_handle", ""),
+                    role = obj.optString("role", ""),
+                    actorId = obj.optString("actor_id", ""),
+                    policyId = if (!obj.has("policy_id") || obj.isNull("policy_id")) null else obj.optString("policy_id"),
+                    uaHint = obj.optString("ua_hint", ""),
+                    createdAt = obj.optLong("created_at", 0L),
+                    lastSeenAt = if (!obj.has("last_seen_at") || obj.isNull("last_seen_at")) null else obj.optLong("last_seen_at"),
+                    expiresAt = obj.optLong("expires_at", 0L),
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun stringList(array: JSONArray?): List<String> {
+        val out = ArrayList<String>()
+        array ?: return out
+        for (i in 0 until array.length()) {
+            val value = array.optString(i, "")
+            if (value.isNotEmpty()) out.add(value)
+        }
+        return out
     }
 
     suspend fun adminRevoke(origin: String, signer: PayloadSigner, kid: String, targetDeviceId: String): JSONObject =
@@ -354,7 +625,7 @@ class ScanLatchApi {
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-            .header("User-Agent", "ScanLatch-Android/1.0")
+            .header("User-Agent", "ScanLatch-Android/2.0")
             .post(bodyString.toRequestBody(jsonMedia))
         if (signature != null) builder.header("X-ScanLatch-Signature", signature)
         val response = try {
@@ -445,6 +716,7 @@ class ScanLatchApi {
                     clientIp = obj.optString("client_ip", ""),
                     createdAt = obj.optLong("created_at", 0L),
                     updatedAt = obj.optLong("updated_at", 0L),
+                    policyId = if (!obj.has("policy_id") || obj.isNull("policy_id")) null else obj.optString("policy_id"),
                 ),
             )
         }
@@ -463,6 +735,7 @@ class ScanLatchApi {
                     grantedByKid = obj.optString("granted_by_kid", ""),
                     createdAt = obj.optLong("created_at", 0L),
                     updatedAt = obj.optLong("updated_at", 0L),
+                    policyId = if (!obj.has("policy_id") || obj.isNull("policy_id")) null else obj.optString("policy_id"),
                 ),
             )
         }
@@ -474,6 +747,7 @@ class ScanLatchApi {
             pendingCount = json.optInt("pending_count", pending.size),
             serverNow = json.optLong("serverNow", 0L),
             siteName = json.optString("site_name", ""),
+            mode = json.optString("mode", "multi"),
         )
     }
 
