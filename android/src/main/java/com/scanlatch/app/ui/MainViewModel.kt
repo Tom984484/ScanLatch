@@ -457,10 +457,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun isUnreachableApiError(e: ApiException): Boolean =
+    /**
+     * Errors that must route to the "仅删除本机记录" fallback instead of a
+     * dead-end error. Besides transport/unreachable failures this includes the
+     * terminal identity/domain rejections: after the one clock-calibration
+     * retry a 401 invalid_signature means the site no longer accepts this
+     * device's key (admin key rotated), 403 origin_mismatch means the origin
+     * changed, and — for a member leaving a site — 403 access_denied means the
+     * grant is gone. None of these can ever succeed on retry, so the user must
+     * still be able to drop the local record (behind a fresh biometric check).
+     */
+    private fun isUnreachableApiError(e: ApiException, includeAccessDenied: Boolean = false): Boolean =
         e.statusCode == 0 || e.statusCode >= 500 || e.code == "network_error" || e.code == "not_found" ||
             e.code == "invalid_response" || e.code == "invalid_url" || e.code == "response_too_large" ||
-            e.code.startsWith("http_")
+            e.code.startsWith("http_") ||
+            (e.statusCode == 401 && e.code == "invalid_signature") ||
+            e.code == "origin_mismatch" ||
+            (includeAccessDenied && e.statusCode == 403 && e.code == "access_denied")
 
     /**
      * Member-initiated site removal: notify the site first (revokes an active
@@ -484,7 +497,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reportKeyProblem(origin, SiteRole.MEMBER, e)
             MemberLeaveResult.Failed(e.message ?: "签名失败")
         } catch (e: ApiException) {
-            if (isUnreachableApiError(e)) {
+            if (isUnreachableApiError(e, includeAccessDenied = true)) {
                 MemberLeaveResult.Unreachable(mapApiError(e))
             } else {
                 MemberLeaveResult.Failed(mapApiError(e))

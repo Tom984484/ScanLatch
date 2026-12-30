@@ -1033,6 +1033,15 @@ var qrcodegen;
     if(code === "challenge_expired"){
       return ["二维码已过期", "请点击刷新。"];
     }
+    if(code === "device_revoked"){
+      return ["设备授权已吊销", "请联系管理员重新授予访问权限。"];
+    }
+    if(code === "access_denied"){
+      return ["没有访问权限", "当前设备无权访问该站点。"];
+    }
+    if(code === "single_mode_only"){
+      return ["站点未开放成员访问", "该站点仅允许管理员访问。"];
+    }
     return ["无法继续", "请求失败（" + code + "）"];
   }
   function showError(title, detail, extra, canRetry){
@@ -1115,6 +1124,7 @@ var qrcodegen;
       el("status-text").textContent = "二维码已过期，点击刷新";
       el("wait-spinner").classList.add("hidden");
       el("btn-refresh").classList.remove("hidden");
+      el("btn-open-app").classList.add("hidden");
     }
   }
   function startWaiting(){
@@ -1209,6 +1219,7 @@ var qrcodegen;
           el("status-text").textContent = res.status === 410 ? "二维码已过期，点击刷新" : "浏览器绑定失效，请刷新";
           el("wait-spinner").classList.add("hidden");
           el("btn-refresh").classList.remove("hidden");
+          el("btn-open-app").classList.add("hidden");
           if(res.status === 403){
             var m = apiMessage(res.status, data);
             el("status-text").textContent = m[1];

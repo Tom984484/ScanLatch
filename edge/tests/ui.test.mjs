@@ -320,3 +320,35 @@ test("Pages onRequest(context): forwards authenticated context.next(request), se
   assert.equal(forwardedRequest.headers.get("x-scanlatch-actor-id"), admin.kid);
   assert.equal(forwardedRequest.headers.get("x-scanlatch-grant-exp"), "");
 });
+
+test("scanner page: poll 403 codes get plain Chinese messages and every expired transition hides btn-open-app", () => {
+  const html = renderScannerPage({ origin: ORIGIN });
+  const scripts = html.split("<script>").slice(1).map((part) => part.split("</script>")[0]);
+  const page = scripts[1];
+  assert.equal(scripts.length, 2);
+
+  // Pull apiMessage out of the inline page script and exercise the three new codes.
+  const start = page.indexOf("function apiMessage(");
+  const end = page.indexOf("function showError(");
+  assert.ok(start > 0 && end > start, "apiMessage is defined before showError");
+  const apiMessage = new Function(`${page.slice(start, end)}\nreturn apiMessage;`)();
+  assert.deepEqual(apiMessage(403, { error: "device_revoked" }), ["设备授权已吊销", "请联系管理员重新授予访问权限。"]);
+  assert.deepEqual(apiMessage(403, { error: "access_denied" }), ["没有访问权限", "当前设备无权访问该站点。"]);
+  assert.deepEqual(apiMessage(403, { error: "single_mode_only" }), ["站点未开放成员访问", "该站点仅允许管理员访问。"]);
+  // Existing fall-through stays intact for an unknown code.
+  assert.deepEqual(apiMessage(400, { error: "weird_code" }), ["无法继续", "请求失败（weird_code）"]);
+
+  // Both places that flip state to "expired" (countdown timer + poll 403/410)
+  // must also hide the Android deep-link button.
+  const expiries = [...page.matchAll(/state = "expired";/g)];
+  assert.equal(expiries.length, 2, "countdown + poll are the two expired transitions");
+  for (const match of expiries) {
+    const block = page.slice(match.index, match.index + 500);
+    assert.ok(
+      block.includes('el("btn-open-app").classList.add("hidden")'),
+      "expired state hides btn-open-app",
+    );
+  }
+  // The deep-link button still starts hidden in the markup.
+  assert.match(html, /<a id="btn-open-app" class="btn-ghost hidden"/);
+});

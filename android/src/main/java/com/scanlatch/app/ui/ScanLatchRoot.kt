@@ -422,6 +422,9 @@ private fun HomeScreen(
         if (memberLeaving) return
         memberLeaving = true
         scope.launch {
+            // Unreachable also carries terminal identity/domain rejections
+            // (rotated key, changed origin, access denied): the biometric
+            // local-only dialog below is the only way out of that dead end.
             when (val result = viewModel.leaveMemberSite(origin)) {
                 is MemberLeaveResult.Left -> memberLeaving = false
                 is MemberLeaveResult.Unreachable -> {
@@ -727,12 +730,12 @@ private fun HomeScreen(
         val label = resolveSiteName(origin, sites.firstOrNull { it.origin == origin })
         AlertDialog(
             onDismissRequest = { memberUnreachable = null },
-            title = { DialogTitle("无法连接站点") },
+            title = { DialogTitle("无法在站点侧撤销") },
             text = {
                 Column {
-                    DialogBodyText("无法连接站点，是否仅删除本机记录？")
+                    DialogBodyText("站点未能确认撤销，是否仅删除本机记录？")
                     Spacer(Modifier.height(8.dp))
-                    DialogHintText("（$reason）\n仅删除本机记录不会撤销站点侧的授权或申请。")
+                    DialogHintText("（$reason）\n远端未能同步撤销：站点侧的授权或申请仍然有效，仅删除本机记录不会撤销它们。")
                 }
             },
             confirmButton = {
@@ -1403,6 +1406,8 @@ private fun AdminSiteScreen(
         if (purging) return
         purging = true
         scope.launch {
+            // Same fallback as startMemberLeave: a terminal auth/domain
+            // rejection must still let the admin drop the local record.
             when (val result = viewModel.purgeAdminSite(origin)) {
                 is PurgeResult.Purged -> {
                     purging = false
@@ -1989,12 +1994,12 @@ private fun AdminSiteScreen(
     unreachableReason?.let { reason ->
         AlertDialog(
             onDismissRequest = { unreachableReason = null },
-            title = { DialogTitle("无法连接站点") },
+            title = { DialogTitle("无法在站点侧撤销") },
             text = {
                 Column {
-                    DialogBodyText("无法连接站点，是否仅删除本机记录？")
+                    DialogBodyText("站点未能确认删除，是否仅删除本机记录？")
                     Spacer(Modifier.height(8.dp))
-                    DialogHintText("（$reason）\n仅删除本机记录不会撤销站点侧的授权或会话。")
+                    DialogHintText("（$reason）\n远端未能同步撤销：站点侧的授权与会话仍然有效，仅删除本机记录不会撤销它们。")
                 }
             },
             confirmButton = {

@@ -508,3 +508,89 @@ test("member browser logout notifies the admin webhook (site, member id, 16-hex 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("expired temp grant: /member/status is revoked → pending after re-apply (single mode stays non-pending); leave withdraws via member_apply_withdrawn, never member_left", async () => {
+  const app = setup();
+  const member = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, member, "临时授权")).status, 200);
+  assert.equal((await decide(app, member.deviceId, "approve", { grantExpMs: Date.now() + 3_600_000 })).status, 200);
+
+  // Let the stored grant run out (same row a time-based expiry leaves).
+  const past = Date.now() - 1_000;
+  app.db.sqlite.prepare("UPDATE __scanlatch_grants SET expires_at = ? WHERE origin = ? AND device_id = ?")
+    .run(past, ORIGIN, member.deviceId);
+
+  let j = await (await memberStatus(app, member)).res.json();
+  assert.equal(j.status, "revoked", "an expired grant is not active");
+  assert.equal(Number(j.expires_at), past);
+
+  // Re-apply after expiry → pending, while the expired grant row still says active.
+  assert.equal((await applyMember(app, member, "过期后重申")).status, 200);
+  assert.equal(requestRow(app, member.deviceId).status, "pending");
+  assert.equal(grantRow(app, member.deviceId).status, "active");
+  j = await (await memberStatus(app, member)).res.json();
+  assert.equal(j.status, "pending", "a pending re-application must win over the expired grant");
+
+  // single mode never reports a historical pending request (same rule as /probe)
+  const singleEnv = makeEnv(app.db, {
+    SCANLATCH_ADMIN_KEYS: admin.spki,
+    SCANLATCH_MODE: "single",
+    SCANLATCH_SITE_NAME: SITE_NAME,
+  });
+  const single = await memberStatus(app, member, { env: singleEnv });
+  assert.equal(single.res.status, 200);
+  assert.equal((await single.res.json()).status, "revoked");
+  const pendingOnly = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, pendingOnly, "仅待审")).status, 200);
+  const singlePending = await memberStatus(app, pendingOnly, { env: singleEnv });
+  assert.equal((await singlePending.res.json()).status, "unknown", "single mode hides historical pending");
+
+  // Leave now withdraws the pending request; it must not report member_left.
+  const leave = await memberLeave(app, member);
+  assert.equal(leave.res.status, 200);
+  const lj = await leave.res.json();
+  assert.equal(lj.prior_status, "pending");
+  assert.equal(lj.changed, true);
+  assert.equal(requestRow(app, member.deviceId).status, "revoked");
+  assert.equal(grantRow(app, member.deviceId).status, "active", "the expired grant row is untouched");
+  assert.equal(auditRows(app, "member_apply_withdrawn", member.deviceId).length, 1);
+  assert.equal(auditRows(app, "member_left", member.deviceId).length, 0);
+
+  // An expired grant with no pending request: leave is a no-op, not member_left.
+  const stale = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, stale, "过期无待审")).status, 200);
+  assert.equal((await decide(app, stale.deviceId, "approve", { grantExpMs: Date.now() + 3_600_000 })).status, 200);
+  app.db.sqlite.prepare("UPDATE __scanlatch_grants SET expires_at = ? WHERE origin = ? AND device_id = ?")
+    .run(Date.now() - 1_000, ORIGIN, stale.deviceId);
+  const staleLeave = await memberLeave(app, stale);
+  assert.equal(staleLeave.res.status, 200);
+  const sj = await staleLeave.res.json();
+  assert.equal(sj.prior_status, "none");
+  assert.equal(sj.changed, false);
+  assert.equal(auditRows(app, "member_left", stale.deviceId).length, 0);
+  assert.equal(auditRows(app, "member_apply_withdrawn", stale.deviceId).length, 0);
+  assert.equal(grantRow(app, stale.deviceId).status, "active");
+  assert.equal((await (await memberStatus(app, stale)).res.json()).status, "revoked");
+});
+
+test("admin revoke: the audit-gated session revoke does not depend on the request row (missing request row still kills live sessions)", async () => {
+  const app = setup();
+  const member = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, member, "无申请行")).status, 200);
+  assert.equal((await decide(app, member.deviceId, "approve")).status, 200);
+  await loginMember(app, member);
+  // Simulate a legacy grant whose request row is absent.
+  app.db.sqlite.prepare("DELETE FROM __scanlatch_requests WHERE origin = ? AND device_id = ?").run(ORIGIN, member.deviceId);
+  const liveBefore = app.db.sqlite.prepare(
+    "SELECT COUNT(*) AS c FROM __scanlatch_sessions WHERE origin = ? AND actor_id = ? AND revoked_at IS NULL",
+  ).get(ORIGIN, member.deviceId).c;
+  assert.equal(Number(liveBefore), 1);
+
+  const revoke = await revokeMember(app, member.deviceId);
+  assert.equal(revoke.status, 200);
+  const liveAfter = app.db.sqlite.prepare(
+    "SELECT COUNT(*) AS c FROM __scanlatch_sessions WHERE origin = ? AND actor_id = ? AND revoked_at IS NULL",
+  ).get(ORIGIN, member.deviceId).c;
+  assert.equal(Number(liveAfter), 0, "sessions are revoked even when the request row is missing");
+  assert.equal(auditRows(app, "session_revoked", member.deviceId).length, 1);
+});

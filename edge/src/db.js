@@ -391,9 +391,12 @@ export function createRepository(rawDb, origin) {
 
     /**
      * Member-initiated leave, handled in one D1 batch:
-     *   - active grant   -> grant revoked (version + 1), request revoked and every
-     *                       live member session revoked; audit `member_left`.
+     *   - active, UNEXPIRED grant -> grant revoked (version + 1), request revoked
+     *                       and every live member session revoked; audit `member_left`.
      *   - pending request-> request revoked; audit `member_apply_withdrawn`.
+     * An expired active grant is neither: it has no live authorisation, so a
+     * re-application that is pending withdraws via member_apply_withdrawn
+     * (and an expired grant without a pending request changes nothing).
      * The audit detail carries the signed device fingerprint, the stored remark
      * and the prior status. The nonce is consumed in the same batch.
      */
@@ -406,16 +409,18 @@ export function createRepository(rawDb, origin) {
                 json_object('fingerprint', ?, 'remark', COALESCE(g.remark, ''), 'prior_status', 'active'),
                 ?, ?
          FROM __scanlatch_grants g
-         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'`,
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'
+           AND (g.expires_at IS NULL OR g.expires_at > ?)`,
         origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
-        origin, params.deviceId,
+        origin, params.deviceId, params.now,
       );
       const sGrant = stmt(
         db,
         `UPDATE __scanlatch_grants
          SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
-         WHERE origin = ? AND device_id = ? AND status = 'active' AND changes() = 1`,
-        params.now, origin, params.deviceId,
+         WHERE origin = ? AND device_id = ? AND status = 'active'
+           AND (expires_at IS NULL OR expires_at > ?) AND changes() = 1`,
+        params.now, origin, params.deviceId, params.now,
       );
       // Any live browser session of the leaving member dies immediately. Safe
       // to run unconditionally: a pending-only device cannot hold a valid one.
@@ -1124,8 +1129,11 @@ export function createRepository(rawDb, origin) {
          WHERE origin = ? AND device_id = ? AND status = 'active'`,
         params.now, origin, params.targetDeviceId,
       );
-      // Directly after s1: one changed grant row authorizes exactly one audit,
-      // then the request/session follow-ups chain off that insert.
+      // Directly after s1: one changed grant row authorizes exactly one audit.
+      // The two follow-ups (request mirror, live sessions) must NOT chain off
+      // each other's row count (a member without live sessions would skip the
+      // request mirror): each is gated independently on the audit row that
+      // only exists when the grant UPDATE actually won.
       const sAudit = stmt(
         db,
         `INSERT INTO __scanlatch_audit
@@ -1135,21 +1143,32 @@ export function createRepository(rawDb, origin) {
         origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
       );
       // Keep the request row in sync so a revoked member can re-apply and
-      // re-enter the pending queue (status = 'revoked' -> 'pending').
+      // re-enter the pending queue (status = 'revoked' -> 'pending'). Gated on
+      // the session_revoked audit row, never on another table's changes().
       const sRequest = stmt(
         db,
         `UPDATE __scanlatch_requests
          SET status = 'revoked', updated_at = ?
          WHERE origin = ? AND device_id = ?
-           AND changes() = 1`,
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit
+             WHERE origin = ? AND event_type = 'session_revoked' AND actor_id = ?
+               AND target_id = ? AND created_at = ?
+           )`,
         params.now, origin, params.targetDeviceId,
+        origin, params.actorId, params.targetDeviceId, params.now,
       );
       const s2 = stmt(
         db,
         `UPDATE __scanlatch_sessions SET revoked_at = ?
          WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-           AND changes() = 1`,
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit
+             WHERE origin = ? AND event_type = 'session_revoked' AND actor_id = ?
+               AND target_id = ? AND created_at = ?
+           )`,
         params.now, origin, params.targetDeviceId,
+        origin, params.actorId, params.targetDeviceId, params.now,
       );
       const s4 = stmt(
         db,

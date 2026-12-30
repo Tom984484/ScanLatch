@@ -1582,9 +1582,12 @@ function createRepository(rawDb, origin) {
 
     /**
      * Member-initiated leave, handled in one D1 batch:
-     *   - active grant   -> grant revoked (version + 1), request revoked and every
-     *                       live member session revoked; audit `member_left`.
+     *   - active, UNEXPIRED grant -> grant revoked (version + 1), request revoked
+     *                       and every live member session revoked; audit `member_left`.
      *   - pending request-> request revoked; audit `member_apply_withdrawn`.
+     * An expired active grant is neither: it has no live authorisation, so a
+     * re-application that is pending withdraws via member_apply_withdrawn
+     * (and an expired grant without a pending request changes nothing).
      * The audit detail carries the signed device fingerprint, the stored remark
      * and the prior status. The nonce is consumed in the same batch.
      */
@@ -1597,16 +1600,18 @@ function createRepository(rawDb, origin) {
                 json_object('fingerprint', ?, 'remark', COALESCE(g.remark, ''), 'prior_status', 'active'),
                 ?, ?
          FROM __scanlatch_grants g
-         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'`,
+         WHERE g.origin = ? AND g.device_id = ? AND g.status = 'active'
+           AND (g.expires_at IS NULL OR g.expires_at > ?)`,
         origin, params.deviceId, params.deviceId, params.fingerprint, params.clientIp, params.now,
-        origin, params.deviceId,
+        origin, params.deviceId, params.now,
       );
       const sGrant = stmt(
         db,
         `UPDATE __scanlatch_grants
          SET status = 'revoked', grant_version = grant_version + 1, updated_at = ?
-         WHERE origin = ? AND device_id = ? AND status = 'active' AND changes() = 1`,
-        params.now, origin, params.deviceId,
+         WHERE origin = ? AND device_id = ? AND status = 'active'
+           AND (expires_at IS NULL OR expires_at > ?) AND changes() = 1`,
+        params.now, origin, params.deviceId, params.now,
       );
       // Any live browser session of the leaving member dies immediately. Safe
       // to run unconditionally: a pending-only device cannot hold a valid one.
@@ -2315,8 +2320,11 @@ function createRepository(rawDb, origin) {
          WHERE origin = ? AND device_id = ? AND status = 'active'`,
         params.now, origin, params.targetDeviceId,
       );
-      // Directly after s1: one changed grant row authorizes exactly one audit,
-      // then the request/session follow-ups chain off that insert.
+      // Directly after s1: one changed grant row authorizes exactly one audit.
+      // The two follow-ups (request mirror, live sessions) must NOT chain off
+      // each other's row count (a member without live sessions would skip the
+      // request mirror): each is gated independently on the audit row that
+      // only exists when the grant UPDATE actually won.
       const sAudit = stmt(
         db,
         `INSERT INTO __scanlatch_audit
@@ -2326,21 +2334,32 @@ function createRepository(rawDb, origin) {
         origin, params.actorId, params.targetDeviceId, params.detailJson, params.clientIp, params.now,
       );
       // Keep the request row in sync so a revoked member can re-apply and
-      // re-enter the pending queue (status = 'revoked' -> 'pending').
+      // re-enter the pending queue (status = 'revoked' -> 'pending'). Gated on
+      // the session_revoked audit row, never on another table's changes().
       const sRequest = stmt(
         db,
         `UPDATE __scanlatch_requests
          SET status = 'revoked', updated_at = ?
          WHERE origin = ? AND device_id = ?
-           AND changes() = 1`,
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit
+             WHERE origin = ? AND event_type = 'session_revoked' AND actor_id = ?
+               AND target_id = ? AND created_at = ?
+           )`,
         params.now, origin, params.targetDeviceId,
+        origin, params.actorId, params.targetDeviceId, params.now,
       );
       const s2 = stmt(
         db,
         `UPDATE __scanlatch_sessions SET revoked_at = ?
          WHERE origin = ? AND actor_id = ? AND role = 'member' AND revoked_at IS NULL
-           AND changes() = 1`,
+           AND EXISTS (
+             SELECT 1 FROM __scanlatch_audit
+             WHERE origin = ? AND event_type = 'session_revoked' AND actor_id = ?
+               AND target_id = ? AND created_at = ?
+           )`,
         params.now, origin, params.targetDeviceId,
+        origin, params.actorId, params.targetDeviceId, params.now,
       );
       const s4 = stmt(
         db,
@@ -3633,6 +3652,15 @@ var qrcodegen;
     if(code === "challenge_expired"){
       return ["二维码已过期", "请点击刷新。"];
     }
+    if(code === "device_revoked"){
+      return ["设备授权已吊销", "请联系管理员重新授予访问权限。"];
+    }
+    if(code === "access_denied"){
+      return ["没有访问权限", "当前设备无权访问该站点。"];
+    }
+    if(code === "single_mode_only"){
+      return ["站点未开放成员访问", "该站点仅允许管理员访问。"];
+    }
     return ["无法继续", "请求失败（" + code + "）"];
   }
   function showError(title, detail, extra, canRetry){
@@ -3715,6 +3743,7 @@ var qrcodegen;
       el("status-text").textContent = "二维码已过期，点击刷新";
       el("wait-spinner").classList.add("hidden");
       el("btn-refresh").classList.remove("hidden");
+      el("btn-open-app").classList.add("hidden");
     }
   }
   function startWaiting(){
@@ -3809,6 +3838,7 @@ var qrcodegen;
           el("status-text").textContent = res.status === 410 ? "二维码已过期，点击刷新" : "浏览器绑定失效，请刷新";
           el("wait-spinner").classList.add("hidden");
           el("btn-refresh").classList.remove("hidden");
+          el("btn-open-app").classList.add("hidden");
           if(res.status === 403){
             var m = apiMessage(res.status, data);
             el("status-text").textContent = m[1];
@@ -4872,16 +4902,21 @@ function memberStatusOf(grant, requestRow, now, mode) {
   const expiresAt = grant?.expires_at ?? null;
   const base = { policyId, expiresAt };
   if (grantStatus === "blocked" || requestStatus === "blocked") return { status: "blocked", ...base };
-  if (mode === "multi" && grantStatus === "active") {
-    if (expiresAt === null || expiresAt === undefined || Number(expiresAt) > now) {
-      return { status: "active", ...base };
-    }
-    // An expired active grant is no longer usable: report it as revoked.
+  const grantUnexpired = expiresAt === null || expiresAt === undefined || Number(expiresAt) > now;
+  if (mode === "multi" && grantStatus === "active" && grantUnexpired) {
+    return { status: "active", ...base };
+  }
+  // Everything below only applies to multi mode (single mode is admin-only:
+  // a historical pending/rejected request must never read as a live state —
+  // same rule as /probe).
+  if (mode === "multi") {
+    if (requestStatus === "pending") return { status: "pending", ...base };
+    if (requestStatus === "rejected") return { status: "rejected", ...base };
+  }
+  // An expired active grant is no longer usable: report it as revoked.
+  if ((grantStatus === "active" && !grantUnexpired) || grantStatus === "revoked" || requestStatus === "revoked") {
     return { status: "revoked", ...base };
   }
-  if (requestStatus === "pending") return { status: "pending", ...base };
-  if (requestStatus === "rejected") return { status: "rejected", ...base };
-  if (grantStatus === "revoked" || requestStatus === "revoked") return { status: "revoked", ...base };
   return { status: "unknown", ...base };
 }
 
@@ -4961,7 +4996,13 @@ async function handleMemberLeave(request, config, ctx, repo) {
     repo.getGrant(deviceId),
     repo.getRequest(deviceId),
   ]);
-  const hintStatus = grantBefore?.status === "active"
+  // Hint only: an expired active grant is not a live authorisation, so the
+  // webhook text must not say prior_status "active" for it. The batch repeats
+  // the same expiry guard in SQL.
+  const grantUnexpiredActive = grantBefore?.status === "active" &&
+    (grantBefore.expires_at === null || grantBefore.expires_at === undefined ||
+      Number(grantBefore.expires_at) > now);
+  const hintStatus = grantUnexpiredActive
     ? "active"
     : requestBefore?.status === "pending" ? "pending" : "none";
   const hintRemark = String(
@@ -5216,9 +5257,15 @@ async function handleAdminRevoke(request, config, repo) {
     now,
   });
 
-  const grant = await repo.getGrant(body.target_device_id);
-  if (!grant) throw new ApiError(404, "grant_not_found");
-  if (grant.status !== "active") throw new ApiError(409, "grant_not_active");
+  // No pre-read: the batch (grant UPDATE + audit + nonce INSERT) always runs,
+  // so a verified 404/409 also consumes the nonce. A captured request can
+  // therefore never be replayed. Only when the UPDATE matched 0 rows do we
+  // re-read the grant to tell "missing" apart from "not active".
+  const classifyGrantMiss = async () => {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    throw new ApiError(409, "grant_not_active");
+  };
 
   if (isRenew) {
     const results = await runBatch(repo.adminRenew({
@@ -5231,7 +5278,7 @@ async function handleAdminRevoke(request, config, repo) {
       nonce: signed.nonce,
       nonceExpiresAt: signed.nonceExpiresAt,
     }));
-    if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+    if (changesOf(results[0]) === 0) await classifyGrantMiss();
     return jsonResponse({
       ok: true,
       action: "renew",
@@ -5250,7 +5297,7 @@ async function handleAdminRevoke(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+  if (changesOf(results[0]) === 0) await classifyGrantMiss();
   return jsonResponse({
     ok: true,
     action: "revoke",

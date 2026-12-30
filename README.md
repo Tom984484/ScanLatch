@@ -108,7 +108,7 @@ v2.0 只新增表与可空列，**不会改动 v1 的任何数据**；按你的�
 - **丢手机应急**：建议一开始就绑定两把管理员密钥（主力机 + 备用机）。手机丢失时，用备用机在 App 中删除站点，或在 Cloudflare 控制台更换 `SCANLATCH_ADMIN_KEYS` 并同时轮换 `SCANLATCH_SESSION_SECRET`，旧会话立即作废；再用新手机「添加站点」并核查已授权成员。
 - **完整审计**：登录批准、成员申请、审批、吊销与删站都会写入审计日志，可在 App 的管理后台查看和清理。
 
-更完整的协议、数据表与安全边界请见 [SPEC.md](SPEC.md)。
+更完整的协议、数据表与安全边界请见 [SPEC.md](SPEC.md)。v2 权限模板、在线会话与新增端点的规范见 [ENGINEERING_GUIDELINES.md](ENGINEERING_GUIDELINES.md)。
 
 ## 许可与致谢
 

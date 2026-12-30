@@ -855,16 +855,21 @@ function memberStatusOf(grant, requestRow, now, mode) {
   const expiresAt = grant?.expires_at ?? null;
   const base = { policyId, expiresAt };
   if (grantStatus === "blocked" || requestStatus === "blocked") return { status: "blocked", ...base };
-  if (mode === "multi" && grantStatus === "active") {
-    if (expiresAt === null || expiresAt === undefined || Number(expiresAt) > now) {
-      return { status: "active", ...base };
-    }
-    // An expired active grant is no longer usable: report it as revoked.
+  const grantUnexpired = expiresAt === null || expiresAt === undefined || Number(expiresAt) > now;
+  if (mode === "multi" && grantStatus === "active" && grantUnexpired) {
+    return { status: "active", ...base };
+  }
+  // Everything below only applies to multi mode (single mode is admin-only:
+  // a historical pending/rejected request must never read as a live state —
+  // same rule as /probe).
+  if (mode === "multi") {
+    if (requestStatus === "pending") return { status: "pending", ...base };
+    if (requestStatus === "rejected") return { status: "rejected", ...base };
+  }
+  // An expired active grant is no longer usable: report it as revoked.
+  if ((grantStatus === "active" && !grantUnexpired) || grantStatus === "revoked" || requestStatus === "revoked") {
     return { status: "revoked", ...base };
   }
-  if (requestStatus === "pending") return { status: "pending", ...base };
-  if (requestStatus === "rejected") return { status: "rejected", ...base };
-  if (grantStatus === "revoked" || requestStatus === "revoked") return { status: "revoked", ...base };
   return { status: "unknown", ...base };
 }
 
@@ -944,7 +949,13 @@ async function handleMemberLeave(request, config, ctx, repo) {
     repo.getGrant(deviceId),
     repo.getRequest(deviceId),
   ]);
-  const hintStatus = grantBefore?.status === "active"
+  // Hint only: an expired active grant is not a live authorisation, so the
+  // webhook text must not say prior_status "active" for it. The batch repeats
+  // the same expiry guard in SQL.
+  const grantUnexpiredActive = grantBefore?.status === "active" &&
+    (grantBefore.expires_at === null || grantBefore.expires_at === undefined ||
+      Number(grantBefore.expires_at) > now);
+  const hintStatus = grantUnexpiredActive
     ? "active"
     : requestBefore?.status === "pending" ? "pending" : "none";
   const hintRemark = String(
@@ -1199,9 +1210,15 @@ async function handleAdminRevoke(request, config, repo) {
     now,
   });
 
-  const grant = await repo.getGrant(body.target_device_id);
-  if (!grant) throw new ApiError(404, "grant_not_found");
-  if (grant.status !== "active") throw new ApiError(409, "grant_not_active");
+  // No pre-read: the batch (grant UPDATE + audit + nonce INSERT) always runs,
+  // so a verified 404/409 also consumes the nonce. A captured request can
+  // therefore never be replayed. Only when the UPDATE matched 0 rows do we
+  // re-read the grant to tell "missing" apart from "not active".
+  const classifyGrantMiss = async () => {
+    const grant = await repo.getGrant(body.target_device_id);
+    if (!grant) throw new ApiError(404, "grant_not_found");
+    throw new ApiError(409, "grant_not_active");
+  };
 
   if (isRenew) {
     const results = await runBatch(repo.adminRenew({
@@ -1214,7 +1231,7 @@ async function handleAdminRevoke(request, config, repo) {
       nonce: signed.nonce,
       nonceExpiresAt: signed.nonceExpiresAt,
     }));
-    if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+    if (changesOf(results[0]) === 0) await classifyGrantMiss();
     return jsonResponse({
       ok: true,
       action: "renew",
@@ -1233,7 +1250,7 @@ async function handleAdminRevoke(request, config, repo) {
     nonce: signed.nonce,
     nonceExpiresAt: signed.nonceExpiresAt,
   }));
-  if (changesOf(results[0]) === 0) throw new ApiError(409, "grant_not_active");
+  if (changesOf(results[0]) === 0) await classifyGrantMiss();
   return jsonResponse({
     ok: true,
     action: "revoke",

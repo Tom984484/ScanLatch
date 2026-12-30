@@ -1429,6 +1429,7 @@ test("same-millisecond concurrent admin_decide/adminRevoke: the losing 409 has n
 
 test("verified admin 404 paths consume the nonce: retry of the same signed request is replay_detected", async () => {
   const app = setup();
+  const renewExp = Date.now() + 3_600_000;
   const cases = [
     {
       name: "policy delete missing",
@@ -1462,6 +1463,22 @@ test("verified admin 404 paths consume the nonce: retry of the same signed reque
       payloadFields: { targetDeviceId: "0123456789abcdef", decision: "session" },
       expected: "session_not_found",
     },
+    {
+      name: "admin revoke missing grant",
+      apiPath: "/__scanlatch/admin/revoke",
+      action: "admin_revoke",
+      extraBody: { target_device_id: "ghost-device-1", decision: "revoke" },
+      payloadFields: { targetDeviceId: "ghost-device-1", decision: "revoke", grantExpMs: "" },
+      expected: "grant_not_found",
+    },
+    {
+      name: "admin renew missing grant",
+      apiPath: "/__scanlatch/admin/revoke",
+      action: "admin_revoke",
+      extraBody: { target_device_id: "ghost-device-1", decision: "renew", grant_exp_ms: renewExp },
+      payloadFields: { targetDeviceId: "ghost-device-1", decision: "renew", grantExpMs: String(renewExp) },
+      expected: "grant_not_found",
+    },
   ];
   for (const c of cases) {
     const built = await buildSignedRequest({
@@ -1479,6 +1496,54 @@ test("verified admin 404 paths consume the nonce: retry of the same signed reque
     assert.equal(replay.status, 401, `${c.name}: nonce must be consumed by the 404`);
     assert.equal((await replay.json()).error, "replay_detected", c.name);
   }
+});
+
+test("admin revoke: a verified 409 grant_not_active also burns the nonce (revoke and renew replay_detected)", async () => {
+  const app = setup();
+  const member = await createKeyIdentity(null);
+  assert.equal((await applyMember(app, member)).status, 200);
+  assert.equal((await decide(app, member.deviceId, "approve")).status, 200);
+  const firstRevoke = await adminAction(app, {
+    apiPath: "/__scanlatch/admin/revoke",
+    action: "admin_revoke",
+    extraBody: { target_device_id: member.deviceId, decision: "revoke" },
+    payloadFields: { targetDeviceId: member.deviceId, decision: "revoke", grantExpMs: "" },
+  });
+  assert.equal(firstRevoke.status, 200);
+
+  // The grant is revoked now: another revoke is 409 grant_not_active ...
+  const conflict = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/revoke",
+    action: "admin_revoke",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: member.deviceId, decision: "revoke" },
+    payloadFields: { targetDeviceId: member.deviceId, decision: "revoke", grantExpMs: "" },
+  });
+  const conflictRes = await app.fetch(conflict.request.clone(), app.env, app.ctx);
+  assert.equal(conflictRes.status, 409);
+  assert.equal((await conflictRes.json()).error, "grant_not_active");
+  // ... and its nonce was consumed by the batch before the 409 was classified.
+  const conflictReplay = await app.fetch(conflict.request, app.env, app.ctx);
+  assert.equal(conflictReplay.status, 401);
+  assert.equal((await conflictReplay.json()).error, "replay_detected");
+
+  // Same for a renew attempt on the still non-active grant.
+  const renewExp = Date.now() + 3_600_000;
+  const renew = await buildSignedRequest({
+    apiPath: "/__scanlatch/admin/revoke",
+    action: "admin_revoke",
+    actorId: admin.kid,
+    privateKey: admin.privateKey,
+    extraBody: { target_device_id: member.deviceId, decision: "renew", grant_exp_ms: renewExp },
+    payloadFields: { targetDeviceId: member.deviceId, decision: "renew", grantExpMs: String(renewExp) },
+  });
+  const renewRes = await app.fetch(renew.request.clone(), app.env, app.ctx);
+  assert.equal(renewRes.status, 409);
+  assert.equal((await renewRes.json()).error, "grant_not_active");
+  const renewReplay = await app.fetch(renew.request, app.env, app.ctx);
+  assert.equal(renewReplay.status, 401);
+  assert.equal((await renewReplay.json()).error, "replay_detected");
 });
 
 test("acceptsHtml honours q weights: text/html must be acceptable and not rank below application/json", () => {
