@@ -89,7 +89,7 @@
    - 复用现有 `__scanlatch_sessions.client_ua` 列，仅展示精简可读的设备摘要（如 `Chrome · macOS`，长度 ≤ 48，白名单字符集）。
    - `last_seen_at` 仅在距上次更新 ≥ 5 分钟时通过 `ctx.waitUntil()` 异步节流更新；写入失败绝不影响请求放行，且**永不作为鉴权依据**；老记录为 `NULL` 时前端回退显示 `created_at`。
 3. **审计日志复用**：
-   - 直接复用现有 `__scanlatch_audit` 表与 `edge/src/protocol.js` 分类机制，注册新增事件类型（`policy_upserted`、`policy_deleted`、`session_revoked`）到对应审计分类。
+   - 直接复用现有 `__scanlatch_audit` 表与 `edge/src/protocol.js` 分类机制。完整事件清单（13 类）：login = `challenge_issued` / `approval_submitted` / `session_issued`；access = `access_applied` / `grant_decided` / `member_left` / `member_apply_withdrawn`；admin = `site_purged` / `policy_upserted` / `policy_deleted` / `grant_remark_updated` / `grant_deleted`；security = `session_revoked`（未登记事件也归 security）。
    - 严禁记录私钥、Session Token、Cookie 或完整签名载荷；审计写入失败不得回滚或阻塞已完成的核心安全吊销操作，但须明确记录错误。
 
 ---
@@ -106,7 +106,7 @@
    - `TileService` 声明 `android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"` 与 `android:exported="true"`，API 34+ 使用 `startActivityAndCollapse(PendingIntent)`，不持有长期 Activity/View 引用。
    - `shortcuts.xml` 静态 `shortcutId` 一经发布不可变更。
    - `proguard-rules.pro` 显式保留 `MainActivity`、`ScanLatchTileService` 等系统入口类。
-5. **生物识别与弹窗释放**：所有管理写操作（模板 CRUD、成员审批/切模板、会话踢出）均须硬件签名 + 生物识别确认；`BiometricGate` 构造 `PromptInfo` 必须在申请 `ActiveSystemPrompt` 锁之前完成，异常与生命周期销毁时确保幂等释放。
+5. **生物识别与弹窗释放**：所有管理写操作（模板 CRUD、成员审批 / 切模板 / 修改备注 / 删除已吊销记录、会话踢出）均须硬件签名 + 生物识别确认；删除任意站点（待审批 / 已授权 / 管理员删站，以及远端不可达或拒签时的「仅删除本机记录」兜底）均须强制系统身份验证，硬件绑定密钥不重复弹双窗；`BiometricGate` 构造 `PromptInfo` 必须在申请 `ActiveSystemPrompt` 锁之前完成，异常与生命周期销毁时确保幂等释放。
 
 ---
 
@@ -141,10 +141,15 @@
 | `admin_policy_upsert` | `/__scanlatch/admin/policy/upsert` | `policy_id` / `""` |
 | `admin_policy_delete` | `/__scanlatch/admin/policy/delete` | `policy_id` / `""` |
 | `admin_grant_policy` | `/__scanlatch/admin/grant/policy` | `target_device_id` / `"policy"` |
+| `admin_grant_remark` | `/__scanlatch/admin/grant/remark` | `target_device_id` / `"remark"` |
+| `admin_grant_delete` | `/__scanlatch/admin/grant/delete` | `target_device_id` / `"delete"` |
 | `admin_session_list` | `/__scanlatch/admin/session/list` | `""` / `""` |
 | `admin_session_revoke` | `/__scanlatch/admin/session/revoke` | `session_handle` XOR `target_actor_id`（必须且只能提供一个）/ `"session"` 或 `"actor"` |
+| `member_status` | `/__scanlatch/member/status` | `""` / `""`（成员设备密钥签名） |
+| `member_leave` | `/__scanlatch/member/leave` | `""` / `""`（成员设备密钥签名） |
 
 - 签名信封的 `actor_id` 恒为签名者（管理员 kid）。「按成员踢出全部会话」在请求体额外携带 `target_actor_id`；`session_handle` 与 `target_actor_id` 必须严格二选一，两者都带或都不带一律返回 `400 invalid_request`，绝不隐式踢出签名者自己的会话。
+- `member_status` / `member_leave` 为成员自助端点：请求体携带 `device_pubkey`，按成员设备密钥验签（`actor_id` 必须等于由公钥派生的 `device_id`），同样复用 15 行 `scanlatch-v1` 载荷与 `bodySha256`。
 - 所有 action 仍受 `__scanlatch_nonces` 防重放 + `exp_ms` 新鲜度 + `bodySha256`（第 15 行）保护；未知 action 一律 `401 invalid_signature`。
 
 ## 9. 三种部署方式的 2.0 升级路径

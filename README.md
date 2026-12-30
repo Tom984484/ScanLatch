@@ -17,9 +17,9 @@ ScanLatch 为 Cloudflare Workers / Pages 站点提供统一的访问门禁：未
 - **全站或指定路径拦截**：默认全站拦截，也可以只保护 `/admin`、`/api/admin` 等路径前缀，其余页面照常访问。
 - **权限模板（v2.0）**：管理员可为成员绑定「允许 / 拒绝路径 + HTTP 方法」模板，按 `deny_paths` > `methods` > `allow_paths` 裁决；`SCANLATCH_ADMIN_ONLY_PATHS` 里的路径永远只允许管理员。
 - **在线会话（v2.0）**：管理后台可查看当前在线浏览器会话的不可逆句柄，按设备或按成员一键踢下线，下一次请求立即失效。
-- **深链与快捷入口（v2.0）**：扫码页可「在本机 App 中确认」（`scanlatch://approve`），并支持桌面快捷方式与下拉磁贴；深链只传递载荷，仍需本机核验确认。
+- **深链与快捷入口（v2.0）**：扫码页的「在本机 App 中确认」（`scanlatch://approve`）仅在 Android 移动端浏览器展示，桌面端与非 Android 设备保持隐藏；另支持桌面快捷方式与下拉磁贴。深链只传递载荷，仍需本机核验确认。
 - **备用管理员配对助手（v2.0）**：两台手机互相扫描公钥二维码，自动合并成可直接粘贴的 `SCANLATCH_ADMIN_KEYS`，私钥永不出本机。
-- **一键删站**：在 App 中删除站点，会立刻撤销该站点的全部授权与在线会话。
+- **成员状态与一键删站（v2.0）**：成员站点卡片显示授权状态（已授权 / 待审批 / 已拒绝 / 已撤销 / 已拉黑 / 状态未知）。成员在 App 删站同样会通知服务端撤销授权或撤回待审批申请并吊销在线会话；无论待审批、已授权还是管理员删站（含远端不可达/拒签时的本机兜底删除），均须先通过本机生物识别或锁屏凭据验证。管理员删站会立即撤销该站点的全部授权与在线会话。
 - **无需命令行即可部署**：在 Cloudflare 控制台粘贴一个文件、绑定 D1、填写几个变量就能上线；已有 Worker 还能用在线拼接页在浏览器里一键加门禁。
 - **原生 Cloudflare 运行时**：直接运行在 Workers / Pages，零第三方运行时依赖，并提供 Pages Functions 与 Wrangler 工程化接入示例。
 
@@ -84,7 +84,7 @@ ScanLatch 为 Cloudflare Workers / Pages 站点提供统一的访问门禁：未
 | `SCANLATCH_SITE_NAME` | 普通变量，默认空 | 自定义站点名称，显示在扫码页和 App 中；留空回退为主机名。示例：`生产后台` |
 | `SCANLATCH_SESSION_TTL` | 普通变量，默认 `86400` | 浏览器会话有效期（秒），最大 `604800`（7 天）。示例：`43200` |
 | `SCANLATCH_AUDIT_RETENTION_DAYS` | 普通变量，默认 `7` | 审计日志保留天数，范围 1–365。示例：`30` |
-| `SCANLATCH_NOTIFY_WEBHOOK` | **Secret**，默认空 | 新成员申请时发送一条纯文本通知，仅支持公网 HTTPS。示例：`https://hooks.example.com/scanlatch` |
+| `SCANLATCH_NOTIFY_WEBHOOK` | **Secret**，默认空 | 新成员申请、成员主动退出/撤回申请（`/__scanlatch/member/leave`）及成员网页主动登出（`/__scanlatch/logout`）时异步发送一条纯文本通知，仅支持公网 HTTPS；也接受 `SCANLATCH_WEBHOOK_URL` 作为别名。示例：`https://hooks.example.com/scanlatch` |
 
 补充：`SCANLATCH_PROTECT_PATHS` 只保护命中前缀的路径，其他路径会先剥离客户端伪造的 `X-ScanLatch-*` 请求头再原样交给业务；在受保护路径内，`SCANLATCH_PUBLIC_PATHS` 中精确列出的接口仍然公开。
 
@@ -98,7 +98,7 @@ v2.0 只新增表与可空列，**不会改动 v1 的任何数据**；按你的�
 2. **方式二（demo-worker.js）**：把新的 `edge/dist/demo-worker.js` 整文件重新粘贴并部署，同样由 `ensureSchema()` 自动升级。升级失败会 Fail-Closed 返回 `503 schema_migration_failed`。
 3. **方式三（源码引入 `edge/src/index.js`）**：直接部署新 Worker 即可；首次请求由 `dispatch()` 自动调用 `ensureSchema()` 完成建表、补列与索引（失败 Fail-Closed 返回 `503 schema_migration_failed`）。如需在 D1 Console 手动预建，请按顺序执行 [edge/migrations/0001_init.sql](edge/migrations/0001_init.sql) 与 [edge/migrations/0002_v2_policies.sql](edge/migrations/0002_v2_policies.sql)：`0002` 故意不含 `ALTER TABLE`（SQLite 无 `ADD COLUMN IF NOT EXISTS`）也不含 `idx_sl_grants_policy`，该索引由 `ensureSchema()` 在补列后创建，因此顺序不能颠倒。
 
-升级后 `single` 模式下所有成员接口与模板写操作统一返回 `403 single_mode_only`；`multi` 模式可在 App 的站点详情中使用「权限模板」「在线会话」页。v1.0.0 客户端仍可正常扫码登录与审批（`admin_decide` 未传 `policy_id` 时不会改动已有模板绑定）。
+升级后 `single` 模式下成员申请 / 批准 / 轮询接口（`/__scanlatch/apply`、成员 `login_approve`、成员 `/__scanlatch/poll`）与模板写操作统一返回 `403 single_mode_only`，`/__scanlatch/member/status` 也不返回 `active` / `pending`（与 `/probe` 一致）；`multi` 模式可在 App 的站点详情中使用「权限模板」「在线会话」页。v1.0.0 客户端仍可正常扫码登录与审批（`admin_decide` 未传 `policy_id` 时不会改动已有模板绑定）。
 
 ## 安全机制与运维
 
@@ -106,7 +106,8 @@ v2.0 只新增表与可空列，**不会改动 v1 的任何数据**；按你的�
 - **强一致、实时吊销**：每次请求都会回查 D1 中的会话与授权状态，吊销、删站或轮换 `SCANLATCH_SESSION_SECRET` 立即生效，没有缓存窗口。门禁数据库请勿开启 D1 读副本。
 - **防重放**：每个签名请求都带一次性 nonce 和短有效期，浏览器 challenge 一次性消费并与发起它的浏览器绑定。
 - **丢手机应急**：建议一开始就绑定两把管理员密钥（主力机 + 备用机）。手机丢失时，用备用机在 App 中删除站点，或在 Cloudflare 控制台更换 `SCANLATCH_ADMIN_KEYS` 并同时轮换 `SCANLATCH_SESSION_SECRET`，旧会话立即作废；再用新手机「添加站点」并核查已授权成员。
-- **完整审计**：登录批准、成员申请、审批、吊销与删站都会写入审计日志，可在 App 的管理后台查看和清理。
+- **已授权列表管理（v2.0）**：管理员可在「已授权」成员卡片的备注文字旁编辑成员备注，也可在状态为「已吊销」的卡片底部「删除记录」；仅 `status='revoked'` 的授权记录可删，`active` / `blocked` 会被服务端拒绝。
+- **完整审计**：登录批准、成员申请、审批、吊销、删站、成员主动退出 / 撤回申请、修改成员备注、删除已吊销授权记录等都会写入审计日志，可在 App 的管理后台查看和清理。
 
 更完整的协议、数据表与安全边界请见 [SPEC.md](SPEC.md)。v2 权限模板、在线会话与新增端点的规范见 [ENGINEERING_GUIDELINES.md](ENGINEERING_GUIDELINES.md)。
 

@@ -15,6 +15,9 @@ database_id = "REPLACE_WITH_YOUR_D1_ID"
 SCANLATCH_ORIGIN = "https://panel.example.com"
 SCANLATCH_MODE = "single"
 SCANLATCH_PUBLIC_PATHS = "GET:/health"
+# Optional path rules (examples; uncomment to use):
+# SCANLATCH_PROTECT_PATHS = "/admin,/api/admin"
+# SCANLATCH_ADMIN_ONLY_PATHS = "/admin,/ops"
 
 # Put SCANLATCH_ADMIN_KEYS, SCANLATCH_SESSION_SECRET and the optional
 # SCANLATCH_NOTIFY_WEBHOOK in `wrangler secret put ...` — never commit them.

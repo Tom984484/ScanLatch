@@ -9,12 +9,13 @@
    `503` (fail-closed).
 3. Configure the Pages project's custom domain to match `SCANLATCH_ORIGIN`.
    Default `*.pages.dev` and preview hosts fail with `403 origin_mismatch`.
-4. Bind D1 as `SCANLATCH_DB`, apply `edge/migrations/0001_init.sql`, and add
-   `SCANLATCH_ADMIN_KEYS`, `SCANLATCH_SESSION_SECRET` as encrypted secrets.
-   v2 policy/session tables and the legacy-column migration are applied
-   automatically by `ensureSchema()` on the first request (idempotent per
-   isolate, `schema_version=2` fast path), so `0002_v2_policies.sql` does not
-   need to be applied by hand.
+4. Bind D1 as `SCANLATCH_DB` and add `SCANLATCH_ADMIN_KEYS` and
+   `SCANLATCH_SESSION_SECRET` as encrypted secrets. The first request runs
+   `dispatch() -> ensureSchema()` and idempotently creates all tables and
+   upgrades an existing v1 database (per-isolate Promise cache,
+   `schema_version=2` fast path): manually applying
+   `edge/migrations/0001_init.sql` is optional rather than a prerequisite, and
+   `0002_v2_policies.sql` does not need to be applied by hand either.
 
 For Workers with Static Assets, see `../worker/wrangler.toml`:
 `[assets] run_worker_first = true` is mandatory.
